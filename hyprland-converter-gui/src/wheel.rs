@@ -34,7 +34,7 @@ const WHEEL_SIZE: f32 = 560.0;
 const OUTER_RADIUS: f32 = 250.0;
 const INNER_RADIUS: f32 = 150.0;
 const CENTER_RADIUS: f32 = 132.0;
-/// Corner radius of each ring segment, so the choices get soft pill-like edges.
+/// Corner radius of each ring segment, so the choices get soft like my dih
 const SEGMENT_RADIUS: f32 = 14.0;
 
 // Light monochrome theme: white is only the backdrop; the ring and center card
@@ -44,7 +44,6 @@ const SEGMENT: egui::Color32 = egui::Color32::from_rgb(196, 196, 202);
 const SEGMENT_HOVER: egui::Color32 = egui::Color32::from_rgb(51, 51, 56);
 const LABEL: egui::Color32 = egui::Color32::from_rgb(39, 39, 42);
 
-/// Clip lengths offered when converting a video to GIF.
 const GIF_LENGTHS: [u32; 6] = [3, 5, 10, 15, 30, 60];
 
 const FILE_MANAGERS: &[&str] = &[
@@ -58,12 +57,8 @@ const FILE_MANAGERS: &[&str] = &[
     "nutilus",
 ];
 
-// ---------------------------------------------------------------------------
-// Entry points
-// ---------------------------------------------------------------------------
+// kezdő picsa
 
-/// Opens the wheel for `input`. Does nothing when no supported file is
-/// available; the app is wheel-only and has no separate converter window.
 pub fn run_wheel(input: Option<PathBuf>) -> eframe::Result<()> {
     let Some(input) = input.or_else(file_from_clipboard) else {
         return Ok(());
