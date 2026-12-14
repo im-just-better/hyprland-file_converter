@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Hyprland Converter
+GenericName=Media Converter
+Comment=Convert images, audio and video on Hyprland
+Exec=hyprland-converter %F
+Icon=hyprland-converter
+Terminal=false
+Categories=AudioVideo;Graphics;Utility;
+Keywords=convert;image;audio;video;ffmpeg;hyprland;
+StartupWMClass=hyprland-converter
+MimeType=image/png;image/jpeg;image/bmp;image/gif;image/webp;image/tiff;audio/mpeg;audio/x-wav;audio/flac;audio/ogg;audio/mp4;video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-msvideo;
