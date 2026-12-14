@@ -1,0 +1,12 @@
+# Build output
+/hyprland-converter-gui/target/
+/hyprland-converter-gui/build/
+/hyprland-converter-gui/dist/
+/hyprland-converter-gui/.appimage-tools/
+
+# OS / editor noise
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

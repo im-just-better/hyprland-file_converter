@@ -1,82 +1,58 @@
-# Hyprland Converter Suite
+# Hyprland Converter
 
-This project provides two implementations of a file converter for Hyprland
-environments:
+A good-looking, GUI-only file converter for Hyprland, written in Rust with
+`egui`/`eframe` and GTK. It converts images, audio, video, and 3D models from a
+drag-and-drop window or a radial wheel that opens at the mouse cursor.
 
-## 1. Command-Line Converter (`hyprland-converter`)
+![Hyprland Converter](hyprland-converter-gui/assets/screenshot.png)
 
-A lightweight, fast command-line tool focused on image format conversion with:
-- Simple CLI interface with `-i` (input) and `-o` (output) flags
-- Error handling for invalid inputs and unsupported conversions
-- Cross-platform compatibility using standard Rust dependencies
-- Fast build times without complex dependencies
+## Highlights
 
-## 2. GUI Converter (`hyprland-converter-gui`)
+- **Drag and drop** a file onto the window, or pick one with the file chooser
+- **Hold Alt** with a file selected in Thunar to open the radial format wheel
+- **Double-tap Alt** anywhere to download a YouTube link as MP3/MP4 via `yt-dlp`
+- Image preview, format pills, destination and overwrite control
+- Background conversion with live progress and a GIF length chooser
+- 3D model preview and conversion (OBJ, STL, PLY, GLB)
+- Lightweight background daemon and optional login autostart, so wheels open
+  instantly
+- Ships as a self-contained AppImage with bundled GTK
 
-A graphical user interface built with `egui` that provides:
-- Drag-and-drop file support with hover feedback
-- Automatic file type recognition (images, audio, video)
-- Inline image preview plus type/size/extension badges
-- Thunar launcher and native file picker
-- Format pills limited to valid output types
-- Background conversion with progress and clear success/error messages
-- A self-contained AppImage build
-
-## Features
-
-Both versions support conversions between:
-- **Images**: JPG/JPEG, PNG, BMP, GIF, WebP, TIFF
-- **Audio**: MP3, WAV, FLAC, AAC, OGG, M4A, WMA
-- **Video**: MP4, MOV, AVI, MKV, WMV, WebM, FLV, MPG, MPEG
-
-## Usage
-
-### Command-Line Version:
-```bash
-# Build the project
-cargo build --release
-
-# Convert files
-hyprland_converter -i input.jpg -o output.png
-hyprland_converter -i input.mp4 -o output.mp3 --force
-```
-
-### GUI Version:
-```bash
-# Build and run
-cargo build --release
-./target/release/hyprland_converter_gui
-
-# Or use the AppImage
-./dist/HyprlandConverter-x86_64.AppImage
-```
-Then drag a file onto the interface (or use **Choose file**) to begin conversion.
-
-### AppImage
-
-Build a portable AppImage with:
+## Quick start
 
 ```bash
 cd hyprland-converter-gui
+
+# Portable AppImage (recommended)
 ./build-appimage.sh
+./dist/HyprlandConverter-x86_64.AppImage
+
+# Or build and run from source
+cargo run --release -- path/to/file.png
 ```
 
-The result is `hyprland-converter-gui/dist/HyprlandConverter-x86_64.AppImage`.
-GTK is bundled; install `ffmpeg` on the target machine for audio/video
-conversion.
+Install the Alt hotkeys and the login autostart:
 
-## Implementation Notes
+```bash
+./install-integration.sh
+```
 
-Both versions are functional. The GUI supports drag and drop, a Thunar launcher,
-a native file picker, format selection, background conversion, and ffmpeg-based
-audio/video conversion.
+The installer writes a wrapper in `~/.local/bin`, a desktop launcher, an
+autostart entry, and a `hyprland-converter.lua` snippet sourced by
+`~/.config/hypr/hyprland.lua`.
 
-On Wayland, `winit` (the windowing layer used by `eframe`) cannot receive file
-drops yet, so the GUI starts through XWayland and opens Thunar in X11 mode. This
-makes drag and drop from Thunar work on Hyprland. Setting
-`HYPR_CONVERTER_NATIVE_WAYLAND=1` keeps the app on native Wayland, in which case
-use the **Choose file** picker instead of drag and drop.
+## Documentation
 
-Both implementations are designed specifically for Hyprland environments,
-balancing performance with functionality while maintaining a clean, user-friendly
-experience.
+- [GUI README](hyprland-converter-gui/README.md) — features, build and packaging
+- [Usage](hyprland-converter-gui/USAGE.md) — every gesture, supported formats,
+  troubleshooting
+- [Architecture](hyprland-converter-gui/SUMMARY.md) — how the daemon, wheels and
+  converters fit together
+
+## Runtime requirements
+
+- `ffmpeg` for audio and video conversion
+- `yt-dlp` for YouTube downloads
+- A Wayland compositor (Hyprland). XWayland is used for drag and drop when
+  available; without working XWayland the app falls back to native Wayland and
+  drag and drop is unavailable.
