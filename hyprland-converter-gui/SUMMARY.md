@@ -26,7 +26,7 @@ It ships as a self-contained AppImage.
 2. **Alt format wheel**
    - Captures the focused file manager's selection via `text/uri-list`
    - Radial format pills around the cursor, with the file name in the center
-   - Per-kind colors and only valid target formats
+   - Only valid target formats for the input kind
    - Safe output naming (`_converted` suffix, never overwrites the input)
    - GIF length chooser for video → GIF
    - Live ffmpeg progress in the center
@@ -47,8 +47,9 @@ It ships as a self-contained AppImage.
    - Conversions and downloads run on worker threads
 
 5. **Presentation**
-   - Dark, translucent, frameless wheel window
-   - Per-kind accent colors, progress ring/bar and status messages
+   - Light, translucent, frameless wheel window with a soft grey card
+   - Monochrome white/grey theme, rounded ring segments, progress bar and
+     status messages
    - Bundled icon used for the tray and the desktop entry
 
 ## Technical implementation

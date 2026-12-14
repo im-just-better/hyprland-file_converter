@@ -20,16 +20,14 @@ const MODEL_INPUT_FORMATS: &[&str] = &["glb", "gltf", "obj", "stl", "ply"];
 // Theme
 // ---------------------------------------------------------------------------
 
-pub(crate) const CARD: egui::Color32 = egui::Color32::from_rgb(21, 26, 38);
-pub(crate) const BORDER: egui::Color32 = egui::Color32::from_rgb(40, 49, 69);
-pub(crate) const TEXT: egui::Color32 = egui::Color32::from_rgb(232, 236, 245);
-pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(143, 153, 174);
-pub(crate) const FAINT: egui::Color32 = egui::Color32::from_rgb(92, 102, 124);
-pub(crate) const ACCENT: egui::Color32 = egui::Color32::from_rgb(110, 139, 255);
-pub(crate) const SUCCESS: egui::Color32 = egui::Color32::from_rgb(61, 220, 151);
-pub(crate) const ERROR: egui::Color32 = egui::Color32::from_rgb(255, 107, 122);
-pub(crate) const WARN: egui::Color32 = egui::Color32::from_rgb(255, 200, 92);
-pub(crate) const MODEL_ACCENT: egui::Color32 = egui::Color32::from_rgb(167, 139, 250);
+pub(crate) const CARD: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
+pub(crate) const BORDER: egui::Color32 = egui::Color32::from_rgb(228, 228, 231);
+pub(crate) const TEXT: egui::Color32 = egui::Color32::from_rgb(24, 24, 27);
+pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(107, 107, 115);
+pub(crate) const FAINT: egui::Color32 = egui::Color32::from_rgb(161, 161, 170);
+pub(crate) const ACCENT: egui::Color32 = egui::Color32::from_rgb(24, 24, 27);
+pub(crate) const SUCCESS: egui::Color32 = egui::Color32::from_rgb(63, 63, 70);
+pub(crate) const ERROR: egui::Color32 = egui::Color32::from_rgb(63, 63, 70);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {

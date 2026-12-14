@@ -28,6 +28,8 @@ system tray, and its only UI is the radial wheel around the mouse cursor.
   before converting
 - **Live progress**: the wheel center shows a progress bar for conversions and
   downloads
+- **Clean light theme**: a white and soft-grey wheel with rounded segments and a
+  charcoal hover, so it stays calm over any wallpaper
 - **Safe output naming**: outputs never overwrite the input; byte-identical
   names get a `_converted` suffix
 - **Tray icon**: runs headless in the background, starts at login via the

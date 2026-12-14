@@ -16,8 +16,8 @@
 //! The app is wheel-only: if no supported file is found, nothing opens.
 
 use crate::{
-    ACCENT, BORDER, CARD, ConvertOptions, ERROR, FAINT, Kind, MODEL_ACCENT, MUTED, SUCCESS, TEXT,
-    WARN, convert_file_with_progress, extension_of, file_name, human_size,
+    ACCENT, BORDER, CARD, ConvertOptions, ERROR, FAINT, Kind, MUTED, SUCCESS, TEXT,
+    convert_file_with_progress, extension_of, file_name, human_size,
 };
 use eframe::egui;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -34,6 +34,15 @@ const WHEEL_SIZE: f32 = 560.0;
 const OUTER_RADIUS: f32 = 250.0;
 const INNER_RADIUS: f32 = 150.0;
 const CENTER_RADIUS: f32 = 132.0;
+/// Corner radius of each ring segment, so the choices get soft pill-like edges.
+const SEGMENT_RADIUS: f32 = 14.0;
+
+// Monochrome light theme: a soft grey card, white segments and a charcoal
+// hover. Keeping it to whites and greys makes the wheel calm and minimal.
+const BACKING: egui::Color32 = egui::Color32::from_rgb(244, 244, 245);
+const SEGMENT: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
+const SEGMENT_HOVER: egui::Color32 = egui::Color32::from_rgb(24, 24, 27);
+const LABEL: egui::Color32 = egui::Color32::from_rgb(82, 82, 91);
 
 /// Clip lengths offered when converting a video to GIF.
 const GIF_LENGTHS: [u32; 6] = [3, 5, 10, 15, 30, 60];
@@ -468,7 +477,6 @@ fn ensure_daemon() -> bool {
 
 struct WheelFormat {
     ext: &'static str,
-    color: egui::Color32,
 }
 
 enum WheelStatus {
@@ -579,22 +587,7 @@ impl WheelApp {
         let center = rect.center();
         let painter = ctx.layer_painter(egui::LayerId::background());
 
-        // Soft ambient glow + backing disc.
-        painter.circle_filled(
-            center,
-            OUTER_RADIUS + 20.0,
-            egui::Color32::from_rgba_unmultiplied(9, 12, 20, 200),
-        );
-        painter.circle_filled(
-            center,
-            OUTER_RADIUS + 4.0,
-            egui::Color32::from_rgba_unmultiplied(13, 17, 28, 245),
-        );
-        painter.circle_stroke(
-            center,
-            OUTER_RADIUS + 4.0,
-            egui::Stroke::new(1.0_f32, BORDER),
-        );
+        paint_backing(&painter, center);
 
         let count = self.formats.len();
         let pointer = ctx.input(|i| i.pointer.hover_pos());
@@ -622,25 +615,12 @@ impl WheelApp {
                 MUTED,
             );
         } else {
-            let span = std::f32::consts::TAU / count as f32;
-            let gap = (span * 0.045).min(0.035);
+            let gap = 1.5 / OUTER_RADIUS;
             for (index, format) in self.formats.iter().enumerate() {
-                let start = -std::f32::consts::FRAC_PI_2 + index as f32 * span + gap;
-                let end = -std::f32::consts::FRAC_PI_2 + (index + 1) as f32 * span - gap;
+                let (start, end) = segment_angles(index, count, gap);
                 let hovered = self.hovered == Some(index);
-                let fill = if hovered {
-                    format.color.gamma_multiply(0.82)
-                } else {
-                    format.color.gamma_multiply(0.17)
-                };
-                let stroke = egui::Stroke::new(
-                    if hovered { 2.5_f32 } else { 1.1_f32 },
-                    format
-                        .color
-                        .gamma_multiply(if hovered { 1.0 } else { 0.45 }),
-                );
-                let points = sector_points(center, INNER_RADIUS, OUTER_RADIUS, start, end);
-                painter.add(egui::Shape::convex_polygon(points, fill, stroke));
+                let fill = if hovered { SEGMENT_HOVER } else { SEGMENT };
+                paint_rounded_sector(&painter, center, start, end, fill);
 
                 let mid = (start + end) * 0.5;
                 let label_pos = center
@@ -650,11 +630,7 @@ impl WheelApp {
                     egui::Align2::CENTER_CENTER,
                     format.ext.to_uppercase(),
                     egui::FontId::proportional(19.0),
-                    if hovered {
-                        egui::Color32::WHITE
-                    } else {
-                        format.color
-                    },
+                    if hovered { egui::Color32::WHITE } else { LABEL },
                 );
             }
 
@@ -677,7 +653,7 @@ impl WheelApp {
 
         // Center disc.
         painter.circle_filled(center, CENTER_RADIUS, CARD);
-        painter.circle_stroke(center, CENTER_RADIUS, egui::Stroke::new(1.3_f32, BORDER));
+        painter.circle_stroke(center, CENTER_RADIUS, egui::Stroke::new(1.0_f32, BORDER));
 
         let name = file_name(&self.input);
         let short_name = shorten(&name, 22);
@@ -707,29 +683,23 @@ impl WheelApp {
                 egui::Align2::CENTER_CENTER,
                 "GIF length",
                 egui::FontId::proportional(13.0),
-                WARN,
+                MUTED,
             );
             for (seconds, pill) in gif_choice_rects(center) {
                 let hovered = pointer
                     .and_then(|pos| gif_length_at(pos, center))
                     .is_some_and(|value| value == seconds);
-                let fill = if hovered {
-                    WARN.gamma_multiply(0.85)
-                } else {
-                    WARN.gamma_multiply(0.14)
-                };
-                let stroke = egui::Stroke::new(
-                    if hovered { 1.7_f32 } else { 1.1_f32 },
-                    WARN.gamma_multiply(if hovered { 1.0 } else { 0.42 }),
-                );
-                painter.rect_filled(pill, egui::Rounding::same(8.0), fill);
-                painter.rect_stroke(pill, egui::Rounding::same(8.0), stroke);
+                let fill = if hovered { SEGMENT_HOVER } else { BACKING };
+                let stroke =
+                    egui::Stroke::new(1.0_f32, if hovered { SEGMENT_HOVER } else { BORDER });
+                painter.rect_filled(pill, egui::Rounding::same(10.0), fill);
+                painter.rect_stroke(pill, egui::Rounding::same(10.0), stroke);
                 painter.text(
                     pill.center(),
                     egui::Align2::CENTER_CENTER,
                     format!("{seconds}s"),
                     egui::FontId::proportional(12.5),
-                    if hovered { egui::Color32::WHITE } else { WARN },
+                    if hovered { egui::Color32::WHITE } else { LABEL },
                 );
                 if clicked && hovered {
                     chosen_length = Some(seconds);
@@ -934,14 +904,6 @@ impl LinkAction {
             Self::Mp3 => "MP3",
             Self::Mp4 => "MP4",
             Self::Mp4Small => "MP4 720p",
-        }
-    }
-
-    fn color(self) -> egui::Color32 {
-        match self {
-            Self::Mp3 => SUCCESS,
-            Self::Mp4 => ACCENT,
-            Self::Mp4Small => MODEL_ACCENT,
         }
     }
 
@@ -1153,15 +1115,19 @@ impl LinkWheelApp {
             .fixed_pos(center + egui::vec2(-114.0, -64.0))
             .show(ctx, |ui| {
                 ui.set_width(228.0);
-                ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(15, 19, 30);
-                ui.visuals_mut().selection.bg_fill = ACCENT.gamma_multiply(0.45);
+                ui.visuals_mut().extreme_bg_color = BACKING;
+                ui.visuals_mut().widgets.inactive.fg_stroke.color = TEXT;
+                ui.visuals_mut().widgets.hovered.fg_stroke.color = TEXT;
+                ui.visuals_mut().widgets.active.fg_stroke.color = TEXT;
+                ui.visuals_mut().selection.bg_fill = BORDER;
+                ui.visuals_mut().selection.stroke.color = TEXT;
                 ui.vertical_centered(|ui| {
                     egui::Frame::none()
-                        .fill(egui::Color32::from_rgb(15, 19, 30))
-                        .rounding(9.0)
+                        .fill(BACKING)
+                        .rounding(12.0)
                         .stroke(egui::Stroke::new(
-                            1.1_f32,
-                            if focused { ACCENT } else { BORDER },
+                            1.0_f32,
+                            if focused { TEXT } else { BORDER },
                         ))
                         .show(ui, |ui| {
                             ui.add(
@@ -1178,12 +1144,13 @@ impl LinkWheelApp {
                                     .margin(egui::vec2(9.0, 8.0)),
                             );
                         });
-                    ui.add_space(5.0);
+                    ui.add_space(6.0);
                     let paste = ui.add(
                         egui::Button::new(egui::RichText::new("Paste").size(11.0).color(ACCENT))
-                            .fill(egui::Color32::from_rgb(26, 32, 48))
-                            .rounding(7.0)
-                            .min_size(egui::vec2(54.0, 20.0)),
+                            .fill(egui::Color32::WHITE)
+                            .rounding(10.0)
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                            .min_size(egui::vec2(54.0, 22.0)),
                     );
                     if paste.clicked() {
                         self.paste_clipboard();
@@ -1204,25 +1171,11 @@ impl LinkWheelApp {
         let center = rect.center();
         let painter = ctx.layer_painter(egui::LayerId::background());
 
-        painter.circle_filled(
-            center,
-            OUTER_RADIUS + 20.0,
-            egui::Color32::from_rgba_unmultiplied(9, 12, 20, 200),
-        );
-        painter.circle_filled(
-            center,
-            OUTER_RADIUS + 4.0,
-            egui::Color32::from_rgba_unmultiplied(13, 17, 28, 245),
-        );
-        painter.circle_stroke(
-            center,
-            OUTER_RADIUS + 4.0,
-            egui::Stroke::new(1.0_f32, BORDER),
-        );
+        paint_backing(&painter, center);
 
         if self.drop_hover_active(ctx) {
             painter.circle_filled(center, CENTER_RADIUS, CARD);
-            painter.circle_stroke(center, CENTER_RADIUS, egui::Stroke::new(2.2_f32, ACCENT));
+            painter.circle_stroke(center, CENTER_RADIUS, egui::Stroke::new(2.0_f32, ACCENT));
             let name = ctx.input(|input| {
                 input
                     .raw
@@ -1235,7 +1188,7 @@ impl LinkWheelApp {
                 egui::Align2::CENTER_CENTER,
                 "Drop to convert",
                 egui::FontId::proportional(15.0),
-                ACCENT,
+                TEXT,
             );
             painter.text(
                 center + egui::vec2(0.0, 14.0),
@@ -1258,24 +1211,17 @@ impl LinkWheelApp {
             None
         };
 
-        let span = std::f32::consts::TAU / count as f32;
-        let gap = (span * 0.045).min(0.035);
+        let gap = 1.5 / OUTER_RADIUS;
         for (index, action) in LINK_ACTIONS.iter().enumerate() {
-            let start = -std::f32::consts::FRAC_PI_2 + index as f32 * span + gap;
-            let end = -std::f32::consts::FRAC_PI_2 + (index + 1) as f32 * span - gap;
+            let (start, end) = segment_angles(index, count, gap);
             let hovered = self.hovered == Some(index);
-            let color = action.color();
-            let fill = if hovered {
-                color.gamma_multiply(0.82)
-            } else {
-                color.gamma_multiply(0.17)
-            };
-            let stroke = egui::Stroke::new(
-                if hovered { 2.5_f32 } else { 1.1_f32 },
-                color.gamma_multiply(if hovered { 1.0 } else { 0.45 }),
+            paint_rounded_sector(
+                &painter,
+                center,
+                start,
+                end,
+                if hovered { SEGMENT_HOVER } else { SEGMENT },
             );
-            let points = sector_points(center, INNER_RADIUS, OUTER_RADIUS, start, end);
-            painter.add(egui::Shape::convex_polygon(points, fill, stroke));
 
             let mid = (start + end) * 0.5;
             let label_pos =
@@ -1285,7 +1231,7 @@ impl LinkWheelApp {
                 egui::Align2::CENTER_CENTER,
                 action.label(),
                 egui::FontId::proportional(17.0),
-                if hovered { egui::Color32::WHITE } else { color },
+                if hovered { egui::Color32::WHITE } else { LABEL },
             );
         }
 
@@ -1294,7 +1240,7 @@ impl LinkWheelApp {
         }
 
         painter.circle_filled(center, CENTER_RADIUS, CARD);
-        painter.circle_stroke(center, CENTER_RADIUS, egui::Stroke::new(1.3_f32, BORDER));
+        painter.circle_stroke(center, CENTER_RADIUS, egui::Stroke::new(1.0_f32, BORDER));
 
         match &self.status {
             WheelStatus::Running(label) => {
@@ -1620,69 +1566,219 @@ fn download_dir() -> PathBuf {
 
 fn wheel_formats(input: &Path, kind: Kind) -> Vec<WheelFormat> {
     let source = extension_of(input);
-    let all: &[(&str, egui::Color32)] = match kind {
-        Kind::Image => &[
-            ("png", ACCENT),
-            ("jpg", ACCENT),
-            ("webp", ACCENT),
-            ("bmp", ACCENT),
-            ("gif", WARN),
-            ("tiff", ACCENT),
-        ],
-        Kind::Audio => &[
-            ("mp3", SUCCESS),
-            ("wav", SUCCESS),
-            ("flac", SUCCESS),
-            ("ogg", SUCCESS),
-            ("m4a", SUCCESS),
-            ("aac", SUCCESS),
-        ],
-        Kind::Video => &[
-            ("mp4", ACCENT),
-            ("webm", ACCENT),
-            ("mkv", ACCENT),
-            ("gif", WARN),
-            ("mp3", SUCCESS),
-            ("wav", SUCCESS),
-        ],
-        Kind::Model => &[
-            ("glb", MODEL_ACCENT),
-            ("obj", MODEL_ACCENT),
-            ("stl", MODEL_ACCENT),
-            ("ply", MODEL_ACCENT),
-        ],
+    let all: &[&str] = match kind {
+        Kind::Image => &["png", "jpg", "webp", "bmp", "gif", "tiff"],
+        Kind::Audio => &["mp3", "wav", "flac", "ogg", "m4a", "aac"],
+        Kind::Video => &["mp4", "webm", "mkv", "gif", "mp3", "wav"],
+        Kind::Model => &["glb", "obj", "stl", "ply"],
         Kind::Other => &[],
     };
 
     all.iter()
-        .filter(|(ext, _)| {
+        .filter(|ext| {
             // Photos can always target GIF, even when the source already is a
             // GIF: re-encoding flattens an animation to a single frame.
             let same = ext.eq_ignore_ascii_case(&source);
-            !same || (kind == Kind::Image && *ext == "gif")
+            !same || (kind == Kind::Image && **ext == "gif")
         })
-        .map(|(ext, color)| WheelFormat { ext, color: *color })
+        .map(|ext| WheelFormat { ext })
         .collect()
 }
 
-fn sector_points(
+/// Soft shadow and the light card that holds the ring.
+fn paint_backing(painter: &egui::Painter, center: egui::Pos2) {
+    for (growth, alpha) in [(22.0, 10), (15.0, 16), (8.0, 24)] {
+        painter.circle_filled(
+            center,
+            OUTER_RADIUS + growth,
+            egui::Color32::from_rgba_unmultiplied(17, 17, 20, alpha),
+        );
+    }
+    painter.circle_filled(center, OUTER_RADIUS + 6.0, BACKING);
+    painter.circle_stroke(
+        center,
+        OUTER_RADIUS + 6.0,
+        egui::Stroke::new(1.0_f32, BORDER),
+    );
+}
+
+/// One rounded annular sector. Drawn as a triangle mesh instead of
+/// `Shape::convex_polygon`: an annular sector is concave along its inner arc,
+/// which made the old polygon fill and stroke spill a stray line into each
+/// segment.
+fn paint_rounded_sector(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    start: f32,
+    end: f32,
+    fill: egui::Color32,
+) {
+    let outline = rounded_sector_outline(
+        center,
+        INNER_RADIUS,
+        OUTER_RADIUS,
+        start,
+        end,
+        SEGMENT_RADIUS,
+    );
+    let triangles = triangulate(&outline);
+    let mut mesh = egui::Mesh::default();
+    for point in &outline {
+        mesh.colored_vertex(*point, fill);
+    }
+    for [a, b, c] in triangles {
+        mesh.add_triangle(a, b, c);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn rounded_sector_outline(
     center: egui::Pos2,
     inner: f32,
     outer: f32,
     start: f32,
     end: f32,
+    radius: f32,
 ) -> Vec<egui::Pos2> {
-    let steps = 18;
-    let mut points = Vec::with_capacity(steps * 2 + 2);
-    for step in 0..=steps {
-        let angle = start + (end - start) * step as f32 / steps as f32;
-        points.push(center + egui::vec2(angle.cos(), angle.sin()) * outer);
+    let steps = 8;
+    // Leave a small gap between neighbours; the rounded corners provide most
+    // of the visual separation.
+    let r = radius.min((outer - inner) * 0.45);
+    let er = |angle: f32| egui::vec2(angle.cos(), angle.sin());
+    let et = |angle: f32| egui::vec2(-angle.sin(), angle.cos());
+    let point = |angle: f32, dist: f32| center + er(angle) * dist;
+
+    let mut points = Vec::new();
+    // Outer-start corner: radial edge going out, then along the outer arc.
+    push_corner(
+        &mut points,
+        point(start, outer),
+        er(start),
+        et(start),
+        r,
+        steps,
+    );
+    let a0 = start + r / outer;
+    let a1 = end - r / outer;
+    for step in 1..steps {
+        let angle = a0 + (a1 - a0) * step as f32 / steps as f32;
+        points.push(point(angle, outer));
     }
-    for step in (0..=steps).rev() {
-        let angle = start + (end - start) * step as f32 / steps as f32;
-        points.push(center + egui::vec2(angle.cos(), angle.sin()) * inner);
+    // Outer-end corner.
+    push_corner(&mut points, point(end, outer), et(end), -er(end), r, steps);
+    // Inner-end corner: radial edge going in, then back along the inner arc.
+    push_corner(&mut points, point(end, inner), -er(end), -et(end), r, steps);
+    let b0 = end - r / inner;
+    let b1 = start + r / inner;
+    for step in 1..steps {
+        let angle = b0 + (b1 - b0) * step as f32 / steps as f32;
+        points.push(point(angle, inner));
     }
+    // Inner-start corner.
+    push_corner(
+        &mut points,
+        point(start, inner),
+        -et(start),
+        er(start),
+        r,
+        steps,
+    );
     points
+}
+
+fn push_corner(
+    points: &mut Vec<egui::Pos2>,
+    corner: egui::Pos2,
+    t_in: egui::Vec2,
+    t_out: egui::Vec2,
+    r: f32,
+    steps: usize,
+) {
+    // For a right-angle corner the arc center sits r in both tangent
+    // directions from the sharp corner.
+    let arc_center = corner + (t_out - t_in) * r;
+    let start = -t_out;
+    let end = t_in;
+    let a0 = start.y.atan2(start.x);
+    let a1 = end.y.atan2(end.x);
+    let mut delta = a1 - a0;
+    while delta > std::f32::consts::PI {
+        delta -= std::f32::consts::TAU;
+    }
+    while delta < -std::f32::consts::PI {
+        delta += std::f32::consts::TAU;
+    }
+    for step in 0..=steps {
+        let angle = a0 + delta * step as f32 / steps as f32;
+        points.push(arc_center + egui::vec2(angle.cos(), angle.sin()) * r);
+    }
+}
+
+/// Ear-clipping triangulation for a simple (possibly concave) polygon.
+fn triangulate(points: &[egui::Pos2]) -> Vec<[u32; 3]> {
+    let n = points.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut area = 0.0_f32;
+    for index in 0..n {
+        let a = points[index];
+        let b = points[(index + 1) % n];
+        area += a.x * b.y - b.x * a.y;
+    }
+    let clockwise = area < 0.0;
+    let mut remaining: Vec<usize> = (0..n).collect();
+    let mut triangles = Vec::with_capacity(n - 2);
+    while remaining.len() > 3 {
+        let count = remaining.len();
+        let mut clipped = false;
+        for index in 0..count {
+            let prev = remaining[(index + count - 1) % count];
+            let curr = remaining[index];
+            let next = remaining[(index + 1) % count];
+            let a = points[prev];
+            let b = points[curr];
+            let c = points[next];
+            let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+            let convex = if clockwise { cross < 0.0 } else { cross > 0.0 };
+            if !convex {
+                continue;
+            }
+            let blocked = remaining.iter().any(|&other| {
+                other != prev
+                    && other != curr
+                    && other != next
+                    && point_in_triangle(points[other], a, b, c)
+            });
+            if blocked {
+                continue;
+            }
+            triangles.push([prev as u32, curr as u32, next as u32]);
+            remaining.remove(index);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if remaining.len() == 3 {
+        triangles.push([
+            remaining[0] as u32,
+            remaining[1] as u32,
+            remaining[2] as u32,
+        ]);
+    }
+    triangles
+}
+
+fn point_in_triangle(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> bool {
+    let d1 = (p.x - b.x) * (a.y - b.y) - (a.x - b.x) * (p.y - b.y);
+    let d2 = (p.x - c.x) * (b.y - c.y) - (b.x - c.x) * (p.y - c.y);
+    let d3 = (p.x - a.x) * (c.y - a.y) - (c.x - a.x) * (p.y - a.y);
+    let has_negative = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_positive = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_negative && has_positive)
 }
 
 /// GIF length matters only when clipping a video; image→GIF is a still image.
@@ -1721,6 +1817,14 @@ fn gif_length_at(pointer: egui::Pos2, center: egui::Pos2) -> Option<u32> {
         .map(|(seconds, _)| seconds)
 }
 
+/// Angular bounds of a ring segment, with the first segment centered at the
+/// top of the wheel and `gap` radians left open on either side.
+fn segment_angles(index: usize, count: usize, gap: f32) -> (f32, f32) {
+    let span = std::f32::consts::TAU / count as f32;
+    let base = -std::f32::consts::FRAC_PI_2 - span * 0.5 + index as f32 * span;
+    (base + gap, base + span - gap)
+}
+
 fn segment_at(pointer: egui::Pos2, center: egui::Pos2, count: usize) -> Option<usize> {
     if count == 0 {
         return None;
@@ -1735,7 +1839,7 @@ fn segment_at(pointer: egui::Pos2, center: egui::Pos2, count: usize) -> Option<u
         angle += std::f32::consts::TAU;
     }
     let span = std::f32::consts::TAU / count as f32;
-    Some(((angle / span).floor() as usize).min(count - 1))
+    Some((((angle + span * 0.5) / span).floor() as usize) % count)
 }
 
 fn unique_output(input: &Path, ext: &str) -> PathBuf {
@@ -1968,6 +2072,20 @@ mod tests {
                 pill.right_bottom(),
             ] {
                 assert!(corner.distance(center) < CENTER_RADIUS);
+            }
+        }
+    }
+
+    #[test]
+    fn segment_hit_testing_matches_the_painted_ring() {
+        let center = egui::pos2(280.0, 280.0);
+        for count in [3, 5, 6] {
+            for index in 0..count {
+                let (start, end) = segment_angles(index, count, 0.0);
+                let mid = (start + end) * 0.5;
+                let point = center
+                    + egui::vec2(mid.cos(), mid.sin()) * ((INNER_RADIUS + OUTER_RADIUS) * 0.5);
+                assert_eq!(segment_at(point, center, count), Some(index));
             }
         }
     }
