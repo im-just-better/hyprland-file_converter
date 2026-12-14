@@ -14,7 +14,8 @@ mouse cursor when you ask for one.
 - **Double-tap Alt** anywhere to open the YouTube link wheel (MP3/MP4 via
   `yt-dlp`)
 - **Drag a file** onto the link wheel to switch it to the format ring
-- Clean white-and-grey wheel with rounded segments and a charcoal hover
+- Clean light wheel: white backdrop, three grey surface shades, rounded
+  segments and a charcoal hover
 - GIF length chooser (3–60 seconds) and live progress in the wheel center
 - Image, audio, video and 3D-model conversion
 - Lightweight background daemon and optional login autostart, so wheels open

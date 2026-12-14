@@ -37,12 +37,12 @@ const CENTER_RADIUS: f32 = 132.0;
 /// Corner radius of each ring segment, so the choices get soft pill-like edges.
 const SEGMENT_RADIUS: f32 = 14.0;
 
-// Monochrome light theme: a soft grey card, white segments and a charcoal
-// hover. Keeping it to whites and greys makes the wheel calm and minimal.
-const BACKING: egui::Color32 = egui::Color32::from_rgb(244, 244, 245);
-const SEGMENT: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
-const SEGMENT_HOVER: egui::Color32 = egui::Color32::from_rgb(24, 24, 27);
-const LABEL: egui::Color32 = egui::Color32::from_rgb(82, 82, 91);
+// Light monochrome theme: white is only the backdrop; the ring and center card
+// use distinct grey shades, with a dark charcoal hover.
+const BACKING: egui::Color32 = egui::Color32::WHITE;
+const SEGMENT: egui::Color32 = egui::Color32::from_rgb(212, 212, 216);
+const SEGMENT_HOVER: egui::Color32 = egui::Color32::from_rgb(63, 63, 70);
+const LABEL: egui::Color32 = egui::Color32::from_rgb(39, 39, 42);
 
 /// Clip lengths offered when converting a video to GIF.
 const GIF_LENGTHS: [u32; 6] = [3, 5, 10, 15, 30, 60];
@@ -689,11 +689,8 @@ impl WheelApp {
                 let hovered = pointer
                     .and_then(|pos| gif_length_at(pos, center))
                     .is_some_and(|value| value == seconds);
-                let fill = if hovered { SEGMENT_HOVER } else { BACKING };
-                let stroke =
-                    egui::Stroke::new(1.0_f32, if hovered { SEGMENT_HOVER } else { BORDER });
+                let fill = if hovered { SEGMENT_HOVER } else { SEGMENT };
                 painter.rect_filled(pill, egui::Rounding::same(10.0), fill);
-                painter.rect_stroke(pill, egui::Rounding::same(10.0), stroke);
                 painter.text(
                     pill.center(),
                     egui::Align2::CENTER_CENTER,
@@ -1605,7 +1602,8 @@ fn paint_backing(painter: &egui::Painter, center: egui::Pos2) {
 /// One rounded annular sector. Drawn as a triangle mesh instead of
 /// `Shape::convex_polygon`: an annular sector is concave along its inner arc,
 /// which made the old polygon fill and stroke spill a stray line into each
-/// segment.
+/// segment. The mesh also gets a one-pixel transparent rim, because a raw mesh
+/// has hard edges and looks jagged on the rounded corners.
 fn paint_rounded_sector(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -1622,14 +1620,48 @@ fn paint_rounded_sector(
         SEGMENT_RADIUS,
     );
     let triangles = triangulate(&outline);
+    let normals = outline_normals(&outline);
+    let feathering = 1.0_f32;
+
     let mut mesh = egui::Mesh::default();
+    // Opaque interior vertices, then an outer ring of transparent vertices.
     for point in &outline {
         mesh.colored_vertex(*point, fill);
     }
+    for (point, normal) in outline.iter().zip(&normals) {
+        mesh.colored_vertex(*point + *normal * feathering, egui::Color32::TRANSPARENT);
+    }
+
+    let edge = outline.len() as u32;
     for [a, b, c] in triangles {
         mesh.add_triangle(a, b, c);
     }
+    for index in 0..edge {
+        let next = (index + 1) % edge;
+        mesh.add_triangle(index, next, edge + index);
+        mesh.add_triangle(next, edge + next, edge + index);
+    }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Outward unit normals for a simple polygon boundary.
+fn outline_normals(points: &[egui::Pos2]) -> Vec<egui::Vec2> {
+    let count = points.len();
+    let mut area = 0.0_f32;
+    for index in 0..count {
+        let a = points[index];
+        let b = points[(index + 1) % count];
+        area += a.x * b.y - b.x * a.y;
+    }
+    let orientation = if area >= 0.0 { 1.0 } else { -1.0 };
+    (0..count)
+        .map(|index| {
+            let prev = points[(index + count - 1) % count];
+            let next = points[(index + 1) % count];
+            let tangent = (next - prev).normalized();
+            egui::vec2(tangent.y, -tangent.x) * orientation
+        })
+        .collect()
 }
 
 fn rounded_sector_outline(
@@ -1640,7 +1672,10 @@ fn rounded_sector_outline(
     end: f32,
     radius: f32,
 ) -> Vec<egui::Pos2> {
-    let steps = 8;
+    let steps = 10;
+    // Sample the arcs finely enough that the curves stay smooth on a 1x
+    // display, where a coarse ring would show flat facets.
+    let arc_steps = (((end - start).abs() / 0.035).ceil() as usize).clamp(12, 96);
     // Leave a small gap between neighbours; the rounded corners provide most
     // of the visual separation.
     let r = radius.min((outer - inner) * 0.45);
@@ -1660,8 +1695,8 @@ fn rounded_sector_outline(
     );
     let a0 = start + r / outer;
     let a1 = end - r / outer;
-    for step in 1..steps {
-        let angle = a0 + (a1 - a0) * step as f32 / steps as f32;
+    for step in 1..arc_steps {
+        let angle = a0 + (a1 - a0) * step as f32 / arc_steps as f32;
         points.push(point(angle, outer));
     }
     // Outer-end corner.
@@ -1670,8 +1705,8 @@ fn rounded_sector_outline(
     push_corner(&mut points, point(end, inner), -er(end), -et(end), r, steps);
     let b0 = end - r / inner;
     let b1 = start + r / inner;
-    for step in 1..steps {
-        let angle = b0 + (b1 - b0) * step as f32 / steps as f32;
+    for step in 1..arc_steps {
+        let angle = b0 + (b1 - b0) * step as f32 / arc_steps as f32;
         points.push(point(angle, inner));
     }
     // Inner-start corner.
@@ -1776,9 +1811,12 @@ fn point_in_triangle(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2)
     let d1 = (p.x - b.x) * (a.y - b.y) - (a.x - b.x) * (p.y - b.y);
     let d2 = (p.x - c.x) * (b.y - c.y) - (b.x - c.x) * (p.y - c.y);
     let d3 = (p.x - a.x) * (c.y - a.y) - (c.x - a.x) * (p.y - a.y);
-    let has_negative = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let has_positive = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(has_negative && has_positive)
+    // Points on an edge do not block an ear; with finely sampled arcs many
+    // boundary points are nearly collinear, and treating them as inside would
+    // leave holes in the mesh.
+    const EPSILON: f32 = 1e-4;
+    (d1 > EPSILON && d2 > EPSILON && d3 > EPSILON)
+        || (d1 < -EPSILON && d2 < -EPSILON && d3 < -EPSILON)
 }
 
 /// GIF length matters only when clipping a video; image→GIF is a still image.

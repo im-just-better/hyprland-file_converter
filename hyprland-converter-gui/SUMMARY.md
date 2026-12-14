@@ -47,8 +47,9 @@ It ships as a self-contained AppImage.
    - Conversions and downloads run on worker threads
 
 5. **Presentation**
-   - Light, translucent, frameless wheel window with a soft grey card
-   - Monochrome white/grey theme, rounded ring segments, progress bar and
+   - Light, translucent, frameless wheel window: white backdrop with layered
+     grey ring and center surfaces
+   - Monochrome theme with anti-aliased rounded ring segments, progress bar and
      status messages
    - Bundled icon used for the tray and the desktop entry
 
