@@ -1,4 +1,4 @@
-//! 3D mesh loading, conversion and a tiny wireframe preview renderer.
+//! 3D mesh loading and conversion.
 //!
 //! Supported formats:
 //!   * read:  OBJ, STL, PLY, glTF, GLB
@@ -7,7 +7,6 @@
 //! Geometry only: materials and textures are intentionally not carried over.
 
 use anyhow::{Context, Result, bail};
-use image::{Rgba, RgbaImage};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -25,10 +24,7 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    pub fn vertex_count(&self) -> usize {
-        self.positions.len()
-    }
-
+    #[cfg(test)]
     pub fn triangle_count(&self) -> usize {
         self.indices.len()
     }
@@ -570,106 +566,6 @@ fn write_glb(mesh: &Mesh, output: &Path) -> Result<()> {
     writer.write_all(&binary)?;
     writer.flush()?;
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Preview
-// ---------------------------------------------------------------------------
-
-/// Render a soft isometric wireframe onto a transparent square image.
-pub fn preview(mesh: &Mesh, size: usize) -> RgbaImage {
-    let size = size.max(32);
-    let mut image = RgbaImage::from_pixel(size as u32, size as u32, Rgba([0, 0, 0, 0]));
-    if mesh.positions.is_empty() || mesh.indices.is_empty() {
-        return image;
-    }
-
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for p in &mesh.positions {
-        for axis in 0..3 {
-            min[axis] = min[axis].min(p[axis]);
-            max[axis] = max[axis].max(p[axis]);
-        }
-    }
-    let center = [
-        (min[0] + max[0]) * 0.5,
-        (min[1] + max[1]) * 0.5,
-        (min[2] + max[2]) * 0.5,
-    ];
-    let extent = (max[0] - min[0])
-        .max(max[1] - min[1])
-        .max(max[2] - min[2])
-        .max(0.0001);
-    let scale = size as f32 * 0.74 / extent;
-
-    let (sin_yaw, cos_yaw) = 0.65_f32.sin_cos();
-    let (sin_pitch, cos_pitch) = (-0.42_f32).sin_cos();
-
-    let project = |point: [f32; 3]| -> [f32; 2] {
-        let p = sub(point, center);
-        let x = p[0] * cos_yaw + p[2] * sin_yaw;
-        let z = -p[0] * sin_yaw + p[2] * cos_yaw;
-        let y = p[1] * cos_pitch - z * sin_pitch;
-        [size as f32 * 0.5 + x * scale, size as f32 * 0.5 - y * scale]
-    };
-
-    let stride = (mesh.indices.len() / 6000).max(1);
-    let color = [110_u8, 139, 255];
-    for triangle in mesh.indices.iter().step_by(stride) {
-        let points = [
-            project(mesh.positions[triangle[0] as usize]),
-            project(mesh.positions[triangle[1] as usize]),
-            project(mesh.positions[triangle[2] as usize]),
-        ];
-        for edge in 0..3 {
-            draw_soft_line(&mut image, points[edge], points[(edge + 1) % 3], color);
-        }
-    }
-
-    image
-}
-
-fn draw_soft_line(image: &mut RgbaImage, from: [f32; 2], to: [f32; 2], color: [u8; 3]) {
-    let mut x0 = from[0].round() as i32;
-    let mut y0 = from[1].round() as i32;
-    let x1 = to[0].round() as i32;
-    let y1 = to[1].round() as i32;
-    let dx = (x1 - x0).abs();
-    let dy = -(y1 - y0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut error = dx + dy;
-
-    loop {
-        stamp(image, x0, y0, color);
-        if x0 == x1 && y0 == y1 {
-            break;
-        }
-        let doubled = 2 * error;
-        if doubled >= dy {
-            error += dy;
-            x0 += sx;
-        }
-        if doubled <= dx {
-            error += dx;
-            y0 += sy;
-        }
-    }
-}
-
-fn stamp(image: &mut RgbaImage, x: i32, y: i32, color: [u8; 3]) {
-    let width = image.width() as i32;
-    let height = image.height() as i32;
-    for (dx, dy, alpha) in [(0, 0, 210_u8), (1, 0, 70), (0, 1, 70)] {
-        let px = x + dx;
-        let py = y + dy;
-        if px < 0 || py < 0 || px >= width || py >= height {
-            continue;
-        }
-        let pixel = image.get_pixel_mut(px as u32, py as u32);
-        *pixel = Rgba([color[0], color[1], color[2], alpha]);
-    }
 }
 
 // ---------------------------------------------------------------------------

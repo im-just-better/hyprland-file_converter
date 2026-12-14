@@ -13,11 +13,11 @@
 //! A double-tap opens the same wheel with a link field in the center instead:
 //! paste a YouTube URL, then pick MP3 or MP4 to download it with `yt-dlp`.
 //!
-//! If no file is found, the normal GUI opens instead so the user can browse.
+//! The app is wheel-only: if no supported file is found, nothing opens.
 
 use crate::{
     ACCENT, BORDER, CARD, ConvertOptions, ERROR, FAINT, Kind, MODEL_ACCENT, MUTED, SUCCESS, TEXT,
-    WARN, convert_file_with_progress, extension_of, file_name, human_size, run_app,
+    WARN, convert_file_with_progress, extension_of, file_name, human_size,
 };
 use eframe::egui;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -53,15 +53,15 @@ const FILE_MANAGERS: &[&str] = &[
 // Entry points
 // ---------------------------------------------------------------------------
 
-/// Opens the wheel for `input`, or the normal GUI when no file is available.
+/// Opens the wheel for `input`. Does nothing when no supported file is
+/// available; the app is wheel-only and has no separate converter window.
 pub fn run_wheel(input: Option<PathBuf>) -> eframe::Result<()> {
-    let input = match input.or_else(file_from_clipboard) {
-        Some(path) => path,
-        None => return run_app(None),
+    let Some(input) = input.or_else(file_from_clipboard) else {
+        return Ok(());
     };
     let kind = Kind::from_path(&input);
     if kind == Kind::Other {
-        return run_app(Some(input));
+        return Ok(());
     }
 
     let options = eframe::NativeOptions {
@@ -161,7 +161,8 @@ fn debug_timing(label: &str, started: Instant) {
 }
 
 /// Long-running background process started at login. It keeps the AppImage
-/// mount alive and opens wheel/GUI windows on request without a cold start.
+/// mount alive, owns the tray icon, and opens wheel windows on request without
+/// a cold start.
 pub fn run_daemon() {
     let socket = socket_path();
     // Autostart and the Hyprland start hook can both fire; only keep one.
@@ -180,6 +181,9 @@ pub fn run_daemon() {
         }
     };
     let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+
+    // Keep the tray handle alive for the whole daemon lifetime.
+    let _tray = crate::tray::spawn();
 
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
@@ -204,7 +208,7 @@ pub fn run_daemon() {
     let _ = std::fs::remove_file(&socket);
 }
 
-fn spawn_self(args: &[&str]) {
+pub(crate) fn spawn_self(args: &[&str]) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -418,7 +422,7 @@ fn socket_path() -> PathBuf {
     dir.join("hyprland-converter.sock")
 }
 
-fn send_daemon(request: &str) -> bool {
+pub(crate) fn send_daemon(request: &str) -> bool {
     match UnixStream::connect(socket_path()) {
         Ok(mut stream) => stream.write_all(request.as_bytes()).is_ok(),
         Err(_) => false,

@@ -120,7 +120,7 @@ cat > "$AUTOSTART" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Hyprland Converter Daemon
-Comment=Keeps the converter's Alt format wheel ready
+Comment=Keeps the Alt wheels ready and adds a tray icon
 Exec="$WRAPPER" --daemon
 Terminal=false
 NoDisplay=true
@@ -257,5 +257,6 @@ echo "  config:     $HYPR_LUA (sources the hotkey snippet)"
 echo
 echo "Usage: select a file in Thunar, then hold Alt until the wheel appears."
 echo "       Or double-tap Alt anywhere to download a YouTube link."
-echo "Open the full GUI from your app launcher or with: $WRAPPER"
+echo "The app now lives in your system tray. Left-click the tray icon for the"
+echo "YouTube wheel; right-click it for Convert a file… or Quit."
 echo "Remove with: $0 --uninstall"
