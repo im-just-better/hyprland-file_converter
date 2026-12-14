@@ -40,8 +40,8 @@ const SEGMENT_RADIUS: f32 = 14.0;
 // Light monochrome theme: white is only the backdrop; the ring and center card
 // use distinct grey shades, with a dark charcoal hover.
 const BACKING: egui::Color32 = egui::Color32::WHITE;
-const SEGMENT: egui::Color32 = egui::Color32::from_rgb(212, 212, 216);
-const SEGMENT_HOVER: egui::Color32 = egui::Color32::from_rgb(63, 63, 70);
+const SEGMENT: egui::Color32 = egui::Color32::from_rgb(196, 196, 202);
+const SEGMENT_HOVER: egui::Color32 = egui::Color32::from_rgb(51, 51, 56);
 const LABEL: egui::Color32 = egui::Color32::from_rgb(39, 39, 42);
 
 /// Clip lengths offered when converting a video to GIF.
@@ -1007,23 +1007,6 @@ impl LinkWheelApp {
         self.file_app = Some(app);
     }
 
-    fn paste_clipboard(&mut self) {
-        let Some(text) = clipboard_text() else {
-            self.status = WheelStatus::Error("The clipboard is empty.".into());
-            return;
-        };
-        match normalize_youtube_url(&text) {
-            Some(url) => {
-                self.url = url;
-                self.status = WheelStatus::Idle;
-            }
-            None => {
-                self.url = text;
-                self.status = WheelStatus::Error("That is not a YouTube link.".into());
-            }
-        }
-    }
-
     fn start_download(&mut self, ctx: &egui::Context, action: LinkAction) {
         if matches!(self.status, WheelStatus::Running(_)) {
             return;
@@ -1105,14 +1088,15 @@ impl LinkWheelApp {
         }
         let edit_id = egui::Id::new("link-url");
         let focused = ctx.memory(|memory| memory.has_focus(edit_id));
-        let mut refocus = false;
 
+        // A single rounded surface: the frame paints the field, and the text
+        // edit itself is frameless so it cannot draw a second rectangle inside
+        // it. The field is centered in the wheel.
         egui::Area::new(egui::Id::new("link-input"))
             .order(egui::Order::Foreground)
-            .fixed_pos(center + egui::vec2(-114.0, -64.0))
+            .fixed_pos(center + egui::vec2(-112.0, -19.0))
             .show(ctx, |ui| {
-                ui.set_width(228.0);
-                ui.visuals_mut().extreme_bg_color = BACKING;
+                ui.set_width(224.0);
                 ui.visuals_mut().widgets.inactive.fg_stroke.color = TEXT;
                 ui.visuals_mut().widgets.hovered.fg_stroke.color = TEXT;
                 ui.visuals_mut().widgets.active.fg_stroke.color = TEXT;
@@ -1121,16 +1105,17 @@ impl LinkWheelApp {
                 ui.vertical_centered(|ui| {
                     egui::Frame::none()
                         .fill(BACKING)
-                        .rounding(12.0)
+                        .rounding(14.0)
                         .stroke(egui::Stroke::new(
-                            1.0_f32,
+                            if focused { 1.5_f32 } else { 1.0_f32 },
                             if focused { TEXT } else { BORDER },
                         ))
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.url)
                                     .id(edit_id)
-                                    .desired_width(206.0)
+                                    .frame(false)
+                                    .desired_width(196.0)
                                     .font(egui::FontId::proportional(13.0))
                                     .text_color(TEXT)
                                     .hint_text(
@@ -1138,25 +1123,13 @@ impl LinkWheelApp {
                                             .size(12.0)
                                             .color(FAINT),
                                     )
-                                    .margin(egui::vec2(9.0, 8.0)),
+                                    .margin(egui::vec2(14.0, 10.0)),
                             );
                         });
-                    ui.add_space(6.0);
-                    let paste = ui.add(
-                        egui::Button::new(egui::RichText::new("Paste").size(11.0).color(ACCENT))
-                            .fill(egui::Color32::WHITE)
-                            .rounding(10.0)
-                            .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                            .min_size(egui::vec2(54.0, 22.0)),
-                    );
-                    if paste.clicked() {
-                        self.paste_clipboard();
-                        refocus = true;
-                    }
                 });
             });
 
-        if !self.focused_once || refocus {
+        if !self.focused_once {
             self.focused_once = true;
             ctx.memory_mut(|memory| memory.request_focus(edit_id));
             ctx.request_repaint();
@@ -1322,7 +1295,7 @@ impl LinkWheelApp {
             }
             WheelStatus::Idle => {
                 painter.text(
-                    center + egui::vec2(0.0, 30.0),
+                    center + egui::vec2(0.0, 38.0),
                     egui::Align2::CENTER_CENTER,
                     "or drop a file here",
                     egui::FontId::proportional(10.5),
