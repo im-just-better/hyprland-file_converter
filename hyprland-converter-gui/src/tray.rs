@@ -54,10 +54,8 @@ impl ksni::Tray for ConverterTray {
         "Hyprland Converter".into()
     }
 
-    fn icon_name(&self) -> String {
-        "hyprland-converter".into()
-    }
-
+    // No `icon_name`: tray hosts prefer it and cache the themed image, so an old
+    // icon would outlive an update.
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         vec![ICON.clone()]
     }
