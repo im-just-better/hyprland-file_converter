@@ -91,12 +91,7 @@ export ARCH
 # Build tools are more reliable when extracted instead of mounted via FUSE.
 export APPIMAGE_EXTRACT_AND_RUN=1
 
-# Keep the packaged icon in sync with the source artwork.
-if command -v rsvg-convert >/dev/null 2>&1 && [[ -f assets/icon.svg ]]; then
-    rsvg-convert -w 512 -h 512 assets/icon.svg -o assets/hyprland-converter.png
-elif [[ ! -f assets/hyprland-converter.png ]]; then
-    die "assets/hyprland-converter.png is missing and rsvg-convert is unavailable"
-fi
+[[ -f assets/hyprland-converter.png ]] || die "assets/hyprland-converter.png is missing"
 
 # ---------------------------------------------------------------------------
 # 3. Assemble AppDir

@@ -202,8 +202,8 @@ Output: `dist/HyprlandConverter-x86_64.AppImage`.
 The script downloads `linuxdeploy`, its GTK plugin, and `appimagetool` into
 `.appimage-tools/` (cached between runs). Build-host requirements: `cargo`,
 `curl`, `patchelf`, `gdk-pixbuf-query-loaders`, `gtk-update-icon-cache`,
-`update-desktop-database`, and `rsvg-convert` (optional, to regenerate the icon
-from `assets/icon.svg`).
+and `update-desktop-database`. The app and tray icon is
+`assets/hyprland-converter.png`.
 
 ## Command-line modes
 
