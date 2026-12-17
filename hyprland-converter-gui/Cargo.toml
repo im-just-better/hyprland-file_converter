@@ -2,6 +2,7 @@
 name = "hyprland_converter_gui"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 description = "A radial file converter for Wayland desktops"
 license = "MIT"
 repository = "https://github.com/yourusername/hyprland-converter-gui"

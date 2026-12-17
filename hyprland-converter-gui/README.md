@@ -4,7 +4,10 @@ A tray-resident, wheel-only file converter for Wayland desktops built with
 `egui`/`eframe`. There is no full converter window: the app starts in the
 system tray, and its only UI is the radial wheel.
 
-![Alt format wheel](assets/wheel.png)
+<p align="center">
+  <img src="assets/wheel.png" alt="Format wheel for an image" width="380">
+  <img src="assets/wheel-link.png" alt="YouTube link wheel" width="380">
+</p>
 
 ## How it works
 
@@ -18,8 +21,8 @@ system tray, and its only UI is the radial wheel.
 
 ## Features
 
-- **Alt format wheel**: select a file in your file manager and hold **Alt** for 450 ms to
-  get a radial format picker around the cursor, with the file name in the center
+- **Alt format wheel**: select a file in your file manager and hold **Alt** for
+  450 ms to get a radial format picker, with the file name in the center
 - **YouTube link wheel**: double-tap **Alt**, paste a link, and download it as
   MP3, MP4 (up to 1080p) or MP4 720p with `yt-dlp`
 - **File drops on the wheel**: dropping a file onto the link wheel switches it to
@@ -27,11 +30,11 @@ system tray, and its only UI is the radial wheel.
 - **GIF length chooser**: picking GIF for a video asks for a 3–60 second clip
   before converting
 - **Live progress**: the wheel center shows a progress bar for conversions and
-  downloads
+  downloads; **Esc** cancels a conversion and removes the unfinished file
 - **Clean light theme**: a white backdrop with layered grey surfaces, smoothly
   rounded segments and a charcoal hover, so it stays calm over any wallpaper
-- **Safe output naming**: outputs never overwrite the input; byte-identical
-  names get a `_converted` suffix
+- **Safe output naming**: outputs never overwrite existing files; taken names
+  get a `_converted` suffix
 - **Tray icon**: runs headless in the background, starts at login via the
   optional installer, and keeps the wheels opening instantly
 - Accepts a file path on the command line, so it also works as a file manager custom
@@ -59,11 +62,15 @@ PNG, JPG/JPEG, BMP, GIF, WebP, TIFF
 
 Photos can be saved as a normal single-frame **GIF**. GIF inputs can also target
 GIF to flatten an animation to its first frame; the output is a still GIF.
+Transparent areas become white in JPG, photos keep the rotation set by the camera,
+and images with a wrong extension are still recognised.
 
 ### Audio and video (via `ffmpeg`)
 - Audio: MP3, WAV, FLAC, AAC, OGG, M4A, WMA
 - Video: MP4, MOV, AVI, MKV, WMV, WebM, FLV, MPG, MPEG
-- **Video → GIF**: choose a 3, 5, 10, 15, 30 or 60 second clip in the wheel
+- **Video → GIF**: choose a 3, 5, 10, 15, 30 or 60 second clip in the wheel; the
+  GIF is at most 480 pixels wide
+- **Cover art** is kept in MP3 and FLAC and left out of other audio formats
 - **Video → audio**: extracts the first audio track to MP3 or another audio
   format
 
@@ -73,10 +80,8 @@ GIF to flatten an animation to its first frame; the output is a still GIF.
 
 ## Alt format wheel
 
-![Alt format wheel](assets/wheel.png)
-
 Select a file in any graphical file manager, then **hold Alt** until the
-wheel appears around the mouse cursor. The selected file's name is in the
+wheel appears. The selected file's name is in the
 center, and the target formats are arranged in a ring. Click a format to
 convert immediately; the wheel closes when the file is saved.
 
@@ -85,6 +90,11 @@ Clicking **GIF** for a video opens a small length chooser in the center (3, 5,
 to the ring without converting. During a conversion **Esc** cancels it and removes
 the unfinished file. Long conversions show a progress bar in the
 center; short ones switch straight to the saved file name.
+
+<p align="center">
+  <img src="assets/wheel-gif.png" alt="Choosing the GIF length" width="320">
+  <img src="assets/wheel-progress.png" alt="A running conversion" width="320">
+</p>
 
 Under the hood the gesture asks the focused file manager to copy its selection,
 reads the `text/uri-list` clipboard entry, and sends the wheel request to the
@@ -95,10 +105,9 @@ stray Alt press never opens a window.
 ## YouTube link wheel
 
 **Double-tap Alt** anywhere to open the link wheel. A link already in the
-clipboard is filled in automatically; otherwise paste one with **Ctrl+V**.
-Pick **MP3**, **MP4** (up to 1080p), or **MP4 720p** in the
-ring to download. The center shows live progress, and finished files are saved
-to your download folder as `<title> [<video-id>].<ext>`.
+clipboard is filled in automatically; otherwise paste one with **Ctrl+V**. Pick
+**MP3**, **MP4** (up to 1080p), or **MP4 720p** in the ring to download. The center
+shows live progress, and finished files are saved to your download folder as `<title> [<video-id>].<ext>`.
 
 Drop a file onto this wheel instead of pasting a link and it switches to the
 format ring for that file, so the same shortcut handles both files and YouTube
@@ -114,8 +123,8 @@ keeping Alt held opens the format wheel for the selected file.
 ## Tray icon
 
 Opening the app without arguments starts the daemon and registers a
-StatusNotifier tray icon. A tray host such as Waybar is required for the icon to
-be visible.
+StatusNotifier tray icon. It needs a tray host such as Waybar or Plasma; GNOME
+needs the AppIndicator extension.
 
 - **Left-click** the icon: open the YouTube link wheel
 - **Right-click**: *Open YouTube link wheel*, *Convert a file…*, *Quit*
@@ -238,7 +247,7 @@ format wheel for that file.
 
 ## XWayland note
 
-`winit` 0.28/0.30 (used by current stable `eframe`) only emits file-drop events
+`winit` 0.28 (used by `eframe` 0.24) only emits file-drop events
 on X11, not on native Wayland. To make dropping a file onto the link wheel work,
 the wheel starts through XWayland when both `WAYLAND_DISPLAY` and `DISPLAY` are
 set. Most compositors provide XWayland by default; niri needs
@@ -253,15 +262,15 @@ set. Most compositors provide XWayland by default; niri needs
 
 ## Requirements
 
-- Rust 1.85+ (built and tested with a current stable toolchain)
+- Rust 1.89+ (built and tested with a current stable toolchain)
 - `ffmpeg` for audio/video (images work without it)
 - `yt-dlp` for YouTube downloads from the double-tap link wheel
 - `wl-clipboard` to read the selected file and copied links
 - Membership of the `input` group for the Alt gestures (not needed on Hyprland
   with a Lua config)
 - A StatusNotifier tray host (Waybar, etc.) for the tray icon
-- XWayland for drag-and-drop on Wayland (optional; pasting links works without
-  it)
+- XWayland (optional) for drag and drop, and for opening at the cursor on labwc,
+  Wayfire and river
 
 ## License
 

@@ -45,14 +45,19 @@ does nothing; the tray icon is already there.
 
 ## Alt format wheel
 
+<img src="assets/wheel.png" alt="Format wheel for an image" width="360">
+
 1. Select a file in your file manager (see [Supported file managers](#supported-file-managers)).
-2. **Hold Alt** until the radial wheel appears around the mouse cursor.
+2. **Hold Alt** until the radial wheel appears at the mouse cursor.
 3. The file name is in the center; formats are arranged in a ring.
 4. Click a format to convert. The wheel shows a progress bar and closes when the
    file is saved.
 5. For a video, clicking **GIF** first asks for the clip length (3–60 seconds).
    Press **Esc** to go back to the ring.
 6. Press **Esc** during a conversion to cancel it. The unfinished file is removed.
+
+<img src="assets/wheel-gif.png" alt="Choosing the GIF length" width="300">
+<img src="assets/wheel-progress.png" alt="A running conversion" width="300">
 
 On some desktops the wheel opens in the middle of the screen instead, or needs the
 file to be copied first; see [Desktop support](#desktop-support).
@@ -154,6 +159,8 @@ map C shell -f hyprland-converter %f
 ```
 
 ## YouTube link wheel
+
+<img src="assets/wheel-link.png" alt="YouTube link wheel" width="360">
 
 1. **Double-tap Alt** anywhere (a quick second press within 450 ms).
 2. A link that is already in the clipboard is filled in automatically. Otherwise
@@ -290,11 +297,12 @@ The AppImage does not bundle `ffmpeg`.
 
 ### "Unsupported file type"
 
-Only files with a known media extension are accepted. See the list above.
+Only files with a known media extension are accepted. See
+[Supported file types](#supported-file-types).
 
 ### Conversion fails
 
-Check the status message (it contains ffmpeg's error), that the output folder
+Check the status message (it names the cause that ffmpeg reported), that the output folder
 exists, and that you have write permission there.
 
 ## Thunar custom action (optional)
@@ -308,16 +316,16 @@ To convert a file directly from Thunar's context menu:
    - **Appearance conditions**: select the file types you want
 3. Right-click a file → **Convert with Hyprland Converter**.
 
-The wheel for that file opens around the cursor.
+The wheel for that file opens.
 
 ## Requirements
 
-- Rust 1.85+ (only when building from source)
+- Rust 1.89+ (only when building from source)
 - `ffmpeg` for audio/video
 - `yt-dlp` for YouTube downloads
 - `wl-clipboard` to read the selected file and copied links
 - Membership of the `input` group for the Alt gestures (not needed on Hyprland with a
   Lua config)
 - A StatusNotifier tray host such as Waybar for the tray icon
-- XWayland for drag-and-drop on Wayland (optional; pasting links and the tray
-  picker work without it)
+- XWayland (optional) for drag and drop, and for opening at the cursor on labwc,
+  Wayfire and river

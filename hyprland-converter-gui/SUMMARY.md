@@ -14,6 +14,8 @@ through radial wheels:
 
 It ships as a self-contained AppImage.
 
+<img src="assets/wheel.png" alt="Format wheel for an image" width="360">
+
 ## Features
 
 1. **Tray daemon**
@@ -25,9 +27,9 @@ It ships as a self-contained AppImage.
 
 2. **Alt format wheel**
    - Captures the focused file manager's selection via `text/uri-list`
-   - Radial format pills around the cursor, with the file name in the center
+   - Radial format ring at the cursor, with the file name in the center
    - Only valid target formats for the input kind
-   - Safe output naming (`_converted` suffix, never overwrites the input)
+   - Safe output naming (`_converted` suffix, never overwrites existing files)
    - GIF length chooser for video → GIF
    - Live ffmpeg progress in the center
    - `Esc` closes the wheel and cancels a running conversion
@@ -47,7 +49,7 @@ It ships as a self-contained AppImage.
    - Conversions and downloads run on worker threads
 
 5. **Presentation**
-   - Light, translucent, frameless wheel window: white backdrop with layered
+   - Light, frameless, transparent window: white backdrop with a soft shadow and
      grey ring and center surfaces
    - Monochrome theme with anti-aliased rounded ring segments, progress bar and
      status messages
@@ -117,7 +119,7 @@ focused terminal. The wheel then uses a file the user has copied.
    asks the focused file manager for Ctrl+C, reads `text/uri-list`, and sends the
    wheel request to the daemon. Clipboard polling is tight (~25 ms) so the wheel
    opens as soon as the selection is copied.
-5. **XWayland for drag and drop.** `winit` 0.28/0.30 (used by eframe 0.24) only
+5. **XWayland for drag and drop.** `winit` 0.28 (used by eframe 0.24) only
    emits file-drop events on X11. On a Wayland session with `DISPLAY` set, wheel
    processes force `WINIT_UNIX_BACKEND=x11`. `HYPR_CONVERTER_NATIVE_WAYLAND=1`
    opts out, and the wheel retries on native Wayland if the X11 backend fails.

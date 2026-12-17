@@ -5,19 +5,25 @@ It runs quietly in the system tray and opens a radial format wheel when you ask
 for one. It started on Hyprland and also supports Sway, KDE Plasma, niri, labwc,
 Wayfire, river and, with one extra step, GNOME and COSMIC.
 
-![Alt format wheel](hyprland-converter-gui/assets/wheel.png)
+<p align="center">
+  <img src="hyprland-converter-gui/assets/wheel.png" alt="Format wheel for an image" width="380">
+  <img src="hyprland-converter-gui/assets/wheel-link.png" alt="YouTube link wheel" width="380">
+</p>
 
 ## Highlights
 
 - **Tray-first**: launching the app with no arguments adds a tray icon and opens
   no window
-- **Hold Alt** with a file selected in any graphical file manager to open the radial format wheel
+- **Hold Alt** with a file selected in any graphical file manager to open the
+  radial format wheel
 - **Double-tap Alt** anywhere to open the YouTube link wheel (MP3/MP4 via
   `yt-dlp`)
 - **Drag a file** onto the link wheel to switch it to the format ring
-- Clean light wheel: white backdrop, three grey surface shades, rounded
-  segments and a charcoal hover
-- GIF length chooser (3–60 seconds) and live progress in the wheel center
+- Opens right at the mouse cursor on Hyprland, Sway, KDE Plasma, niri, labwc and
+  Wayfire
+- Clean light wheel: white backdrop, grey rounded segments and a charcoal hover
+- GIF length chooser (3–60 seconds) and live progress in the wheel center; **Esc**
+  cancels a conversion
 - Image, audio, video and 3D-model conversion
 - Lightweight background daemon and optional login autostart, so wheels open
   instantly
@@ -57,8 +63,9 @@ Install the Alt hotkeys, the tray autostart and the app launcher:
 ```
 
 Run it inside the desktop you want to set up. It writes a wrapper in
-`~/.local/bin`, a desktop launcher and an autostart entry, adds a start line to
-the Hyprland, Sway or labwc config and a window rule to the niri config, and lists anything left for you to do.
+`~/.local/bin`, a desktop launcher and an autostart entry. It also adds a start
+line to the Hyprland, Sway or labwc config or a window rule to the niri config,
+and lists anything left for you to do.
 
 ## Tray menu
 
@@ -81,6 +88,6 @@ the Hyprland, Sway or labwc config and a window rule to the niri config, and lis
 - Membership of the `input` group for the Alt gestures, except on Hyprland with a
   Lua config
 - A Wayland desktop with a StatusNotifier tray host such as Waybar or Plasma
-  (GNOME needs the AppIndicator extension). XWayland is used for drag and drop when available; without working
-  XWayland the wheels fall back to native Wayland and drag and drop is
-  unavailable.
+  (GNOME needs the AppIndicator extension)
+- XWayland (optional) for drag and drop, and for opening at the cursor on labwc,
+  Wayfire and river. Without it the wheels use native Wayland.
