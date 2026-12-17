@@ -36,6 +36,8 @@ const INNER_RADIUS: f32 = 150.0;
 const CENTER_RADIUS: f32 = 132.0;
 /// Corner radius of each ring segment, so the choices get soft like my dih
 const SEGMENT_RADIUS: f32 = 14.0;
+/// Space between neighbouring buttons, in pixels at the middle of the ring.
+const SEGMENT_GAP: f32 = 12.0;
 
 const BACKING: egui::Color32 = egui::Color32::WHITE;
 const SEGMENT: egui::Color32 = egui::Color32::from_rgb(196, 196, 202);
@@ -671,7 +673,7 @@ impl WheelApp {
                 MUTED,
             );
         } else {
-            let gap = 1.5 / OUTER_RADIUS;
+            let gap = SEGMENT_GAP / (INNER_RADIUS + OUTER_RADIUS);
             for (index, format) in self.formats.iter().enumerate() {
                 let (start, end) = segment_angles(index, count, gap);
                 let hovered = self.hovered == Some(index);
@@ -1237,7 +1239,7 @@ impl LinkWheelApp {
             None
         };
 
-        let gap = 1.5 / OUTER_RADIUS;
+        let gap = SEGMENT_GAP / (INNER_RADIUS + OUTER_RADIUS);
         for (index, action) in LINK_ACTIONS.iter().enumerate() {
             let (start, end) = segment_angles(index, count, gap);
             let hovered = self.hovered == Some(index);
