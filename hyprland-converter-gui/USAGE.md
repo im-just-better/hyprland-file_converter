@@ -67,13 +67,18 @@ file, never overwriting it).
 | Hyprland | read automatically | at the cursor |
 | Sway | read automatically | at the cursor |
 | KDE Plasma | read automatically, needs `/dev/uinput` access | at the cursor |
-| niri, labwc, Wayfire, river and other wlroots-style compositors | read automatically | where the compositor puts it, usually centered |
+| niri | read automatically | at the cursor |
+| labwc, Wayfire, river and other wlroots-style compositors | read automatically | at the cursor, needs XWayland |
 | GNOME, COSMIC, others | copy the file with **Ctrl+C** first, then hold Alt | where the compositor puts it |
 
 Wayland has no common way to find the focused window, type into it or place a
 window at the cursor, so each desktop needs its own approach. GNOME and COSMIC do
 not tell which window is focused. Typing Ctrl+C blindly could interrupt a program
 in a terminal, so there the wheel uses the file you copied yourself.
+
+On labwc, Wayfire and river only XWayland windows can position themselves. Without
+XWayland, or with `HYPR_CONVERTER_NATIVE_WAYLAND=1`, the compositor chooses the
+position, usually the center.
 
 ### Permission for the Alt gestures
 

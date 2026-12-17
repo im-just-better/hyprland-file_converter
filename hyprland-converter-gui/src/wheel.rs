@@ -63,8 +63,9 @@ fn open_window(app: impl eframe::App + 'static) -> eframe::Result<()> {
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top();
-    if let Some(position) = desktop::initial_position(WHEEL_SIZE) {
-        viewport = viewport.with_position(position);
+    let cursor = desktop::cursor();
+    if let Some(cursor) = &cursor {
+        viewport = viewport.with_position(cursor.wheel_position(WHEEL_SIZE));
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -74,10 +75,38 @@ fn open_window(app: impl eframe::App + 'static) -> eframe::Result<()> {
         "Hyprland Converter",
         options,
         Box::new(move |_| {
-            desktop::place_wheel(WHEEL_SIZE);
-            Box::new(app)
+            let placed = desktop::place_wheel(WHEEL_SIZE, cursor.clone());
+            Box::new(Window {
+                app,
+                cursor: cursor.filter(|_| !placed),
+            })
         }),
     )
+}
+
+/// Corrects the position of a wheel that had to place itself.
+struct Window<A> {
+    app: A,
+    cursor: Option<desktop::Cursor>,
+}
+
+impl<A: eframe::App> eframe::App for Window<A> {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // X11 scaling makes the wheel larger and is only known by now.
+        let scale = ctx.pixels_per_point();
+        if let Some(cursor) = self.cursor.take()
+            && scale != 1.0
+        {
+            let [x, y] = cursor.wheel_position(WHEEL_SIZE * scale);
+            let position = egui::pos2(x / scale, y / scale);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+        }
+        self.app.update(ctx, frame);
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        self.app.clear_color(visuals)
+    }
 }
 
 fn close(ctx: &egui::Context) {

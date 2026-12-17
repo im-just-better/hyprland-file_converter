@@ -89,7 +89,8 @@ It ships as a self-contained AppImage.
 |---|---|---|---|
 | Hyprland | IPC socket | IPC socket | IPC socket |
 | Sway | wlr-foreign-toplevel | virtual-keyboard | `swaymsg` |
-| niri, labwc, Wayfire, river, … | wlr-foreign-toplevel | virtual-keyboard | compositor |
+| niri | wlr-foreign-toplevel | virtual-keyboard | layer-shell overlay, IPC socket |
+| labwc, Wayfire, river, … | wlr-foreign-toplevel | virtual-keyboard | layer-shell overlay, X11 |
 | KDE Plasma | KWin script | uinput | KWin script |
 | GNOME, COSMIC, others | unknown | not attempted | compositor |
 
@@ -121,8 +122,11 @@ focused terminal. The wheel then uses a file the user has copied.
    opts out, and the wheel retries on native Wayland if the X11 backend fails.
 6. **Wheel placement.** The wheel is a frameless, translucent, always-on-top
    window; once mapped, `desktop::place_wheel` centers it on the cursor where the
-   desktop has an interface for that. Elsewhere its fixed size makes tiling
-   compositors float it at a position of their choice.
+   desktop has an interface for that. niri and wlroots-style compositors do not
+   share the cursor position, so `wayland::cursor` covers every output with an
+   invisible layer-shell surface until the pointer enters one. niri then moves the
+   wheel over IPC; elsewhere the wheel requests its position through XWayland.
+   Without either, the compositor chooses the position.
 7. **Progress reporting.** ffmpeg runs with `-progress pipe:1`; the wheel parses
    `out_time_ms` against the clip length or ffprobe duration and draws a real
    progress bar (falling back to a travelling segment until data arrives).

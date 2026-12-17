@@ -21,20 +21,35 @@ HYPR_LUA="$HOME/.config/hypr/hyprland.lua"
 HYPR_CONF="$HOME/.config/hypr/hyprland.conf"
 SWAY_CONF="$HOME/.config/sway/config"
 LABWC_AUTOSTART="$HOME/.config/labwc/autostart"
+NIRI_CONF="$HOME/.config/niri/config.kdl"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MARK_START="-- >>> hyprland-converter (auto-installed) START"
 MARK_END="-- <<< hyprland-converter (auto-installed) END"
 # The same markers for config files with # comments.
 HASH_START="# >>> hyprland-converter (auto-installed) START"
 HASH_END="# <<< hyprland-converter (auto-installed) END"
+SLASH_START="// >>> hyprland-converter (auto-installed) START"
+SLASH_END="// <<< hyprland-converter (auto-installed) END"
+# niri paints borders as a solid square behind windows, which shows through the
+# transparent corners of the wheel.
+NIRI_RULE='window-rule {
+    match app-id="^hyprland-converter-wheel$"
+    open-floating true
+    draw-border-with-background false
+    focus-ring { off; }
+    border { off; }
+    shadow { off; }
+}'
 
-# Prints hyprland, sway, labwc, kde, gnome, the lowercase name of another
+# Prints hyprland, niri, sway, labwc, kde, gnome, the lowercase name of another
 # desktop, or nothing outside a graphical session.
 detect_desktop() {
     local names=":${XDG_CURRENT_DESKTOP:-}:"
     names="${names,,}"
     if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
         echo hyprland
+    elif [ -n "${NIRI_SOCKET:-}" ]; then
+        echo niri
     elif [ -n "${SWAYSOCK:-}" ]; then
         echo sway
     elif [ -n "${LABWC_PID:-}" ] || [[ "$names" == *:labwc:* ]]; then
@@ -53,7 +68,7 @@ backup() {
     cp "$1" "$1.bak.$(date +%Y%m%d%H%M%S)"
 }
 
-# add_block FILE START END LINE: appends a marked line once.
+# add_block FILE START END TEXT: appends a marked block once.
 add_block() {
     local file="$1" start="$2" end="$3" line="$4"
     if [ -f "$file" ]; then
@@ -128,6 +143,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     for config in "$HYPR_CONF" "$SWAY_CONF" "$LABWC_AUTOSTART"; do
         remove_block "$config" "$HASH_START" "$HASH_END"
     done
+    remove_block "$NIRI_CONF" "$SLASH_START" "$SLASH_END"
     reload_hyprland
     echo "Hyprland Converter integration removed."
     exit 0
@@ -352,6 +368,13 @@ case "$DESKTOP" in
         NOTES+=("Add this line to [autostart] in ~/.config/wayfire.ini: converter = $WRAPPER --daemon")
         ;;
     niri)
+        if [ -f "$NIRI_CONF" ]; then
+            add_block "$NIRI_CONF" "$SLASH_START" "$SLASH_END" "$NIRI_RULE"
+            CONFIG="$NIRI_CONF"
+        else
+            NOTES+=("Add this to your niri config to hide the border around the wheel:
+$NIRI_RULE")
+        fi
         NOTES+=("If you start niri without niri-session, add to ~/.config/niri/config.kdl: spawn-at-startup \"$WRAPPER\" \"--daemon\"")
         ;;
     gnome)

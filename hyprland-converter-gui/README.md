@@ -45,7 +45,8 @@ system tray, and its only UI is the radial wheel.
 | Hyprland | read automatically | at the cursor |
 | Sway | read automatically | at the cursor |
 | KDE Plasma | read automatically, needs `/dev/uinput` access | at the cursor |
-| niri, labwc, Wayfire, river and other wlroots-style compositors | read automatically | where the compositor puts it, usually centered |
+| niri | read automatically | at the cursor |
+| labwc, Wayfire, river and other wlroots-style compositors | read automatically | at the cursor, needs XWayland |
 | GNOME, COSMIC, others | copy the file with **Ctrl+C** first, then hold Alt | where the compositor puts it |
 
 See [Desktop support](USAGE.md#desktop-support) for the permissions and the
@@ -147,6 +148,8 @@ their config (after a backup):
 - **Hyprland, `hyprland.conf`**: an `exec-once` line
 - **Sway**: an `exec` line in `~/.config/sway/config`
 - **labwc**: a line in `~/.config/labwc/autostart`
+- **niri**: a window rule in `~/.config/niri/config.kdl` that hides the border
+  around the wheel
 
 For river, Wayfire and a manually started niri it prints the line to add. It
 also reports missing permissions and tools, but never runs `sudo` itself. Then it

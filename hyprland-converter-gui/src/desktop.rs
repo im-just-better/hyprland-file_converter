@@ -8,17 +8,20 @@
 //! |--------------------------------|------------------|------------------|-----------|
 //! | Hyprland                       | IPC              | IPC              | IPC       |
 //! | Sway                           | foreign-toplevel | virtual-keyboard | IPC       |
-//! | niri, labwc, river, Wayfire, … | foreign-toplevel | virtual-keyboard | automatic |
+//! | niri                           | foreign-toplevel | virtual-keyboard | overlay, IPC |
+//! | labwc, river, Wayfire, …       | foreign-toplevel | virtual-keyboard | overlay, X11 |
 //! | KDE Plasma                     | KWin script      | uinput           | KWin script |
 //! | GNOME, COSMIC, others          | unknown          | not attempted    | automatic |
 //!
-//! "Automatic" leaves the position to the compositor. When the focus is unknown
+//! "Overlay" finds the cursor with an invisible layer-shell surface. "X11" means
+//! the wheel positions itself, which only XWayland windows can do. "Automatic"
+//! leaves the position to the compositor. When the focus is unknown
 //! nothing is typed, because Ctrl+C would interrupt a focused terminal; the
 //! caller then uses a file the user has copied.
 
 use crate::{input, kwin, wayland};
-use serde_json::Value;
-use std::io::{Read, Write};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -42,6 +45,7 @@ pub enum Focus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Desktop {
     Hyprland,
+    Niri,
     Sway,
     Kde,
     Other,
@@ -53,6 +57,8 @@ impl Desktop {
         let names = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
         if set("HYPRLAND_INSTANCE_SIGNATURE") {
             Self::Hyprland
+        } else if set("NIRI_SOCKET") {
+            Self::Niri
         } else if set("SWAYSOCK") {
             Self::Sway
         } else if names
@@ -70,7 +76,7 @@ pub fn focus() -> Focus {
     let focus = match Desktop::current() {
         Desktop::Hyprland => hyprland_focus(),
         Desktop::Kde => kwin::focus(),
-        Desktop::Sway | Desktop::Other => None,
+        Desktop::Niri | Desktop::Sway | Desktop::Other => None,
     };
     focus.unwrap_or_else(wayland::focus)
 }
@@ -92,22 +98,45 @@ pub fn has_compositor_gestures() -> bool {
         && config.is_some_and(|dir| dir.join("hypr/hyprland-converter.lua").is_file())
 }
 
-/// Where an X11 window of this size should open, if the cursor is known.
-pub fn initial_position(size: f32) -> Option<[f32; 2]> {
-    (Desktop::current() == Desktop::Hyprland)
-        .then(|| hyprland_position(size))
-        .flatten()
+/// The cursor and the output it is on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cursor {
+    /// Name of the output, such as `DP-1`. Empty when unknown.
+    pub output: String,
+    /// Bounds of the output in layout coordinates.
+    pub area: Area,
+    /// Cursor position in layout coordinates.
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Cursor {
+    /// Top-left corner, in layout coordinates, for a wheel of this size.
+    pub fn wheel_position(&self, size: f32) -> [f32; 2] {
+        self.area.fit(size, self.x, self.y)
+    }
+}
+
+/// Finds the cursor. Call it before the wheel opens, because the wheel would
+/// cover the overlay. `None` on desktops that place the wheel by themselves.
+pub fn cursor() -> Option<Cursor> {
+    match Desktop::current() {
+        Desktop::Hyprland => hyprland_cursor(),
+        Desktop::Niri | Desktop::Other => wayland::cursor(),
+        Desktop::Sway | Desktop::Kde => None,
+    }
 }
 
 /// Floats the freshly opened wheel under the cursor. Wayland windows cannot
 /// position themselves, so this asks the compositor, retrying until the window
-/// has been mapped. Does nothing on desktops without such an interface.
-pub fn place_wheel(size: f32) {
-    let place: fn(f32) -> bool = match Desktop::current() {
-        Desktop::Hyprland => hyprland_place,
-        Desktop::Sway => sway_place,
-        Desktop::Kde => kwin::place_wheel,
-        Desktop::Other => return,
+/// has been mapped. Returns false on desktops without such an interface.
+pub fn place_wheel(size: f32, cursor: Option<Cursor>) -> bool {
+    let place: Box<dyn Fn(f32) -> bool + Send> = match (Desktop::current(), cursor) {
+        (Desktop::Hyprland, _) => Box::new(hyprland_place),
+        (Desktop::Sway, _) => Box::new(sway_place),
+        (Desktop::Kde, _) => Box::new(kwin::place_wheel),
+        (Desktop::Niri, Some(cursor)) => Box::new(move |size| niri_place(size, &cursor)),
+        (Desktop::Niri, None) | (Desktop::Other, _) => return false,
     };
     std::thread::spawn(move || {
         for _ in 0..25 {
@@ -117,14 +146,15 @@ pub fn place_wheel(size: f32) {
             std::thread::sleep(Duration::from_millis(40));
         }
     });
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Area {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
+pub struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
 }
 
 impl Area {
@@ -195,7 +225,7 @@ fn hyprland_copy() -> bool {
     )
 }
 
-fn hyprland_position(size: f32) -> Option<[f32; 2]> {
+fn hyprland_cursor() -> Option<Cursor> {
     let cursor = hyprland_json("cursorpos")?;
     let (x, y) = (cursor["x"].as_f64()? as f32, cursor["y"].as_f64()? as f32);
     let monitors = hyprland_json("monitors")?;
@@ -203,10 +233,13 @@ fn hyprland_position(size: f32) -> Option<[f32; 2]> {
         .as_array()?
         .iter()
         .filter_map(hyprland_monitor_area)
-        .find(|area| area.contains(x, y));
-    Some(area.map_or([x - size / 2.0, y - size / 2.0], |area| {
-        area.fit(size, x, y)
-    }))
+        .find(|area| area.contains(x, y))?;
+    Some(Cursor {
+        output: String::new(),
+        area,
+        x,
+        y,
+    })
 }
 
 /// Monitor bounds in layout coordinates: Hyprland reports physical pixels, so
@@ -227,9 +260,10 @@ fn hyprland_monitor_area(monitor: &Value) -> Option<Area> {
 }
 
 fn hyprland_place(size: f32) -> bool {
-    let Some([x, y]) = hyprland_position(size) else {
+    let Some(cursor) = hyprland_cursor() else {
         return false;
     };
+    let [x, y] = cursor.wheel_position(size);
     let window = format!("class:{WHEEL_CLASS}");
     hyprland_dispatch(
         &format!("hl.dsp.window.float({{ window = \"{window}\", action = \"enable\" }})"),
@@ -259,6 +293,64 @@ fn hyprland_wheel_is_at(x: f32, y: f32) -> bool {
                     && close(&client["at"][1], y)
             })
         })
+}
+
+// ---------------------------------------------------------------------------
+// niri
+// ---------------------------------------------------------------------------
+
+/// Sends one request and returns the `Ok` part of the reply.
+fn niri_request(request: &Value) -> Option<Value> {
+    let mut stream = UnixStream::connect(std::env::var_os("NIRI_SOCKET")?).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .ok()?;
+    stream.write_all(format!("{request}\n").as_bytes()).ok()?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).ok()?;
+    let reply: Value = serde_json::from_str(&reply).ok()?;
+    reply.get("Ok").cloned()
+}
+
+fn niri_wheel() -> Option<Value> {
+    let windows = niri_request(&json!("Windows"))?;
+    let mut windows = windows["Windows"].as_array()?.iter();
+    windows
+        .find(|window| window["app_id"] == WHEEL_CLASS)
+        .cloned()
+}
+
+fn niri_place(size: f32, cursor: &Cursor) -> bool {
+    let Some(id) = niri_wheel().and_then(|window| window["id"].as_u64()) else {
+        return false;
+    };
+    let act = |action: Value| niri_request(&json!({ "Action": action })).is_some();
+
+    // The wheel opens on the focused output, which may not have the cursor.
+    act(json!({ "MoveWindowToMonitor": { "id": id, "output": cursor.output } }));
+    act(json!({ "MoveWindowToFloating": { "id": id } }));
+
+    // Absolute positions exclude bars, but windows report theirs including
+    // them. Moving by the difference avoids having to know the bars.
+    let Some([left, top]) = niri_wheel().as_ref().and_then(niri_window_position) else {
+        return false;
+    };
+    let [x, y] = cursor.wheel_position(size);
+    act(json!({ "MoveFloatingWindow": {
+        "id": id,
+        "x": { "AdjustFixed": x - cursor.area.x - left },
+        "y": { "AdjustFixed": y - cursor.area.y - top },
+    } }))
+}
+
+/// Position on the output. Missing for tiled windows.
+fn niri_window_position(window: &Value) -> Option<[f32; 2]> {
+    let layout = &window["layout"];
+    let along = |axis: usize| {
+        let part = |name: &str| layout[name][axis].as_f64();
+        Some((part("tile_pos_in_workspace_view")? + part("window_offset_in_tile")?) as f32)
+    };
+    Some([along(0)?, along(1)?])
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +431,6 @@ fn sway_wheel_area(node: &Value) -> Option<Area> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn keeps_the_wheel_inside_the_monitor() {
@@ -372,6 +463,18 @@ mod tests {
                 height: 1920.0
             })
         );
+    }
+
+    #[test]
+    fn reads_niri_window_positions() {
+        let floating = json!({"layout": {
+            "tile_pos_in_workspace_view": [520.0, 220.5], "window_offset_in_tile": [2.0, 2.0]
+        }});
+        assert_eq!(niri_window_position(&floating), Some([522.0, 222.5]));
+        let tiled = json!({"layout": {
+            "tile_pos_in_workspace_view": null, "window_offset_in_tile": [0.0, 0.0]
+        }});
+        assert_eq!(niri_window_position(&tiled), None);
     }
 
     #[test]

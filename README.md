@@ -30,7 +30,8 @@ Wayfire, river and, with one extra step, GNOME and COSMIC.
 | Hyprland | read automatically | at the cursor |
 | Sway | read automatically | at the cursor |
 | KDE Plasma | read automatically, needs `/dev/uinput` access | at the cursor |
-| niri, labwc, Wayfire, river and other wlroots-style compositors | read automatically | where the compositor puts it, usually centered |
+| niri | read automatically | at the cursor |
+| labwc, Wayfire, river and other wlroots-style compositors | read automatically | at the cursor, needs XWayland |
 | GNOME, COSMIC, others | copy the file with **Ctrl+C** first, then hold Alt | where the compositor puts it |
 
 Details are in the [usage guide](hyprland-converter-gui/USAGE.md#desktop-support).
@@ -57,7 +58,7 @@ Install the Alt hotkeys, the tray autostart and the app launcher:
 
 Run it inside the desktop you want to set up. It writes a wrapper in
 `~/.local/bin`, a desktop launcher and an autostart entry, adds a start line to
-the Hyprland, Sway or labwc config, and lists anything left for you to do.
+the Hyprland, Sway or labwc config and a window rule to the niri config, and lists anything left for you to do.
 
 ## Tray menu
 
