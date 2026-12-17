@@ -138,11 +138,11 @@ fn title_matches_folder(title: &str, path: &Path) -> bool {
         || title.contains(&parent.to_string_lossy().to_lowercase())
 }
 
-/// Reads plain text from the clipboard. Used by the link wheel for Ctrl+V and
-/// the explicit Paste button; `wl-paste` is the reliable path on Wayland.
+/// Reads plain text from the clipboard, so the link wheel can open with a copied
+/// link filled in. Asking for text avoids fetching a copied image.
 pub fn clipboard_text() -> Option<String> {
     for (program, args) in [
-        ("wl-paste", vec!["--no-newline"]),
+        ("wl-paste", vec!["--no-newline", "--type", "text"]),
         ("xclip", vec!["-selection", "clipboard", "-o"]),
         ("xsel", vec!["--clipboard", "--output"]),
     ] {

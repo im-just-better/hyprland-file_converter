@@ -1,10 +1,9 @@
 //! YouTube links and downloads through `yt-dlp`.
 
-use crate::ring::shorten;
-use std::io::{BufRead, BufReader, Read};
+use crate::job::Job;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::process::Command;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LinkAction {
@@ -55,95 +54,42 @@ impl LinkAction {
 }
 
 /// Downloads a link into the download folder.
-pub fn download(action: LinkAction, url: &str, progress: &AtomicU32) -> Result<PathBuf, String> {
+pub fn download(action: LinkAction, url: &str, job: &Job) -> Result<PathBuf, String> {
     let dir = download_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|err| format!("Cannot create {}: {err}", dir.display()))?;
+    download_to(&dir, action, url, job)
+}
+
+/// Returns the saved file, or the folder when yt-dlp did not print a path.
+fn download_to(dir: &Path, action: LinkAction, url: &str, job: &Job) -> Result<PathBuf, String> {
     let print_file = std::env::temp_dir().join(format!(
         "hyprland-converter-download-{}.path",
         std::process::id()
     ));
-    download_video(action, url, &dir, &print_file, progress)
-}
-
-/// Runs yt-dlp and reports progress through `progress`. Returns the saved file
-/// (or the download folder when yt-dlp did not print a path).
-fn download_video(
-    action: LinkAction,
-    url: &str,
-    dir: &Path,
-    print_file: &Path,
-    progress: &AtomicU32,
-) -> Result<PathBuf, String> {
-    let output_template = dir.join("%(title).120B [%(id)s].%(ext)s");
-    let mut child = Command::new("yt-dlp")
+    let mut command = Command::new("yt-dlp");
+    command
         .args(["--newline", "--no-playlist", "--no-simulate", "--progress"])
         .args(["--progress-template", "download:%(progress._percent_str)s"])
-        .arg("--print-to-file")
-        .arg("after_move:filepath")
-        .arg(print_file)
+        .args(["--print-to-file", "after_move:filepath"])
+        .arg(&print_file)
         .arg("-o")
-        .arg(&output_template)
+        .arg(dir.join("%(title).120B [%(id)s].%(ext)s"))
         .args(action.ytdlp_args())
-        .arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => {
-                "yt-dlp is not installed. Install it with your package manager.".into()
-            }
-            _ => format!("Cannot start yt-dlp: {err}"),
-        })?;
+        .args(["--", url]);
 
-    let stderr = child.stderr.take();
-    let stderr_reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_string(&mut text);
-        }
-        text
+    let result = job.run(&mut command, parse_download_progress);
+    let saved = std::fs::read_to_string(&print_file).ok().and_then(|text| {
+        let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+        Some(PathBuf::from(line.trim()))
     });
+    let _ = std::fs::remove_file(&print_file);
 
-    if let Some(stdout) = child.stdout.take() {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if let Some(fraction) = parse_download_progress(&line) {
-                        // yt-dlp downloads video and audio separately and resets
-                        // its percentage between them. Keep the bar monotonic,
-                        // capped below 100% until post-processing really finishes.
-                        let value = (fraction.clamp(0.0, 1.0) * 995.0).round() as u32;
-                        if value > progress.load(Ordering::Relaxed) {
-                            progress.store(value, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let status = child.wait();
-    let stderr = stderr_reader.join().unwrap_or_default();
-    let saved = std::fs::read_to_string(print_file).ok().and_then(|text| {
-        text.lines()
-            .rev()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(PathBuf::from)
-    });
-    let _ = std::fs::remove_file(print_file);
-
-    if status.map(|status| status.success()).unwrap_or(false) {
-        Ok(saved.unwrap_or_else(|| dir.to_path_buf()))
-    } else {
-        Err(download_error(&stderr))
+    match result {
+        Ok(Ok(())) => Ok(saved.unwrap_or_else(|| dir.to_path_buf())),
+        Ok(Err(errors)) => Err(download_error(&errors)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err("yt-dlp is not installed.".into()),
+        Err(err) => Err(format!("Cannot run yt-dlp: {err}")),
     }
 }
 
@@ -221,26 +167,48 @@ fn parse_download_progress(line: &str) -> Option<f32> {
 }
 
 fn download_error(stderr: &str) -> String {
-    let first_error = stderr.lines().rev().find(|line| line.contains("ERROR:"));
-    let line = first_error
-        .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
-        .unwrap_or("yt-dlp failed")
+    let mut lines = stderr.lines().rev().map(str::trim);
+    let line = lines
+        .clone()
+        .find_map(|line| line.strip_prefix("ERROR:"))
+        .or_else(|| lines.find(|line| !line.is_empty()))
+        .unwrap_or("stopped unexpectedly")
         .trim();
-    let line = line.strip_prefix("ERROR:").unwrap_or(line).trim();
-    format!("yt-dlp: {}", shorten(line, 90))
+    // Drop the "[youtube] VIDEO_ID: " prefix.
+    let message = line
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(": "))
+        .map_or(line, |(_, message)| message);
+    format!("yt-dlp: {message}")
 }
 
+/// The user's download folder, which has a translated name on many systems.
 fn download_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR") {
-        let path = PathBuf::from(dir);
-        if !path.as_os_str().is_empty() {
-            return path;
-        }
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = set("HOME").map(PathBuf::from).unwrap_or_default();
+    set("XDG_DOWNLOAD_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let config = set("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+            let text = std::fs::read_to_string(config.join("user-dirs.dirs")).ok()?;
+            parse_download_dir(&text, &home)
+        })
+        .unwrap_or_else(|| home.join("Downloads"))
+}
+
+/// Reads `XDG_DOWNLOAD_DIR="$HOME/Name"` from `user-dirs.dirs`.
+fn parse_download_dir(text: &str, home: &Path) -> Option<PathBuf> {
+    let value = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?
+        .trim_matches('"');
+    match value.strip_prefix("$HOME") {
+        // "$HOME/" alone means that the folder is disabled.
+        Some(name) => Some(name.trim_matches('/'))
+            .filter(|name| !name.is_empty())
+            .map(|name| home.join(name)),
+        None => Some(PathBuf::from(value)).filter(|path| path.is_absolute()),
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join("Downloads");
-    }
-    PathBuf::from("Downloads")
 }
 
 #[cfg(test)]
@@ -327,6 +295,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn names_the_cause_of_ytdlp_errors() {
+        let errors = "WARNING: old\nERROR: [youtube] jNQXAC9IVRw: Video unavailable\n";
+        assert_eq!(download_error(errors), "yt-dlp: Video unavailable");
+        assert_eq!(download_error("boom\n\n"), "yt-dlp: boom");
+        assert_eq!(download_error(""), "yt-dlp: stopped unexpectedly");
+    }
+
+    #[test]
+    fn finds_translated_download_folders() {
+        let home = Path::new("/home/me");
+        let find = |text| parse_download_dir(text, home);
+        assert_eq!(
+            find("# comment\nXDG_DOWNLOAD_DIR=\"$HOME/Letöltések\"\n"),
+            Some(home.join("Letöltések"))
+        );
+        assert_eq!(
+            find("XDG_DOWNLOAD_DIR=\"/data/dl\""),
+            Some("/data/dl".into())
+        );
+        assert_eq!(find("XDG_DOWNLOAD_DIR=\"$HOME/\""), None);
+        assert_eq!(find("XDG_MUSIC_DIR=\"$HOME/Music\""), None);
+    }
+
     /// Manual end-to-end check of the exact yt-dlp invocation used by the
     /// wheel. Ignored by default because it needs network access.
     #[test]
@@ -336,18 +328,11 @@ mod tests {
             return;
         }
         let dir = temp_dir("ytdlp");
-        let progress = AtomicU32::new(0);
-        let print_file = dir.join("saved.path");
-        let saved = download_video(
-            LinkAction::Mp4Small,
-            "https://youtu.be/jNQXAC9IVRw",
-            &dir,
-            &print_file,
-            &progress,
-        )
-        .unwrap();
+        let job = Job::default();
+        let url = "https://youtu.be/jNQXAC9IVRw";
+        let saved = download_to(&dir, LinkAction::Mp4Small, url, &job).unwrap();
         assert!(saved.is_file(), "{} should exist", saved.display());
-        assert!(progress.load(Ordering::Relaxed) > 0);
+        assert_eq!(job.fraction(), 1.0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

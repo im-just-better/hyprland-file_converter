@@ -266,17 +266,26 @@ fn transform_point(matrix: &Mat4, point: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn transform_normal(matrix: &Mat4, normal: [f32; 3]) -> [f32; 3] {
-    normalize([
-        matrix[0][0] * normal[0] + matrix[1][0] * normal[1] + matrix[2][0] * normal[2],
-        matrix[0][1] * normal[0] + matrix[1][1] * normal[1] + matrix[2][1] * normal[2],
-        matrix[0][2] * normal[0] + matrix[1][2] * normal[1] + matrix[2][2] * normal[2],
-    ])
+/// The upper 3x3 part turned into a matrix for normals, and whether the
+/// transform mirrors. Normals need the inverse transpose, or they tilt on
+/// stretched objects; the cofactors equal it up to a scale.
+fn normal_matrix(matrix: &Mat4) -> ([[f32; 3]; 3], bool) {
+    let [x, y, z] = [0, 1, 2].map(|i| [matrix[i][0], matrix[i][1], matrix[i][2]]);
+    let cofactors = [cross(y, z), cross(z, x), cross(x, y)];
+    let mirrored = (0..3).map(|i| x[i] * cofactors[0][i]).sum::<f32>() < 0.0;
+    let sign = if mirrored { -1.0 } else { 1.0 };
+    (cofactors.map(|column| column.map(|v| v * sign)), mirrored)
 }
 
 fn load_gltf(path: &Path) -> Result<Mesh> {
-    let (document, buffers, _images) =
-        gltf::import(path).with_context(|| format!("Could not read glTF {}", path.display()))?;
+    // Skips the textures, which are not converted and may be missing.
+    let read = || {
+        let gltf::Gltf { document, blob } = gltf::Gltf::open(path)?;
+        let buffers = gltf::import_buffers(&document, path.parent(), blob)?;
+        gltf::Result::Ok((document, buffers))
+    };
+    let (document, buffers) =
+        read().with_context(|| format!("Could not read glTF {}", path.display()))?;
 
     let mut mesh = Mesh::default();
     let mut visited = HashSet::new();
@@ -310,6 +319,7 @@ fn collect_node(
     }
 
     let world = matrix_mul(parent, &node.transform().matrix());
+    let (for_normals, mirrored) = normal_matrix(&world);
 
     if let Some(gltf_mesh) = node.mesh() {
         for primitive in gltf_mesh.primitives() {
@@ -340,13 +350,17 @@ fn collect_node(
             if let Some(normals) = normals
                 && normals.len() == mesh.positions.len() - base as usize
             {
-                mesh.normals
-                    .extend(normals.into_iter().map(|n| transform_normal(&world, n)));
+                let [x, y, z] = for_normals;
+                mesh.normals.extend(normals.into_iter().map(|n| {
+                    normalize([0, 1, 2].map(|i| x[i] * n[0] + y[i] * n[1] + z[i] * n[2]))
+                }));
             }
-            for triangle in indices.as_chunks::<3>().0 {
-                mesh.indices
-                    .push([base + triangle[0], base + triangle[1], base + triangle[2]]);
-            }
+            // Mirroring turns triangles inside out; swap two corners to undo it.
+            mesh.indices
+                .extend(indices.as_chunks::<3>().0.iter().map(|&[a, b, c]| {
+                    let [b, c] = if mirrored { [c, b] } else { [b, c] };
+                    [base + a, base + b, base + c]
+                }));
         }
     }
 
@@ -602,6 +616,25 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normals_follow_stretched_and_mirrored_objects() {
+        // Stretched along x: the normal of the plane x + y = 0 leans to y.
+        let mut stretch = identity_matrix();
+        stretch[0][0] = 2.0;
+        let (columns, mirrored) = normal_matrix(&stretch);
+        assert!(!mirrored);
+        assert_eq!(columns, [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]]);
+
+        let mut mirror = identity_matrix();
+        mirror[0][0] = -1.0;
+        let (columns, mirrored) = normal_matrix(&mirror);
+        assert!(mirrored);
+        assert_eq!(
+            columns,
+            [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        );
+    }
 
     #[test]
     fn ply_polygons_become_triangle_fans() {

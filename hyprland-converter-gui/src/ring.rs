@@ -43,6 +43,37 @@ pub fn label(
     );
 }
 
+/// Like [`label`] inside the center disc, shortened in the middle when the text
+/// is too wide for the disc at that height.
+pub fn center_label(
+    painter: &Painter,
+    center: Pos2,
+    y: f32,
+    size: f32,
+    color: Color32,
+    text: &str,
+) {
+    let edge = y.abs() + size * 0.5;
+    let room = 2.0
+        * (CENTER_RADIUS * CENTER_RADIUS - edge * edge)
+            .max(0.0)
+            .sqrt()
+        - 28.0;
+    let font = FontId::proportional(size);
+    let layout = |text: String| painter.layout_no_wrap(text, font.clone(), color);
+
+    let mut length = text.chars().count().min(200);
+    let mut galley = layout(shorten(text, length));
+    while galley.size().x > room && length > MIN_SHORTENED {
+        // Jump close to the right length, then approach it.
+        let estimate = (length as f32 * room / galley.size().x) as usize + 2;
+        length = estimate.min(length - 1).max(MIN_SHORTENED);
+        galley = layout(shorten(text, length));
+    }
+    let position = center + egui::vec2(0.0, y) - galley.size() * 0.5;
+    painter.galley(position, galley);
+}
+
 /// Paints the ring of buttons.
 pub fn paint_segments<'a>(
     painter: &Painter,
@@ -116,19 +147,39 @@ fn progress_bar(center: Pos2, y: f32) -> egui::Rect {
 
 /// Soft shadow and the light card that holds the ring.
 pub fn paint_backing(painter: &Painter, center: Pos2) {
-    for (growth, alpha) in [(22.0, 10), (15.0, 16), (8.0, 24)] {
-        painter.circle_filled(
-            center,
-            OUTER_RADIUS + growth,
-            Color32::from_rgba_unmultiplied(17, 17, 20, alpha),
-        );
-    }
+    paint_shadow(painter, center);
     painter.circle_filled(center, OUTER_RADIUS + 6.0, BACKING);
     painter.circle_stroke(
         center,
         OUTER_RADIUS + 6.0,
         egui::Stroke::new(1.0_f32, BORDER),
     );
+}
+
+/// A ring that fades out evenly; stacked circles would show their edges.
+fn paint_shadow(painter: &Painter, center: Pos2) {
+    const RINGS: u32 = 8;
+    const POINTS: u32 = 128;
+    const DARKEST: f32 = 50.0;
+    let (inner, outer) = (OUTER_RADIUS + 4.0, WHEEL_SIZE * 0.5 - 2.0);
+
+    let mut mesh = egui::Mesh::default();
+    for ring in 0..=RINGS {
+        let out = ring as f32 / RINGS as f32;
+        let radius = egui::lerp(inner..=outer, out);
+        let alpha = DARKEST * (1.0 - out) * (1.0 - out);
+        let color = Color32::from_black_alpha(alpha.round() as u8);
+        for point in 0..POINTS {
+            let angle = std::f32::consts::TAU * point as f32 / POINTS as f32;
+            mesh.colored_vertex(center + egui::Vec2::angled(angle) * radius, color);
+            if ring > 0 {
+                let (this, next) = (ring * POINTS, ring * POINTS + (point + 1) % POINTS);
+                mesh.add_triangle(this + point, next, this + point - POINTS);
+                mesh.add_triangle(next, next - POINTS, this + point - POINTS);
+            }
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// One rounded annular sector. Drawn as a triangle mesh instead of
@@ -303,12 +354,15 @@ pub fn segment_at(pointer: Pos2, center: Pos2, count: usize) -> Option<usize> {
     Some((((angle + span * 0.5) / span).floor() as usize) % count)
 }
 
-pub fn shorten(text: &str, max_chars: usize) -> String {
+const MIN_SHORTENED: usize = 5;
+
+/// Replaces the middle with "…", which keeps file extensions readable.
+fn shorten(text: &str, max_chars: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max_chars || max_chars < 5 {
+    if chars.len() <= max_chars || max_chars < MIN_SHORTENED {
         return text.to_string();
     }
-    let keep = max_chars / 2 - 1;
+    let keep = (max_chars - 1) / 2;
     let head: String = chars[..keep].iter().collect();
     let tail: String = chars[chars.len() - keep..].iter().collect();
     format!("{head}…{tail}")
@@ -317,6 +371,13 @@ pub fn shorten(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortens_the_middle() {
+        assert_eq!(shorten("photo.png", 9), "photo.png");
+        assert_eq!(shorten("holiday-photo.png", 9), "holi….png");
+        assert_eq!(shorten("őűőűőűőű", 5), "őű…őű");
+    }
 
     #[test]
     fn segment_hit_testing_matches_the_painted_ring() {

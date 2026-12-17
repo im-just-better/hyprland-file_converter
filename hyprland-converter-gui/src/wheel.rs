@@ -6,16 +6,15 @@
 //! a file is dropped onto it. Both close once the file is saved.
 
 use crate::convert::{
-    ConvertOptions, Kind, convert_file_with_progress, extension_of, file_name, human_size,
-    unique_output,
+    ConvertOptions, Kind, convert_file, extension_of, file_name, human_size, unique_output,
 };
+use crate::job::Job;
 use crate::ring::*;
 use crate::youtube::{self, LINK_ACTIONS, LinkAction};
 use crate::{capture, daemon, desktop};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -46,7 +45,8 @@ pub fn run_links() -> eframe::Result<()> {
 /// Opens the format wheel for the file selected in the focused file manager.
 pub fn run_trigger() -> eframe::Result<()> {
     match capture::selected_file() {
-        Some(path) if !daemon::open_wheel(&path) => run_wheel(Some(path)),
+        // Children of the daemon already start fast, so open it right here.
+        Some(path) if daemon::is_child() || !daemon::open_wheel(&path) => run_wheel(Some(path)),
         _ => Ok(()),
     }
 }
@@ -104,6 +104,10 @@ impl<A: eframe::App> eframe::App for Window<A> {
         self.app.update(ctx, frame);
     }
 
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.app.on_exit(gl);
+    }
+
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         self.app.clear_color(visuals)
     }
@@ -122,7 +126,7 @@ enum Status {
     Running {
         label: &'static str,
         started: Instant,
-        progress: Arc<AtomicU32>,
+        job: Arc<Job>,
         result: Receiver<Result<PathBuf, String>>,
     },
     Success {
@@ -133,23 +137,23 @@ enum Status {
 }
 
 impl Status {
-    /// Runs `work` on a thread. It reports its progress in thousandths.
+    /// Runs `work` on a thread.
     fn start(
         ctx: &egui::Context,
         label: &'static str,
-        work: impl FnOnce(&AtomicU32) -> Result<PathBuf, String> + Send + 'static,
+        work: impl FnOnce(&Job) -> Result<PathBuf, String> + Send + 'static,
     ) -> Self {
-        let progress = Arc::new(AtomicU32::new(0));
+        let job = Arc::new(Job::default());
         let (sender, result) = mpsc::channel();
-        let (reported, repaint) = (progress.clone(), ctx.clone());
+        let (worker_job, repaint) = (job.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = sender.send(work(&reported));
+            let _ = sender.send(work(&worker_job));
             repaint.request_repaint();
         });
         Self::Running {
             label,
             started: Instant::now(),
-            progress,
+            job,
             result,
         }
     }
@@ -167,6 +171,15 @@ impl Status {
             Err(TryRecvError::Disconnected) => Self::Error("Stopped unexpectedly.".into()),
             Err(TryRecvError::Empty) => return,
         };
+    }
+
+    /// Stops the job when the window closes and gives it a moment to remove its
+    /// unfinished file.
+    fn cancel(&self) {
+        if let Self::Running { job, result, .. } = self {
+            job.cancel();
+            let _ = result.recv_timeout(Duration::from_secs(3));
+        }
     }
 
     fn is_running(&self) -> bool {
@@ -213,7 +226,7 @@ impl WheelApp {
         let size = std::fs::metadata(&input).map_or(0, |meta| meta.len());
         let formats = wheel_formats(&input, kind);
         Self {
-            name: shorten(&file_name(&input), 22),
+            name: file_name(&input),
             details: format!("{} · {}", kind.label(), human_size(size)),
             labels: formats.iter().map(|ext| ext.to_uppercase()).collect(),
             formats,
@@ -229,12 +242,9 @@ impl WheelApp {
         self.choosing_gif = false;
         let input = self.input.clone();
         let options = self.options;
-        self.status = Status::start(ctx, ext, move |progress| {
+        self.status = Status::start(ctx, ext, move |job| {
             let output = unique_output(&input, ext);
-            let report = |value: f32| {
-                progress.store((value.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
-            };
-            convert_file_with_progress(&input, &output, options, &report)
+            convert_file(&input, &output, options, job)
                 .map(|()| output)
                 .map_err(|err| format!("{err:#}"))
         });
@@ -260,7 +270,7 @@ impl WheelApp {
             19.0,
         );
         paint_center(&painter, center);
-        label(&painter, center, -34.0, 19.0, TEXT, &self.name);
+        center_label(&painter, center, -34.0, 19.0, TEXT, &self.name);
         label(&painter, center, -10.0, 11.0, MUTED, &self.details);
 
         if self.choosing_gif {
@@ -285,13 +295,15 @@ impl WheelApp {
             } else {
                 self.start_conversion(ctx, ext);
             }
-        } else if pointer.is_some_and(|pos| center.distance(pos) < CENTER_RADIUS) {
+        } else if !self.status.is_running()
+            && pointer.is_some_and(|pos| center.distance(pos) < CENTER_RADIUS)
+        {
             close(ctx);
         }
     }
 
     fn paint_status(&self, painter: &egui::Painter, center: egui::Pos2) {
-        let text = |y, size, color, text: &str| label(painter, center, y, size, color, text);
+        let text = |y, size, color, text: &str| center_label(painter, center, y, size, color, text);
         match &self.status {
             Status::Idle => {
                 text(24.0, 13.0, FAINT, "Pick a format");
@@ -300,23 +312,23 @@ impl WheelApp {
             Status::Running {
                 label,
                 started,
-                progress,
+                job,
                 ..
             } => {
                 let title = format!("Converting to {}…", label.to_uppercase());
                 text(14.0, 13.0, ACCENT, &title);
-                let fraction = progress.load(Ordering::Relaxed) as f32 / 1000.0;
                 let elapsed = started.elapsed().as_secs_f32();
-                paint_progress(painter, center, 40.0, fraction, elapsed, "working…");
+                paint_progress(painter, center, 40.0, job.fraction(), elapsed, "working…");
+                text(86.0, 10.5, FAINT, "Esc to cancel");
             }
             Status::Success { saved, .. } => {
                 text(16.0, 14.0, SUCCESS, "Saved");
                 paint_full_bar(painter, center, 42.0);
-                text(62.0, 11.0, MUTED, &shorten(saved, 24));
+                text(62.0, 11.0, MUTED, saved);
             }
             Status::Error(message) => {
                 text(20.0, 13.0, ERROR, "Conversion failed");
-                text(42.0, 10.0, MUTED, &shorten(message, 34));
+                text(42.0, 10.0, MUTED, message);
                 text(62.0, 10.0, FAINT, "Pick another format to retry");
             }
         }
@@ -341,6 +353,10 @@ impl eframe::App for WheelApp {
             .close_when_done(ctx, Duration::from_millis(1100));
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.status.cancel();
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
@@ -348,7 +364,11 @@ impl eframe::App for WheelApp {
 
 /// Target formats for a file, without the one it already has.
 fn wheel_formats(input: &Path, kind: Kind) -> Vec<&'static str> {
-    let source = extension_of(input);
+    let source = match extension_of(input).as_str() {
+        "jpeg" => "jpg".into(),
+        "tif" => "tiff".into(),
+        other => other.to_string(),
+    };
     let all: &[&'static str] = match kind {
         Kind::Image => &["png", "jpg", "webp", "bmp", "gif", "tiff"],
         Kind::Audio => &["mp3", "wav", "flac", "ogg", "m4a", "aac"],
@@ -365,7 +385,7 @@ fn wheel_formats(input: &Path, kind: Kind) -> Vec<&'static str> {
 }
 
 fn paint_gif_chooser(painter: &egui::Painter, center: egui::Pos2, hovered: Option<u32>) {
-    label(painter, center, 10.0, 13.0, MUTED, "GIF length");
+    label(painter, center, 11.0, 13.0, MUTED, "GIF length");
     for (seconds, pill) in gif_choice_rects(center) {
         let (fill, color) = if hovered == Some(seconds) {
             (SEGMENT_HOVER, egui::Color32::WHITE)
@@ -382,7 +402,7 @@ fn paint_gif_chooser(painter: &egui::Painter, center: egui::Pos2, hovered: Optio
             format!("{seconds}s"),
         );
     }
-    label(painter, center, 98.0, 10.5, FAINT, "Esc to go back");
+    label(painter, center, 99.0, 10.5, FAINT, "Esc to go back");
 }
 
 /// GIF length matters only when clipping a video; image→GIF is a still image.
@@ -399,7 +419,7 @@ fn gif_choice_rects(center: egui::Pos2) -> [(u32, egui::Rect); GIF_LENGTHS.len()
     const GAP_Y: f32 = 6.0;
     let total_width = COLUMNS as f32 * WIDTH + (COLUMNS as f32 - 1.0) * GAP_X;
     let start_x = center.x - total_width / 2.0;
-    let start_y = center.y + 22.0;
+    let start_y = center.y + 27.0;
     std::array::from_fn(|index| {
         let column = index % COLUMNS;
         let row = index / COLUMNS;
@@ -468,8 +488,8 @@ impl LinkWheelApp {
 
     fn start_download(&mut self, ctx: &egui::Context, action: LinkAction) {
         self.status = match youtube::normalize_youtube_url(&self.url) {
-            Some(url) => Status::start(ctx, action.label(), move |progress| {
-                youtube::download(action, &url, progress)
+            Some(url) => Status::start(ctx, action.label(), move |job| {
+                youtube::download(action, &url, job)
             }),
             None => Status::Error("Paste a YouTube link first.".into()),
         };
@@ -508,15 +528,15 @@ impl LinkWheelApp {
                                 egui::TextEdit::singleline(&mut self.url)
                                     .id(edit_id)
                                     .frame(false)
-                                    .desired_width(196.0)
-                                    .font(egui::FontId::proportional(13.0))
+                                    .desired_width(224.0)
+                                    .font(egui::FontId::proportional(12.5))
                                     .text_color(TEXT)
                                     .hint_text(
                                         egui::RichText::new("Paste a YouTube link")
                                             .size(12.0)
                                             .color(FAINT),
                                     )
-                                    .margin(egui::vec2(14.0, 10.0)),
+                                    .margin(egui::vec2(12.0, 10.0)),
                             );
                         });
                 });
@@ -551,23 +571,23 @@ impl LinkWheelApp {
         }
         paint_center(&painter, center);
 
-        let text = |y, size, color, text: &str| label(&painter, center, y, size, color, text);
+        let text =
+            |y, size, color, text: &str| center_label(&painter, center, y, size, color, text);
         match &self.status {
             Status::Idle => text(38.0, 10.5, FAINT, "or drop a file here"),
             Status::Running {
                 label,
                 started,
-                progress,
+                job,
                 ..
             } => {
                 text(-22.0, 13.0, ACCENT, &format!("Downloading {label}…"));
-                let fraction = progress.load(Ordering::Relaxed) as f32 / 1000.0;
                 let elapsed = started.elapsed().as_secs_f32();
                 paint_progress(
                     &painter,
                     center,
                     10.0,
-                    fraction,
+                    job.fraction(),
                     elapsed,
                     "contacting YouTube…",
                 );
@@ -575,9 +595,9 @@ impl LinkWheelApp {
             Status::Success { saved, .. } => {
                 text(-10.0, 15.0, SUCCESS, "Saved");
                 paint_full_bar(&painter, center, 18.0);
-                text(40.0, 11.0, MUTED, &shorten(saved, 26));
+                text(40.0, 11.0, MUTED, saved);
             }
-            Status::Error(message) => text(38.0, 10.0, ERROR, &shorten(message, 38)),
+            Status::Error(message) => text(38.0, 10.0, ERROR, message),
         }
     }
 }
@@ -606,6 +626,13 @@ impl eframe::App for LinkWheelApp {
             .close_when_done(ctx, Duration::from_millis(1800));
     }
 
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.status.cancel();
+        if let Some(file_app) = &mut self.file_app {
+            file_app.on_exit(gl);
+        }
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
@@ -616,13 +643,11 @@ fn paint_drop_target(ctx: &egui::Context, painter: &egui::Painter, center: egui:
         let mut files = input.raw.hovered_files.iter();
         files.find_map(|file| file.path.as_deref().map(file_name))
     });
-    let name = name.map_or("image · audio · video · 3D".into(), |name| {
-        shorten(&name, 26)
-    });
+    let name = name.unwrap_or_else(|| "image · audio · video · 3D".into());
     let outline = egui::Stroke::new(2.0_f32, ACCENT);
     painter.circle(center, CENTER_RADIUS, CARD, outline);
     label(painter, center, -14.0, 15.0, TEXT, "Drop to convert");
-    label(painter, center, 14.0, 10.5, MUTED, name);
+    center_label(painter, center, 14.0, 10.5, MUTED, &name);
 }
 
 /// Picks the first dropped entry that the converter can handle.

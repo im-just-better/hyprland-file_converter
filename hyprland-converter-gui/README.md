@@ -82,7 +82,8 @@ convert immediately; the wheel closes when the file is saved.
 
 Clicking **GIF** for a video opens a small length chooser in the center (3, 5,
 10, 15, 30 or 60 seconds) before the conversion starts. Press **Esc** to go back
-to the ring without converting. Long conversions show a progress bar in the
+to the ring without converting. During a conversion **Esc** cancels it and removes
+the unfinished file. Long conversions show a progress bar in the
 center; short ones switch straight to the saved file name.
 
 Under the hood the gesture asks the focused file manager to copy its selection,
@@ -94,10 +95,10 @@ stray Alt press never opens a window.
 ## YouTube link wheel
 
 **Double-tap Alt** anywhere to open the link wheel. A link already in the
-clipboard is filled in automatically; otherwise paste one with **Ctrl+V** or the
-**Paste** button. Pick **MP3**, **MP4** (up to 1080p), or **MP4 720p** in the
+clipboard is filled in automatically; otherwise paste one with **Ctrl+V**.
+Pick **MP3**, **MP4** (up to 1080p), or **MP4 720p** in the
 ring to download. The center shows live progress, and finished files are saved
-to `~/Downloads` as `<title> [<video-id>].<ext>`.
+to your download folder as `<title> [<video-id>].<ext>`.
 
 Drop a file onto this wheel instead of pasting a link and it switches to the
 format ring for that file, so the same shortcut handles both files and YouTube
@@ -107,9 +108,8 @@ Downloads need [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) on `PATH`; the wheel
 shows a clear error when it is missing. `Esc` closes the wheel, and the window
 stays open while a download is running.
 
-Both gestures use a 450 ms window: the
-second quick tap opens the link wheel, while keeping Alt held opens the format
-wheel for the selected file.
+Both gestures use a 450 ms window: the second quick tap opens the link wheel, while
+keeping Alt held opens the format wheel for the selected file.
 
 ## Tray icon
 

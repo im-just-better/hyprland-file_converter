@@ -1,10 +1,11 @@
 //! File kinds, output names and the conversions themselves. Images and 3D models
 //! are converted in-process, audio and video through `ffmpeg`.
 
+use crate::job::Job;
 use crate::mesh;
 use anyhow::{Context, Result, bail};
-use image::{DynamicImage, ImageFormat};
-use std::io::{BufRead, BufReader, Read};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgb, RgbImage, Rgba};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -125,36 +126,26 @@ pub fn unique_output(input: &Path, ext: &str) -> PathBuf {
 // Conversion
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-pub fn convert_file(input: &Path, output: &Path, options: ConvertOptions) -> Result<()> {
-    convert_file_with_progress(input, output, options, &|_| {})
-}
-
-/// Like [`convert_file`], but reports a 0.0–1.0 progress fraction while
-/// ffmpeg-based conversions run. Image and 3D model conversions are fast and
-/// report no intermediate progress.
-pub fn convert_file_with_progress(
-    input: &Path,
-    output: &Path,
-    options: ConvertOptions,
-    progress: &(dyn Fn(f32) + Sync),
-) -> Result<()> {
-    let source_kind = Kind::from_path(input);
+/// Converts by the extensions of both paths. `output` must not exist yet: it is
+/// deleted again when the conversion fails or is cancelled. Only ffmpeg reports
+/// progress and can be cancelled; images and 3D models are quick.
+pub fn convert_file(input: &Path, output: &Path, options: ConvertOptions, job: &Job) -> Result<()> {
     let target = extension_of(output);
-    if target.is_empty() {
-        bail!("Output path has no extension");
-    }
-
-    match source_kind {
+    let result = match Kind::from_path(input) {
         Kind::Image => convert_image(input, output, &target),
         Kind::Model => convert_model(input, output, &target),
-        Kind::Video if target == "gif" => convert_video_to_gif(input, output, options, progress),
+        Kind::Audio => convert_audio(input, output, &target, job),
+        Kind::Video if target == "gif" => convert_video_to_gif(input, output, options, job),
         Kind::Video if AUDIO_FORMATS.contains(&target.as_str()) => {
-            convert_audio_from_video(input, output, progress)
+            extract_audio(input, output, job)
         }
-        // Audio/video (and any format the dedicated path does not handle).
-        Kind::Audio | Kind::Video | Kind::Other => convert_with_ffmpeg(input, output, progress),
+        Kind::Video => convert_video(input, output, &target, job),
+        Kind::Other => bail!("Unsupported file type"),
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(output);
     }
+    result
 }
 
 fn convert_model(input: &Path, output: &Path, target: &str) -> Result<()> {
@@ -174,15 +165,20 @@ fn convert_image(input: &Path, output: &Path, target: &str) -> Result<()> {
         "tiff" | "tif" => ImageFormat::Tiff,
         other => bail!("Unsupported image output format: {other}"),
     };
-
     let image =
-        image::open(input).with_context(|| format!("Could not read image {}", input.display()))?;
+        read_image(input).with_context(|| format!("Could not read image {}", input.display()))?;
 
-    // JPEG has no alpha channel; convert so transparent images do not fail.
-    let image = if matches!(format, ImageFormat::Jpeg) {
-        DynamicImage::ImageRgb8(image.to_rgb8())
-    } else {
-        image
+    // Give every encoder pixels it accepts.
+    let alpha = image.color().has_alpha();
+    let image = match format {
+        ImageFormat::Jpeg => flatten_on_white(image),
+        ImageFormat::Bmp | ImageFormat::Gif | ImageFormat::WebP if alpha => {
+            image.into_rgba8().into()
+        }
+        ImageFormat::Bmp | ImageFormat::Gif | ImageFormat::WebP => image.into_rgb8().into(),
+        ImageFormat::Tiff if image.color() == ColorType::La16 => image.into_rgba16().into(),
+        ImageFormat::Tiff if image.color() == ColorType::La8 => image.into_rgba8().into(),
+        _ => image,
     };
 
     let file = std::fs::File::create(output)
@@ -191,25 +187,68 @@ fn convert_image(input: &Path, output: &Path, target: &str) -> Result<()> {
     image
         .write_to(&mut writer, format)
         .with_context(|| format!("Could not write {}", output.display()))?;
-    Ok(())
+    writer
+        .flush()
+        .with_context(|| format!("Could not write {}", output.display()))
 }
 
-/// ffmpeg that overwrites the output and reports machine-readable progress.
-fn ffmpeg() -> Command {
-    let mut command = Command::new("ffmpeg");
-    command
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"])
-        .args(["-progress", "pipe:1", "-nostats"]);
-    command
+/// Detects the format from the contents, because downloaded images often have
+/// the wrong extension, and applies the rotation that cameras store as metadata.
+fn read_image(input: &Path) -> Result<DynamicImage> {
+    let mut decoder = ImageReader::open(input)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
-fn convert_with_ffmpeg(input: &Path, output: &Path, progress: &(dyn Fn(f32) + Sync)) -> Result<()> {
-    let expected = media_duration(input);
-    run_ffmpeg(
-        ffmpeg().arg("-i").arg(input).arg(output),
-        expected,
-        progress,
-    )
+/// JPEG has no transparency. Dropping it would reveal the hidden color of
+/// transparent pixels, which is usually black.
+fn flatten_on_white(image: DynamicImage) -> DynamicImage {
+    if !image.color().has_alpha() {
+        return image.into_rgb8().into();
+    }
+    let image = image.into_rgba8();
+    RgbImage::from_fn(image.width(), image.height(), |x, y| {
+        let Rgba([r, g, b, alpha]) = *image.get_pixel(x, y);
+        let blend = |channel: u8| {
+            let (channel, alpha) = (u16::from(channel), u16::from(alpha));
+            ((channel * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+        };
+        Rgb([r, g, b].map(blend))
+    })
+    .into()
+}
+
+fn convert_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
+    let mut command = ffmpeg(input);
+    // Cover art is a video stream. Only these formats get it right by default;
+    // others fail or turn the picture into a video.
+    if !matches!(target, "mp3" | "flac") {
+        command.arg("-vn");
+    }
+    run_ffmpeg(command.arg(output), media_duration(input), job)
+}
+
+/// Extracts the first audio stream from a video.
+fn extract_audio(input: &Path, output: &Path, job: &Job) -> Result<()> {
+    let mut command = ffmpeg(input);
+    command.args(["-vn", "-map", "0:a:0"]).arg(output);
+    run_ffmpeg(&mut command, media_duration(input), job)
+}
+
+fn convert_video(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
+    // H.264 cannot store odd sizes, and players expect 4:2:0 color in MP4.
+    let filter = match target {
+        "webm" => "null",
+        "mp4" => "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+        _ => "crop=trunc(iw/2)*2:trunc(ih/2)*2",
+    };
+    let mut command = ffmpeg(input);
+    command.args(["-vf", filter]).arg(output);
+    run_ffmpeg(&mut command, media_duration(input), job)
 }
 
 /// Saves the first `options.gif_seconds` of a video as a looping GIF using
@@ -218,57 +257,46 @@ fn convert_video_to_gif(
     input: &Path,
     output: &Path,
     options: ConvertOptions,
-    progress: &(dyn Fn(f32) + Sync),
+    job: &Job,
 ) -> Result<()> {
     let fps = options.gif_fps.max(1);
     let width = options.gif_width.max(2);
     let seconds = options.gif_seconds.max(1);
+    // Small videos keep their size.
     let filter = format!(
-        "fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+        "fps={fps},scale='min({width},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
     );
-    run_ffmpeg(
-        ffmpeg()
-            .arg("-t")
-            .arg(seconds.to_string())
-            .arg("-i")
-            .arg(input)
-            .args(["-vf", &filter, "-loop", "0"])
-            .arg(output),
-        Some(seconds as f64),
-        progress,
-    )
+    let clip = f64::from(seconds);
+    let length = media_duration(input).map_or(clip, |total| total.min(clip));
+    // Limit the input: the palette step reads all of it before the first frame.
+    let mut command = ffmpeg_with(&["-t", &seconds.to_string()], input);
+    command.args(["-vf", &filter, "-loop", "0"]).arg(output);
+    run_ffmpeg(&mut command, Some(length), job)
 }
 
-/// Extracts the first audio stream from a video, dropping the video stream.
-fn convert_audio_from_video(
-    input: &Path,
-    output: &Path,
-    progress: &(dyn Fn(f32) + Sync),
-) -> Result<()> {
-    let expected = media_duration(input);
-    run_ffmpeg(
-        ffmpeg()
-            .arg("-i")
-            .arg(input)
-            .args(["-vn", "-map", "0:a:0"])
-            .arg(output),
-        expected,
-        progress,
-    )
+/// ffmpeg reading `input` and reporting machine-readable progress. The input
+/// options apply before decoding.
+fn ffmpeg_with(input_options: &[&str], input: &Path) -> Command {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"])
+        .args(["-progress", "pipe:1", "-nostats"])
+        .args(input_options)
+        .arg("-i")
+        .arg(input);
+    command
+}
+
+fn ffmpeg(input: &Path) -> Command {
+    ffmpeg_with(&[], input)
 }
 
 /// Total media duration in seconds, used to turn ffmpeg's `out_time` into a
 /// progress fraction. `None` when ffprobe is unavailable or cannot read it.
 fn media_duration(input: &Path) -> Option<f64> {
     let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=nw=1:nk=1",
-        ])
+        .args(["-v", "error", "-show_entries", "format=duration"])
+        .args(["-of", "default=nw=1:nk=1"])
         .arg(input)
         .stderr(Stdio::null())
         .output()
@@ -290,52 +318,33 @@ fn parse_ffmpeg_progress(line: &str) -> Option<f64> {
         .map(|value| value / 1_000_000.0)
 }
 
-fn run_ffmpeg(
-    command: &mut Command,
-    expected_seconds: Option<f64>,
-    progress: &(dyn Fn(f32) + Sync),
-) -> Result<()> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            bail!("ffmpeg is not installed. Install it to convert audio and video files.")
+fn run_ffmpeg(command: &mut Command, seconds: Option<f64>, job: &Job) -> Result<()> {
+    let seconds = seconds.filter(|seconds| *seconds > 0.0);
+    match job.run(command, |line| {
+        Some((parse_ffmpeg_progress(line)? / seconds?) as f32)
+    }) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(errors)) => bail!("{}", ffmpeg_error(&errors)),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!("ffmpeg is not installed.")
         }
-        Err(err) => return Err(err).with_context(|| "Could not run ffmpeg"),
-    };
-
-    let stderr = child.stderr.take();
-    let stderr_thread = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(stderr) = stderr {
-            let _ = BufReader::new(stderr).read_to_string(&mut text);
-        }
-        text
-    });
-
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(|line| line.ok()) {
-            let Some(done) = parse_ffmpeg_progress(&line) else {
-                continue;
-            };
-            if let Some(total) = expected_seconds.filter(|total| *total > 0.0) {
-                // Keep a hair below 100% until the process really exits.
-                progress((done / total).clamp(0.0, 0.98) as f32);
-            }
-        }
+        Err(err) => Err(err).context("Could not run ffmpeg"),
     }
+}
 
-    let status = child.wait().with_context(|| "Could not wait for ffmpeg")?;
-    let stderr = stderr_thread.join().unwrap_or_default();
-    if status.success() {
-        progress(1.0);
-        return Ok(());
+/// The first line names the cause; later ones only describe the consequences.
+fn ffmpeg_error(errors: &str) -> String {
+    if errors.contains("matches no streams") {
+        return "The video has no sound.".into();
     }
-    let detail = stderr.lines().rev().find(|line| !line.trim().is_empty());
-    match detail {
-        Some(detail) => bail!("ffmpeg failed: {}", detail.trim()),
-        None => bail!("ffmpeg failed with exit status {status}"),
-    }
+    let cause = errors.lines().map(str::trim).find(|line| !line.is_empty());
+    let cause = cause.unwrap_or("stopped unexpectedly");
+    // Drop the "[libx264 @ 0x55...]" prefix.
+    let cause = cause
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "))
+        .map_or(cause, |(_, message)| message);
+    format!("ffmpeg: {cause}")
 }
 
 #[cfg(test)]
@@ -382,8 +391,8 @@ mod tests {
         }
 
         let output = dir.join("single.gif");
-        convert_file(&input, &output, ConvertOptions::default()).unwrap();
-        let file = fs::File::open(&output).unwrap();
+        convert_file(&input, &output, ConvertOptions::default(), &Job::default()).unwrap();
+        let file = std::io::BufReader::new(fs::File::open(&output).unwrap());
         let decoder = image::codecs::gif::GifDecoder::new(file).unwrap();
         assert_eq!(decoder.into_frames().collect_frames().unwrap().len(), 1);
 
@@ -408,17 +417,17 @@ mod tests {
             .unwrap();
 
         let jpg = dir.join("out.jpg");
-        convert_file(&input, &jpg, ConvertOptions::default()).unwrap();
+        convert_file(&input, &jpg, ConvertOptions::default(), &Job::default()).unwrap();
         assert!(fs::metadata(&jpg).unwrap().len() > 0);
         assert_eq!(image::open(&jpg).unwrap().dimensions(), (4, 4));
 
         let webp = dir.join("out.webp");
-        convert_file(&input, &webp, ConvertOptions::default()).unwrap();
+        convert_file(&input, &webp, ConvertOptions::default(), &Job::default()).unwrap();
         assert!(fs::metadata(&webp).unwrap().len() > 0);
 
         // Photos become a single-frame GIF.
         let gif = dir.join("out.gif");
-        convert_file(&input, &gif, ConvertOptions::default()).unwrap();
+        convert_file(&input, &gif, ConvertOptions::default(), &Job::default()).unwrap();
         assert!(fs::metadata(&gif).unwrap().len() > 0);
         assert_eq!(image::open(&gif).unwrap().dimensions(), (4, 4));
 
@@ -449,7 +458,7 @@ mod tests {
         assert!(made.success());
 
         let output = dir.join("out.mp3");
-        convert_file(&input, &output, ConvertOptions::default()).unwrap();
+        convert_file(&input, &output, ConvertOptions::default(), &Job::default()).unwrap();
         assert!(fs::metadata(&output).unwrap().len() > 0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -502,13 +511,10 @@ mod tests {
             gif_fps: 5,
             gif_width: 160,
         };
-        let seen = std::sync::Mutex::new(Vec::<f32>::new());
-        convert_file_with_progress(&input, &output, options, &|value| {
-            seen.lock().unwrap().push(value);
-        })
-        .unwrap();
+        let job = Job::default();
+        convert_file(&input, &output, options, &job).unwrap();
         assert!(fs::metadata(&output).unwrap().len() > 0);
-        assert_eq!(seen.into_inner().unwrap().last().copied(), Some(1.0));
+        assert_eq!(job.fraction(), 1.0);
         let gif = image::open(&output).unwrap();
         assert_eq!(gif.dimensions().0, 160);
 
@@ -528,7 +534,7 @@ mod tests {
         }
 
         let output = dir.join("out.mp3");
-        convert_file(&input, &output, ConvertOptions::default()).unwrap();
+        convert_file(&input, &output, ConvertOptions::default(), &Job::default()).unwrap();
         assert!(fs::metadata(&output).unwrap().len() > 0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -546,7 +552,7 @@ mod tests {
 
         for extension in ["obj", "stl", "ply", "glb"] {
             let output = dir.join(format!("triangle_out.{extension}"));
-            convert_file(&input, &output, ConvertOptions::default()).unwrap();
+            convert_file(&input, &output, ConvertOptions::default(), &Job::default()).unwrap();
             assert!(
                 fs::metadata(&output).unwrap().len() > 0,
                 "{extension} empty"
@@ -579,5 +585,131 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn convert(input: &Path, output: &Path) -> Result<()> {
+        convert_file(input, output, ConvertOptions::default(), &Job::default())
+    }
+
+    /// Creates a file with ffmpeg. False when ffmpeg is not installed.
+    fn ffmpeg_makes(arguments: &str, output: &Path) -> bool {
+        Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error"])
+            .args(arguments.split(' '))
+            .arg(output)
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    fn transparent_pixels_become_white_in_jpeg() {
+        let dir = temp_dir("white");
+        let (input, output) = (dir.join("in.png"), dir.join("out.jpg"));
+        image::RgbaImage::new(16, 16).save(&input).unwrap();
+        convert(&input, &output).unwrap();
+        let pixel = image::open(&output).unwrap().to_rgb8().get_pixel(8, 8).0;
+        assert!(pixel.iter().all(|value| *value > 250), "{pixel:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_pixel_type_converts_to_every_image_format() {
+        let dir = temp_dir("pixels");
+        for (index, color) in [
+            ColorType::L8,
+            ColorType::La8,
+            ColorType::Rgb8,
+            ColorType::Rgba8,
+            ColorType::L16,
+            ColorType::La16,
+            ColorType::Rgb16,
+            ColorType::Rgba16,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = dir.join(format!("{index}.png"));
+            DynamicImage::new(4, 4, color).save(&input).unwrap();
+            for target in ["png", "jpg", "webp", "bmp", "gif", "tiff"] {
+                let output = dir.join(format!("{index}-out.{target}"));
+                convert(&input, &output).unwrap_or_else(|err| panic!("{color:?}: {err:#}"));
+                assert_eq!(image::open(&output).unwrap().dimensions(), (4, 4));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_mislabeled_images_and_removes_failed_outputs() {
+        let dir = temp_dir("mislabeled");
+        let (input, output) = (dir.join("really-a-png.jpg"), dir.join("out.bmp"));
+        DynamicImage::new_rgb8(4, 4)
+            .save_with_format(&input, ImageFormat::Png)
+            .unwrap();
+        convert(&input, &output).unwrap();
+
+        let (broken, output) = (dir.join("broken.mp4"), dir.join("broken.webm"));
+        fs::write(&broken, "not a video").unwrap();
+        assert!(convert(&broken, &output).is_err());
+        assert!(!output.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applies_the_camera_rotation() {
+        let dir = temp_dir("rotation");
+        let (input, output) = (dir.join("in.jpg"), dir.join("out.png"));
+        let mut jpeg = Vec::new();
+        DynamicImage::new_rgb8(32, 16)
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        // An EXIF segment with only the orientation tag: rotate by 90 degrees.
+        let exif = b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\
+            \x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        jpeg.splice(2..2, exif.iter().copied());
+        fs::write(&input, jpeg).unwrap();
+        convert(&input, &output).unwrap();
+        assert_eq!(image::open(&output).unwrap().dimensions(), (16, 32));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn converts_unusual_videos_and_songs() {
+        let dir = temp_dir("unusual");
+        let video = dir.join("odd.mkv");
+        if !ffmpeg_makes(
+            "-f lavfi -i testsrc=d=1:s=161x121 -pix_fmt yuv420p -c:v ffv1",
+            &video,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        convert(&video, &dir.join("odd.mp4")).unwrap();
+        // Small videos are not enlarged.
+        convert(&video, &dir.join("odd.gif")).unwrap();
+        let gif = image::open(dir.join("odd.gif")).unwrap();
+        assert_eq!(gif.dimensions(), (161, 121));
+        let silent = convert(&video, &dir.join("odd.mp3")).unwrap_err();
+        assert_eq!(silent.to_string(), "The video has no sound.");
+
+        let song = dir.join("cover.mp3");
+        assert!(ffmpeg_makes(
+            "-f lavfi -i sine=d=1 -f lavfi -i color=s=33x33:d=0.04 -map 0 -map 1 \
+             -c:v mjpeg -disposition:v attached_pic",
+            &song
+        ));
+        for target in ["m4a", "ogg", "flac"] {
+            convert(&song, &dir.join(format!("cover.{target}"))).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_the_cause_of_ffmpeg_errors() {
+        assert_eq!(
+            ffmpeg_error("[libx264 @ 0x55] height not divisible by 2\nConversion failed!\n"),
+            "ffmpeg: height not divisible by 2"
+        );
+        assert_eq!(ffmpeg_error(""), "ffmpeg: stopped unexpectedly");
     }
 }

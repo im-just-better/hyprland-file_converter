@@ -30,12 +30,12 @@ It ships as a self-contained AppImage.
    - Safe output naming (`_converted` suffix, never overwrites the input)
    - GIF length chooser for video → GIF
    - Live ffmpeg progress in the center
-   - `Esc` closes the wheel
+   - `Esc` closes the wheel and cancels a running conversion
 
 3. **YouTube link wheel**
    - Double-tap Alt; a clipboard URL is filled in automatically
    - Downloads MP3, MP4 (up to 1080p) or MP4 720p with `yt-dlp`
-   - Files land in `~/Downloads` as `<title> [<video-id>].<ext>`
+   - Files land in the user's download folder as `<title> [<video-id>].<ext>`
    - Live download progress
    - Dropping a file switches the same window to the format wheel
 
@@ -57,7 +57,7 @@ It ships as a self-contained AppImage.
 
 ### Dependencies
 - `eframe` / `egui` 0.24: wheel window, UI and theming
-- `image` 0.24: image decoding and conversion
+- `image` 0.25: image decoding and conversion
 - `ksni` 0.3: KDE/freedesktop StatusNotifier tray icon (blocking API,
   `async-io` runtime)
 - `rfd` 0.12: file picker for the tray's *Convert a file…* item
@@ -82,6 +82,7 @@ It ships as a self-contained AppImage.
 | `capture.rs`, `filemanager.rs` | reading the selected file |
 | `wheel.rs`, `ring.rs` | the two wheels and their drawing |
 | `convert.rs`, `mesh.rs`, `youtube.rs` | conversions and downloads |
+| `job.rs` | running ffmpeg and yt-dlp: progress, errors, cancelling |
 
 ### Desktop backends
 
@@ -214,8 +215,8 @@ copies such as `/usr/lib/vmware/lib/libgdk_pixbuf-2.0.so.0/`.
 
 ## Tests
 
-`cargo test` covers file type detection, image conversion (PNG with alpha →
-JPEG/WebP), 3D round-trips (OBJ → OBJ/STL/PLY/GLB), video → GIF, video → audio,
+`cargo test` covers file type detection, image conversion (every pixel type to
+every format, transparency, camera rotation), unusual videos and songs, 3D round-trips (OBJ → OBJ/STL/PLY/GLB), video → GIF, video → audio,
 URI-list parsing, wheel format/output naming, YouTube URL normalization,
 yt-dlp progress parsing, link action definitions, wheel hit-testing, Alt gesture
 recognition, and monitor and Sway tree geometry. Tests

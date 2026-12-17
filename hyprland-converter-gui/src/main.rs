@@ -12,6 +12,7 @@ mod daemon;
 mod desktop;
 mod filemanager;
 mod input;
+mod job;
 mod kwin;
 mod mesh;
 mod ring;

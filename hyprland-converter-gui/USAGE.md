@@ -52,6 +52,7 @@ does nothing; the tray icon is already there.
    file is saved.
 5. For a video, clicking **GIF** first asks for the clip length (3–60 seconds).
    Press **Esc** to go back to the ring.
+6. Press **Esc** during a conversion to cancel it. The unfinished file is removed.
 
 On some desktops the wheel opens in the middle of the screen instead, or needs the
 file to be copied first; see [Desktop support](#desktop-support).
@@ -156,9 +157,10 @@ map C shell -f hyprland-converter %f
 
 1. **Double-tap Alt** anywhere (a quick second press within 450 ms).
 2. A link that is already in the clipboard is filled in automatically. Otherwise
-   paste with **Ctrl+V** or click **Paste**.
+   paste with **Ctrl+V**.
 3. Pick a ring format: **MP3** (audio), **MP4** (up to 1080p), or **MP4 720p**.
-4. The center shows download progress. Finished files go to `~/Downloads` as
+4. The center shows download progress. Finished files go to your
+   download folder (`XDG_DOWNLOAD_DIR`, usually `~/Downloads`) as
    `<title> [<video-id>].<ext>`.
 
 You can also **drag a file from Thunar onto the link wheel**. It switches to the

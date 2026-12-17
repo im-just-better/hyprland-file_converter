@@ -9,15 +9,15 @@ keywords = ["converter", "gui", "image", "audio", "video"]
 categories = ["multimedia", "graphics", "command-line-utilities"]
 
 [dependencies]
-eframe = "0.24"
+eframe = { version = "0.24", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.24"
 anyhow = "1.0"
-image = "0.24"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "rayon", "tiff", "webp"] }
 rfd = "0.12"
 tobj = "4.0.5"
 stl_io = "0.11.0"
 ply-rs = "0.1.3"
-gltf = "1.4.1"
+gltf = { version = "1.4.1", default-features = false, features = ["import", "names", "utils"] }
 serde_json = "1.0.154"
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 wayland-client = "0.31"
