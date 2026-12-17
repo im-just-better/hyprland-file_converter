@@ -10,7 +10,7 @@ mouse cursor when you ask for one.
 
 - **Tray-first**: launching the app with no arguments adds a tray icon and opens
   no window
-- **Hold Alt** with a file selected in Thunar to open the radial format wheel
+- **Hold Alt** with a file selected in any graphical file manager to open the radial format wheel
 - **Double-tap Alt** anywhere to open the YouTube link wheel (MP3/MP4 via
   `yt-dlp`)
 - **Drag a file** onto the link wheel to switch it to the format ring

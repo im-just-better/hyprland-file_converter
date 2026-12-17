@@ -11,14 +11,14 @@ system tray, and its only UI is the radial wheel around the mouse cursor.
 - Opening the app (the AppImage, the wrapper or the launcher) with no arguments
   starts a lightweight background daemon and adds a **system tray icon**. No
   window appears.
-- **Hold Alt** while a file is selected in Thunar (or another file manager) to
+- **Hold Alt** while a file is selected in any graphical file manager to
   open the radial **format wheel** for that file.
 - **Double-tap Alt** anywhere to open the **YouTube link wheel**.
 - The tray menu can also open the link wheel, pick a file to convert, or quit.
 
 ## Features
 
-- **Alt format wheel**: select a file in Thunar and hold **Alt** for 450 ms to
+- **Alt format wheel**: select a file in your file manager and hold **Alt** for 450 ms to
   get a radial format picker around the cursor, with the file name in the center
 - **YouTube link wheel**: double-tap **Alt**, paste a link, and download it as
   MP3, MP4 (up to 1080p) or MP4 720p with `yt-dlp`
@@ -34,7 +34,7 @@ system tray, and its only UI is the radial wheel around the mouse cursor.
   names get a `_converted` suffix
 - **Tray icon**: runs headless in the background, starts at login via the
   optional installer, and keeps the wheels opening instantly
-- Accepts a file path on the command line, so it also works as a Thunar custom
+- Accepts a file path on the command line, so it also works as a file manager custom
   action (`%F`)
 - Ships as a self-contained **AppImage** with bundled GTK
 
@@ -61,7 +61,7 @@ GIF to flatten an animation to its first frame; the output is a still GIF.
 
 ![Alt format wheel](assets/wheel.png)
 
-Select a file in Thunar (or another file manager), then **hold Alt** until the
+Select a file in any graphical file manager, then **hold Alt** until the
 wheel appears around the mouse cursor. The selected file's name is in the
 center, and the target formats are arranged in a ring. Click a format to
 convert immediately; the wheel closes when the file is saved.

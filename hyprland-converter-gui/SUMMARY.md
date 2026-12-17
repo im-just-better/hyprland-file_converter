@@ -7,7 +7,7 @@ A tray-resident, wheel-only file converter for Hyprland, built with
 background daemon with a StatusNotifier tray icon, and all interaction happens
 through radial wheels around the mouse cursor:
 
-- **Hold Alt** with a file selected in Thunar: radial format wheel
+- **Hold Alt** with a file selected in any graphical file manager: radial format wheel
 - **Double-tap Alt** anywhere: YouTube link downloader wheel
 - **Drag a file** onto the link wheel: switches to the format ring for that file
 - **Tray menu**: open the link wheel, pick a file, or quit

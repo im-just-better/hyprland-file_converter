@@ -45,7 +45,7 @@ does nothing; the tray icon is already there.
 
 ## Alt format wheel
 
-1. Select a file in Thunar (or any supported file manager).
+1. Select a file in your file manager (see [Supported file managers](#supported-file-managers)).
 2. **Hold Alt** until the radial wheel appears around the mouse cursor.
 3. The file name is in the center; formats are arranged in a ring.
 4. Click a format to convert. The wheel shows a progress bar and closes when the
@@ -56,6 +56,44 @@ does nothing; the tray icon is already there.
 If no supported file is selected (or the focused window is not a file manager),
 nothing happens. The wheel converts with sensible defaults (next to the input
 file, never overwriting it).
+
+## Supported file managers
+
+Holding Alt works in every graphical file manager that copies files with
+**Ctrl+C**. Two checks decide whether the focused window is one:
+
+- a built-in list: Thunar, Nautilus, Nemo, Dolphin, Caja, PCManFM, PCManFM-Qt,
+  COSMIC Files, elementary Files, Krusader, Double Commander, SpaceFM, Peony and
+  Deepin File Manager;
+- any other installed app whose `.desktop` entry has the `FileManager` category.
+
+If yours is still not recognised, find its class with `hyprctl activewindow` and
+add it (comma-separated) to your Hyprland config, then log in again:
+
+```lua
+hl.env("HYPR_CONVERTER_FILE_MANAGERS", "my-file-manager")
+```
+
+### Terminal file managers
+
+Ctrl+C means quit or interrupt in a terminal, so holding Alt deliberately does
+nothing there. Bind a key that passes the file to the converter instead:
+
+```toml
+# yazi: ~/.config/yazi/keymap.toml
+[[mgr.prepend_keymap]]
+on = [ "c", "v" ]
+run = "shell --orphan -- hyprland-converter %h"
+desc = "Convert file"
+```
+
+```
+# lf: ~/.config/lf/lfrc
+map C &hyprland-converter "$f"
+
+# ranger: ~/.config/ranger/rc.conf
+map C shell -f hyprland-converter %f
+```
 
 ## YouTube link wheel
 
@@ -152,7 +190,7 @@ sure `yt-dlp --version` works from a terminal.
 
 ### The wheel shows the wrong file
 
-The focused file manager did not expose a fresh `text/uri-list` selection. Click
+The focused file manager did not copy the selection to the clipboard. Click
 the file once (or press Ctrl+A), then hold Alt again.
 
 ### Dragging a file onto the wheel does nothing

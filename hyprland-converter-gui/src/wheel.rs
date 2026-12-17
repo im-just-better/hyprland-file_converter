@@ -37,8 +37,6 @@ const CENTER_RADIUS: f32 = 132.0;
 /// Corner radius of each ring segment, so the choices get soft like my dih
 const SEGMENT_RADIUS: f32 = 14.0;
 
-// Light monochrome theme: white is only the backdrop; the ring and center card
-// use distinct grey shades, with a dark charcoal hover.
 const BACKING: egui::Color32 = egui::Color32::WHITE;
 const SEGMENT: egui::Color32 = egui::Color32::from_rgb(196, 196, 202);
 const SEGMENT_HOVER: egui::Color32 = egui::Color32::from_rgb(51, 51, 56);
@@ -46,18 +44,7 @@ const LABEL: egui::Color32 = egui::Color32::from_rgb(39, 39, 42);
 
 const GIF_LENGTHS: [u32; 6] = [3, 5, 10, 15, 30, 60];
 
-const FILE_MANAGERS: &[&str] = &[
-    "thunar",
-    "nautilus",
-    "nemo",
-    "dolphin",
-    "caja",
-    "pcmanfm",
-    "pcmanfm-qt",
-    "nutilus",
-];
-
-// kezdő picsa
+// kezdő picsa (lwk cooked ngl ts pmo)
 
 pub fn run_wheel(input: Option<PathBuf>) -> eframe::Result<()> {
     let Some(input) = input.or_else(file_from_clipboard) else {
@@ -136,10 +123,15 @@ pub fn run_trigger() -> eframe::Result<()> {
     // Remember the clipboard first: if Ctrl+C did not copy anything (no
     // selection), the old contents must not be converted.
     let before = clipboard_uri_text();
+    let mut watch = ClipboardWatch::start();
     send_copy_shortcut();
 
-    let Some(path) = wait_for_selection(&title, before.as_deref(), Duration::from_millis(1400))
-    else {
+    let Some(path) = wait_for_selection(
+        &title,
+        before.as_deref(),
+        watch.as_mut(),
+        Duration::from_millis(1400),
+    ) else {
         return Ok(());
     };
     debug_timing("selection captured", started);
@@ -242,24 +234,13 @@ fn focused_file_manager_title() -> Option<String> {
         .output()
         .ok()?;
     let value = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
-    let class = value
-        .get("class")
-        .and_then(|c| c.as_str())
-        .unwrap_or_default()
-        .to_lowercase();
-    let title = value
-        .get("title")
-        .and_then(|c| c.as_str())
-        .unwrap_or_default();
-    let title_lower = title.to_lowercase();
-    FILE_MANAGERS
-        .iter()
-        .any(|manager| class.contains(manager) || title_lower.contains(manager))
-        .then(|| title.to_string())
+    let field = |name: &str| value.get(name).and_then(|v| v.as_str()).unwrap_or_default();
+    crate::filemanager::is_file_manager(&[field("class"), field("initialClass")])
+        .then(|| field("title").to_string())
 }
 
 /// Makes the focused file manager copy its current selection to the clipboard.
-/// Thunar (and most GTK/Qt file managers) implement Ctrl+C as "copy file URI".
+/// Graphical file managers all implement Ctrl+C as "copy file URI".
 fn send_copy_shortcut() {
     let _ = Command::new("hyprctl")
         .args([
@@ -272,20 +253,84 @@ fn send_copy_shortcut() {
     std::thread::sleep(Duration::from_millis(60));
 }
 
-/// Waits for a fresh selection. A copy is accepted when the clipboard changed,
-/// or when the file lives in the folder named in the file manager's title (the
-/// user re-copied an already-copied file). Old clipboard contents from another
-/// folder are rejected, so Alt in an empty folder does not convert a stale file.
-fn wait_for_selection(title: &str, before: Option<&str>, timeout: Duration) -> Option<PathBuf> {
+/// Notices every new clipboard owner, even one that offers identical contents.
+/// That makes converting the same file twice work in file managers whose title
+/// does not name the open folder.
+struct ClipboardWatch {
+    child: std::process::Child,
+    events: Receiver<()>,
+    copied: bool,
+}
+
+impl ClipboardWatch {
+    /// Returns `None` when the compositor or `wl-paste` cannot watch.
+    fn start() -> Option<Self> {
+        let mut child = Command::new("wl-paste")
+            .args(["--watch", "echo"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        let (sender, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if line.is_err() || sender.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        let watch = Self {
+            child,
+            events,
+            copied: false,
+        };
+        // The first event reports the existing clipboard. Without it a later
+        // event would be ambiguous, so fall back to comparing contents.
+        watch
+            .events
+            .recv_timeout(Duration::from_millis(300))
+            .ok()
+            .map(|()| watch)
+    }
+
+    fn copied(&mut self) -> bool {
+        self.copied |= self.events.try_recv().is_ok();
+        self.copied
+    }
+}
+
+impl Drop for ClipboardWatch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Waits for a fresh selection. The watcher knows for certain whether Ctrl+C
+/// copied anything. Without it, a copy is accepted when the clipboard changed or
+/// when the file lives in the folder named in the file manager's title (the user
+/// re-copied an already-copied file). Stale contents are rejected, so Alt with
+/// nothing selected does not convert an old file.
+fn wait_for_selection(
+    title: &str,
+    before: Option<&str>,
+    mut watch: Option<&mut ClipboardWatch>,
+    timeout: Duration,
+) -> Option<PathBuf> {
     let start = Instant::now();
     loop {
-        if let Some(text) = clipboard_uri_text() {
-            let changed = before != Some(text.as_str());
-            if let Some(path) = parse_file_list(&text)
-                && (changed || title_matches_folder(title, &path))
-            {
-                return Some(path);
-            }
+        // Check before reading, so the contents are at least as new as the copy.
+        let copied = watch.as_mut().map(|watch| watch.copied());
+        if copied != Some(false)
+            && let Some(text) = clipboard_uri_text()
+            && let Some(path) = parse_file_list(&text)
+            && (copied == Some(true)
+                || before != Some(text.as_str())
+                || title_matches_folder(title, &path))
+        {
+            return Some(path);
         }
         if start.elapsed() >= timeout {
             return None;
@@ -333,31 +378,45 @@ fn clipboard_text() -> Option<String> {
     None
 }
 
+/// Clipboard formats that carry copied files, best first. Every file manager
+/// offers at least one; the plain-text entries cover those that only publish
+/// paths.
+const FILE_FORMATS: &[&str] = &[
+    "text/uri-list",
+    "x-special/gnome-copied-files",
+    "x-special/mate-copied-files",
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+];
+
 fn clipboard_uri_text() -> Option<String> {
-    for (program, args) in [
-        ("wl-paste", vec!["--no-newline", "--type", "text/uri-list"]),
-        (
-            "xclip",
-            vec!["-selection", "clipboard", "-t", "text/uri-list", "-o"],
-        ),
-        ("xsel", vec!["--clipboard", "--output"]),
-    ] {
-        let Ok(output) = Command::new(program)
+    let read = |program: &str, args: &[&str]| {
+        let output = Command::new(program)
             .args(args)
             .stderr(Stdio::null())
             .output()
-        else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
+            .ok()
+            .filter(|output| output.status.success())?;
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        if !text.trim().is_empty() {
-            return Some(text);
-        }
-    }
-    None
+        (!text.trim().is_empty()).then_some(text)
+    };
+    let best = |offered: String| {
+        FILE_FORMATS
+            .iter()
+            .copied()
+            .find(|format| offered.lines().any(|line| line.trim() == *format))
+    };
+
+    read("wl-paste", &["--list-types"])
+        .and_then(best)
+        .and_then(|format| read("wl-paste", &["--no-newline", "--type", format]))
+        .or_else(|| {
+            let format = read("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"])
+                .and_then(best)?;
+            read("xclip", &["-selection", "clipboard", "-t", format, "-o"])
+        })
+        .or_else(|| read("xsel", &["--clipboard", "--output"]))
 }
 
 fn file_from_clipboard() -> Option<PathBuf> {
@@ -377,7 +436,9 @@ fn parse_file_list(text: &str) -> Option<PathBuf> {
         } else {
             PathBuf::from(line)
         };
-        if candidate.is_file() {
+        // Relative entries are not files: GNOME-style lists start with a bare
+        // "copy" or "cut" line.
+        if candidate.is_absolute() && candidate.is_file() {
             let kind = Kind::from_path(&candidate);
             if kind != Kind::Other {
                 return Some(candidate);
@@ -2026,6 +2087,18 @@ mod tests {
         );
         assert!(parse_file_list(&text).is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_gnome_copied_files_and_plain_paths() {
+        let dir = temp_dir("gnome");
+        let file = dir.join("photo.png");
+        fs::write(&file, b"x").unwrap();
+        let text = format!("copy\nfile://{}", file.display());
+        assert_eq!(parse_file_list(&text).unwrap(), file);
+        assert_eq!(parse_file_list(&file.to_string_lossy()).unwrap(), file);
+        assert!(parse_file_list("photo.png").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
