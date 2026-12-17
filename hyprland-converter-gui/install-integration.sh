@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Installs the Alt format wheel + login autostart integration for a built
-# Hyprland Converter binary or AppImage.
+# Hyprland Converter binary or AppImage, on any Wayland desktop.
+#
+# Run it inside the desktop you want to set up: desktops that ignore XDG
+# autostart entries get a start line in their own config.
 #
 #   ./install-integration.sh [PATH-TO-EXECUTABLE]
 #   ./install-integration.sh --uninstall
@@ -15,12 +18,75 @@ LAUNCHER="$HOME/.local/share/applications/hyprland-converter.desktop"
 ICON="$HOME/.local/share/icons/hicolor/512x512/apps/hyprland-converter.png"
 SNIPPET="$HOME/.config/hypr/hyprland-converter.lua"
 HYPR_LUA="$HOME/.config/hypr/hyprland.lua"
+HYPR_CONF="$HOME/.config/hypr/hyprland.conf"
+SWAY_CONF="$HOME/.config/sway/config"
+LABWC_AUTOSTART="$HOME/.config/labwc/autostart"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MARK_START="-- >>> hyprland-converter (auto-installed) START"
 MARK_END="-- <<< hyprland-converter (auto-installed) END"
+# The same markers for config files with # comments.
+HASH_START="# >>> hyprland-converter (auto-installed) START"
+HASH_END="# <<< hyprland-converter (auto-installed) END"
+
+# Prints hyprland, sway, labwc, kde, gnome, the lowercase name of another
+# desktop, or nothing outside a graphical session.
+detect_desktop() {
+    local names=":${XDG_CURRENT_DESKTOP:-}:"
+    names="${names,,}"
+    if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+        echo hyprland
+    elif [ -n "${SWAYSOCK:-}" ]; then
+        echo sway
+    elif [ -n "${LABWC_PID:-}" ] || [[ "$names" == *:labwc:* ]]; then
+        echo labwc
+    elif [[ "$names" == *:kde:* ]]; then
+        echo kde
+    elif [[ "$names" == *:gnome:* ]]; then
+        echo gnome
+    else
+        names="${names#:}"
+        echo "${names%%:*}"
+    fi
+}
+
+backup() {
+    cp "$1" "$1.bak.$(date +%Y%m%d%H%M%S)"
+}
+
+# add_block FILE START END LINE: appends a marked line once.
+add_block() {
+    local file="$1" start="$2" end="$3" line="$4"
+    if [ -f "$file" ]; then
+        grep -qF -- "$start" "$file" && return 0
+        backup "$file"
+    fi
+    printf '\n%s\n%s\n%s\n' "$start" "$line" "$end" >> "$file"
+}
+
+# remove_block FILE START END: undoes add_block.
+remove_block() {
+    local file="$1" start="$2" end="$3"
+    [ -f "$file" ] && grep -qF -- "$start" "$file" || return 0
+    backup "$file"
+    python3 - "$file" "$start" "$end" <<'PY'
+import sys
+path, start, end = sys.argv[1:4]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+while start in text:
+    before, _, rest = text.partition(start)
+    _, found, after = rest.partition(end)
+    if not found:
+        sys.exit(f"{path}: the end marker is missing; remove the block by hand")
+    text = before.rstrip() + "\n" + after.lstrip("\n")
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text.strip("\n") + "\n")
+print(f"Removed the Hyprland Converter block from {path}")
+PY
+}
 
 reload_hyprland() {
-    if command -v hyprctl >/dev/null 2>&1; then
+    if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null 2>&1; then
         hyprctl reload >/dev/null 2>&1 || true
         sleep 0.4
         local errors
@@ -45,6 +111,12 @@ s.sendall(b"quit")
 s.shutdown(socket.SHUT_WR)
 s.close()
 PY
+        # The daemon removes its socket when it exits. Wait for that, so it
+        # cannot delete the socket of a newly started daemon.
+        for _ in $(seq 20); do
+            [ -S "$socket" ] || return 0
+            sleep 0.05
+        done
         rm -f "$socket"
     fi
 }
@@ -52,22 +124,10 @@ PY
 if [ "${1:-}" = "--uninstall" ]; then
     stop_daemon
     rm -f "$WRAPPER" "$AUTOSTART" "$LAUNCHER" "$ICON" "$SNIPPET"
-    if [ -f "$HYPR_LUA" ] && grep -qF -- "$MARK_START" "$HYPR_LUA"; then
-        cp "$HYPR_LUA" "$HYPR_LUA.bak.$(date +%Y%m%d%H%M%S)"
-        python3 - "$HYPR_LUA" "$MARK_START" "$MARK_END" <<'PY'
-import sys
-path, start, end = sys.argv[1:4]
-with open(path, encoding="utf-8") as handle:
-    text = handle.read()
-while start in text:
-    before, _, rest = text.partition(start)
-    _, _, after = rest.partition(end)
-    text = before.rstrip() + "\n" + after.lstrip("\n")
-with open(path, "w", encoding="utf-8") as handle:
-    handle.write(text.rstrip() + "\n")
-print("Removed the Hyprland Converter block(s) from hyprland.lua")
-PY
-    fi
+    remove_block "$HYPR_LUA" "$MARK_START" "$MARK_END"
+    for config in "$HYPR_CONF" "$SWAY_CONF" "$LABWC_AUTOSTART"; do
+        remove_block "$config" "$HASH_START" "$HASH_END"
+    done
     reload_hyprland
     echo "Hyprland Converter integration removed."
     exit 0
@@ -90,7 +150,7 @@ fi
 
 APP="$(readlink -f "$APP")"
 mkdir -p "$(dirname "$WRAPPER")" "$(dirname "$AUTOSTART")" \
-    "$(dirname "$LAUNCHER")" "$(dirname "$ICON")" "$(dirname "$SNIPPET")"
+    "$(dirname "$LAUNCHER")" "$(dirname "$ICON")"
 
 ICON_NAME="applications-graphics"
 if [ -f "$SCRIPT_DIR/assets/hyprland-converter.png" ]; then
@@ -113,7 +173,7 @@ Exec="$WRAPPER"
 Icon=$ICON_NAME
 Terminal=false
 Categories=Utility;Graphics;AudioVideo;
-StartupWMClass=hyprland-converter
+StartupWMClass=hyprland-converter-wheel
 EOF
 
 cat > "$AUTOSTART" <<EOF
@@ -127,6 +187,10 @@ NoDisplay=true
 X-GNOME-Autostart-enabled=true
 EOF
 
+# Hyprland with a Lua config handles the Alt gestures itself. The daemon stops
+# watching the keyboard when this snippet exists, so only write it where it is
+# going to be loaded.
+install_hyprland_lua() {
 cat > "$SNIPPET" <<EOF
 -- Hyprland Converter integration (generated by install-integration.sh).
 -- Hold Alt while a file is selected in any graphical file manager to
@@ -233,27 +297,100 @@ hl.on("hyprland.start", function()
 end)
 EOF
 
-if [ -f "$HYPR_LUA" ] && ! grep -qF -- "$MARK_START" "$HYPR_LUA"; then
-    cp "$HYPR_LUA" "$HYPR_LUA.bak.$(date +%Y%m%d%H%M%S)"
-    cat >> "$HYPR_LUA" <<EOF
+add_block "$HYPR_LUA" "$MARK_START" "$MARK_END" \
+    'pcall(dofile, os.getenv("HOME") .. "/.config/hypr/hyprland-converter.lua")'
+}
 
-$MARK_START
-pcall(dofile, os.getenv("HOME") .. "/.config/hypr/hyprland-converter.lua")
-$MARK_END
-EOF
+DESKTOP="$(detect_desktop)"
+# Outside a session, set up Hyprland when it is configured.
+if [ -z "$DESKTOP" ] && { [ -f "$HYPR_LUA" ] || [ -f "$HYPR_CONF" ]; }; then
+    DESKTOP=hyprland
 fi
 
-reload_hyprland
+CONFIG="" # the desktop's own config, when it was changed
+NOTES=()
+GESTURES=daemon
+case "$DESKTOP" in
+    hyprland)
+        if [ -f "$HYPR_LUA" ]; then
+            install_hyprland_lua
+            CONFIG="$HYPR_LUA (sources $SNIPPET)"
+            GESTURES=compositor
+        else
+            rm -f "$SNIPPET"
+            if [ -f "$HYPR_CONF" ]; then
+                add_block "$HYPR_CONF" "$HASH_START" "$HASH_END" "exec-once = $WRAPPER --daemon"
+                CONFIG="$HYPR_CONF"
+            else
+                NOTES+=("No Hyprland config found; start \"$WRAPPER --daemon\" from yours.")
+            fi
+        fi
+        reload_hyprland
+        ;;
+    sway)
+        if [ -f "$SWAY_CONF" ]; then
+            add_block "$SWAY_CONF" "$HASH_START" "$HASH_END" "exec $WRAPPER --daemon"
+            CONFIG="$SWAY_CONF"
+        else
+            # A new file would replace the system-wide config.
+            NOTES+=("Add this line to your Sway config: exec $WRAPPER --daemon")
+        fi
+        ;;
+    labwc)
+        mkdir -p "$(dirname "$LABWC_AUTOSTART")"
+        # The user's file replaces the system-wide one, so start from a copy.
+        if [ ! -e "$LABWC_AUTOSTART" ] && [ -f /etc/xdg/labwc/autostart ]; then
+            cp /etc/xdg/labwc/autostart "$LABWC_AUTOSTART"
+        fi
+        add_block "$LABWC_AUTOSTART" "$HASH_START" "$HASH_END" "$WRAPPER --daemon >/dev/null 2>&1 &"
+        CONFIG="$LABWC_AUTOSTART"
+        ;;
+    river)
+        NOTES+=("Add this line to ~/.config/river/init: $WRAPPER --daemon &")
+        ;;
+    wayfire)
+        NOTES+=("Add this line to [autostart] in ~/.config/wayfire.ini: converter = $WRAPPER --daemon")
+        ;;
+    niri)
+        NOTES+=("If you start niri without niri-session, add to ~/.config/niri/config.kdl: spawn-at-startup \"$WRAPPER\" \"--daemon\"")
+        ;;
+    gnome)
+        NOTES+=("GNOME hides the focused window: copy a file with Ctrl+C before holding Alt.")
+        NOTES+=("The tray icon needs the AppIndicator extension.")
+        ;;
+esac
+
+if [ "$GESTURES" = daemon ] && [ "$(id -u)" != 0 ] && ! id -nG | tr ' ' '\n' | grep -qx input; then
+    NOTES+=("The Alt gestures need read access to the keyboard. Run this, then log in again:
+      sudo usermod -aG input $(id -un)
+    Any program you run can then read the keyboard. To avoid that, bind keys to
+    \"$WRAPPER --trigger\" and \"$WRAPPER --links\" in your desktop's settings.")
+fi
+if [ "$DESKTOP" = kde ] && [ ! -w /dev/uinput ]; then
+    NOTES+=("To read the selection, Plasma needs access to /dev/uinput. Run this, then restart:
+      echo 'KERNEL==\"uinput\", SUBSYSTEM==\"misc\", TAG+=\"uaccess\", OPTIONS+=\"static_node=uinput\"' | sudo tee /etc/udev/rules.d/60-hyprland-converter.rules
+      echo uinput | sudo tee /etc/modules-load.d/hyprland-converter.conf
+    Without it, copy a file with Ctrl+C before holding Alt.")
+fi
+command -v wl-paste >/dev/null 2>&1 ||
+    NOTES+=("Install wl-clipboard: the wheels read the selected file and links from the clipboard.")
+command -v ffmpeg >/dev/null 2>&1 || NOTES+=("Install ffmpeg to convert audio and video.")
+command -v yt-dlp >/dev/null 2>&1 || NOTES+=("Install yt-dlp to download YouTube links.")
+
 stop_daemon
 setsid "$WRAPPER" --daemon >/dev/null 2>&1 < /dev/null &
 
 echo
-echo "Installed:"
+echo "Installed for ${DESKTOP:-an unknown desktop}:"
 echo "  wrapper:    $WRAPPER -> $APP"
 echo "  launcher:   $LAUNCHER"
 echo "  autostart:  $AUTOSTART"
-echo "  hotkey:     $SNIPPET"
-echo "  config:     $HYPR_LUA (sources the hotkey snippet)"
+[ -z "$CONFIG" ] || echo "  config:     $CONFIG"
+if [ "${#NOTES[@]}" -gt 0 ]; then
+    echo
+    echo "Still to do or know:"
+    printf '  - %s\n' "${NOTES[@]}"
+fi
 echo
 echo "Usage: select a file in your file manager, then hold Alt until the wheel appears."
 echo "       Or double-tap Alt anywhere to download a YouTube link."

@@ -53,9 +53,56 @@ does nothing; the tray icon is already there.
 5. For a video, clicking **GIF** first asks for the clip length (3–60 seconds).
    Press **Esc** to go back to the ring.
 
+On some desktops the wheel opens in the middle of the screen instead, or needs the
+file to be copied first; see [Desktop support](#desktop-support).
+
 If no supported file is selected (or the focused window is not a file manager),
 nothing happens. The wheel converts with sensible defaults (next to the input
 file, never overwriting it).
+
+## Desktop support
+
+| Desktop | Selected file | Wheel opens |
+|---|---|---|
+| Hyprland | read automatically | at the cursor |
+| Sway | read automatically | at the cursor |
+| KDE Plasma | read automatically, needs `/dev/uinput` access | at the cursor |
+| niri, labwc, Wayfire, river and other wlroots-style compositors | read automatically | where the compositor puts it, usually centered |
+| GNOME, COSMIC, others | copy the file with **Ctrl+C** first, then hold Alt | where the compositor puts it |
+
+Wayland has no common way to find the focused window, type into it or place a
+window at the cursor, so each desktop needs its own approach. GNOME and COSMIC do
+not tell which window is focused. Typing Ctrl+C blindly could interrupt a program
+in a terminal, so there the wheel uses the file you copied yourself.
+
+### Permission for the Alt gestures
+
+Only Hyprland's Lua config can bind "hold Alt" and "double-tap Alt". Everywhere
+else the daemon reads the keyboard from `/dev/input`:
+
+```bash
+sudo usermod -aG input "$USER"   # then log in again
+```
+
+It only looks at Alt; other keys and held mouse buttons cancel the gesture, and
+nothing is stored. Every program you run gets the same access, though. If you do
+not want that, skip it and bind two keys in your desktop's settings:
+
+- `hyprland-converter --trigger` — wheel for the selected file
+- `hyprland-converter --links` — YouTube link wheel
+
+### Permission for KDE Plasma
+
+Plasma only accepts typed keys from a virtual input device. Allow it with:
+
+```bash
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' |
+  sudo tee /etc/udev/rules.d/60-hyprland-converter.rules
+echo uinput | sudo tee /etc/modules-load.d/hyprland-converter.conf   # then restart
+```
+
+Steam's udev rules already include this. Without it, copy the file with
+**Ctrl+C** before holding Alt. Plasma reads the selection once you release Alt.
 
 ## Supported file managers
 
@@ -67,12 +114,17 @@ Holding Alt works in every graphical file manager that copies files with
   Deepin File Manager;
 - any other installed app whose `.desktop` entry has the `FileManager` category.
 
-If yours is still not recognised, find its class with `hyprctl activewindow` and
-add it (comma-separated) to your Hyprland config, then log in again:
+If yours is still not recognised, find its window class or app id (for example with
+`hyprctl activewindow`, `swaymsg -t get_tree` or `niri msg windows`) and set it,
+comma-separated, in the environment of your session. Then log in again:
 
-```lua
-hl.env("HYPR_CONVERTER_FILE_MANAGERS", "my-file-manager")
+```bash
+# ~/.config/environment.d/hyprland-converter.conf
+HYPR_CONVERTER_FILE_MANAGERS=my-file-manager
 ```
+
+If your session does not read `environment.d`, set it in the compositor config, such
+as `hl.env("HYPR_CONVERTER_FILE_MANAGERS", "my-file-manager")` on Hyprland.
 
 ### Terminal file managers
 
@@ -111,8 +163,7 @@ Downloads use [`yt-dlp`](https://github.com/yt-dlp/yt-dlp); install it from your
 package manager. If it is missing, the wheel shows an error instead of starting.
 **Esc** closes the wheel, but it stays open while a download is running.
 
-Holding Alt still opens the file format wheel. The installer sets up both binds
-automatically.
+Holding Alt still opens the file format wheel.
 
 ## Install the hotkeys and autostart
 
@@ -158,7 +209,8 @@ hyprland-converter --daemon            # background tray daemon (autostart)
 
 ### No tray icon appears
 
-- Make sure a StatusNotifier host is running. Waybar provides one.
+- Make sure a StatusNotifier host is running. Waybar and Plasma provide one; GNOME
+  needs the AppIndicator extension.
 - Check the daemon is alive: `pgrep -f 'hyprland-converter.*--daemon'`.
 - Start it manually and watch the output:
   `hyprland-converter --daemon`.
@@ -167,16 +219,23 @@ hyprland-converter --daemon            # background tray daemon (autostart)
 
 ### Holding Alt does nothing
 
-- Run `./install-integration.sh` and make sure Hyprland reloaded without errors
-  (`hyprctl configerrors`).
+- Run `./install-integration.sh` inside the desktop you use and follow its notes.
+  On Hyprland, check `hyprctl configerrors`.
+- Run `hyprland-converter --daemon` in a terminal after quitting the tray app. If it
+  prints `no readable keyboard`, see
+  [Permission for the Alt gestures](#permission-for-the-alt-gestures).
+- On GNOME and COSMIC, copy the file first. On Plasma, see
+  [Permission for KDE Plasma](#permission-for-kde-plasma).
+- Make sure `wl-clipboard` is installed.
 - Make sure the file manager window is focused when you hold Alt.
 - Confirm the daemon is running: `pgrep -f 'hyprland-converter.*--daemon'`.
-- Test the wheel directly: `hyprland-converter --trigger`.
+- Test the wheel itself: `hyprland-converter --wheel photo.png`.
 
 ### Double-tap Alt does nothing
 
-- Re-run `./install-integration.sh` and check `hyprctl configerrors`.
-- Confirm both binds exist: `hyprctl binds | grep -i Converter`. One entry should
+- Check the keyboard permission as described above.
+- On Hyprland, re-run `./install-integration.sh`, check `hyprctl configerrors` and
+  confirm both binds exist: `hyprctl binds | grep -i Converter`. One entry should
   be a normal `Alt_L` bind and the other its `release` counterpart.
 - Double-tap within 450 ms. Test the wheel directly with
   `hyprland-converter --links`.
@@ -249,6 +308,9 @@ The wheel for that file opens around the cursor.
 - Rust 1.85+ (only when building from source)
 - `ffmpeg` for audio/video
 - `yt-dlp` for YouTube downloads
+- `wl-clipboard` to read the selected file and copied links
+- Membership of the `input` group for the Alt gestures (not needed on Hyprland with a
+  Lua config)
 - A StatusNotifier tray host such as Waybar for the tray icon
 - XWayland for drag-and-drop on Wayland (optional; pasting links and the tray
   picker work without it)

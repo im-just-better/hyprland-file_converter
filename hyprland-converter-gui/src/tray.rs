@@ -1,10 +1,9 @@
 //! StatusNotifier tray icon for the background daemon.
 //!
-//! The daemon runs headless: it owns the Unix socket that the Hyprland Alt
-//! binds talk to and keeps a tray icon so the app has a visible presence. The
-//! tray menu opens the wheels or quits the daemon.
+//! It is the app's only permanent presence; its menu opens the wheels or quits
+//! the daemon.
 
-use crate::wheel::{send_daemon, spawn_self};
+use crate::daemon::{self, spawn_self};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem};
 use std::sync::LazyLock;
@@ -72,7 +71,7 @@ impl ksni::Tray for ConverterTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        spawn_self(&["--links"]);
+        spawn_self(["--links"]);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -80,14 +79,14 @@ impl ksni::Tray for ConverterTray {
             StandardItem {
                 label: "Open YouTube link wheel".into(),
                 activate: Box::new(|_| {
-                    spawn_self(&["--links"]);
+                    spawn_self(["--links"]);
                 }),
                 ..Default::default()
             }
             .into(),
             StandardItem {
                 label: "Convert a file…".into(),
-                activate: Box::new(|_| spawn_self(&["--pick"])),
+                activate: Box::new(|_| spawn_self(["--pick"])),
                 ..Default::default()
             }
             .into(),
@@ -95,7 +94,7 @@ impl ksni::Tray for ConverterTray {
             StandardItem {
                 label: "Quit".into(),
                 activate: Box::new(|_| {
-                    let _ = send_daemon("quit");
+                    daemon::quit();
                 }),
                 ..Default::default()
             }

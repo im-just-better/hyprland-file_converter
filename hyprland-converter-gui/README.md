@@ -1,8 +1,8 @@
 # Hyprland Converter
 
-A tray-resident, wheel-only file converter for Hyprland built with
+A tray-resident, wheel-only file converter for Wayland desktops built with
 `egui`/`eframe`. There is no full converter window: the app starts in the
-system tray, and its only UI is the radial wheel around the mouse cursor.
+system tray, and its only UI is the radial wheel.
 
 ![Alt format wheel](assets/wheel.png)
 
@@ -38,6 +38,19 @@ system tray, and its only UI is the radial wheel around the mouse cursor.
   action (`%F`)
 - Ships as a self-contained **AppImage** with bundled GTK
 
+## Supported desktops
+
+| Desktop | Selected file | Wheel opens |
+|---|---|---|
+| Hyprland | read automatically | at the cursor |
+| Sway | read automatically | at the cursor |
+| KDE Plasma | read automatically, needs `/dev/uinput` access | at the cursor |
+| niri, labwc, Wayfire, river and other wlroots-style compositors | read automatically | where the compositor puts it, usually centered |
+| GNOME, COSMIC, others | copy the file with **Ctrl+C** first, then hold Alt | where the compositor puts it |
+
+See [Desktop support](USAGE.md#desktop-support) for the permissions and the
+reasons behind the differences.
+
 ## Supported conversions
 
 ### Images (via the `image` crate)
@@ -71,7 +84,7 @@ Clicking **GIF** for a video opens a small length chooser in the center (3, 5,
 to the ring without converting. Long conversions show a progress bar in the
 center; short ones switch straight to the saved file name.
 
-Under the hood the hotkey asks the focused file manager to copy its selection,
+Under the hood the gesture asks the focused file manager to copy its selection,
 reads the `text/uri-list` clipboard entry, and sends the wheel request to the
 warm background daemon (starting it on demand if needed). If no supported file
 is selected (or the focused window is not a file manager), nothing happens — a
@@ -93,7 +106,7 @@ Downloads need [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) on `PATH`; the wheel
 shows a clear error when it is missing. `Esc` closes the wheel, and the window
 stays open while a download is running.
 
-The generated Hyprland snippet uses a 450 ms window for both gestures: the
+Both gestures use a 450 ms window: the
 second quick tap opens the link wheel, while keeping Alt held opens the format
 wheel for the selected file.
 
@@ -113,31 +126,40 @@ the app is started again or you log in.
 The tray icon is drawn from the bundled app artwork, so it does not depend on
 the installed icon theme.
 
-## Install autostart and the Hyprland hotkey
+## Install autostart and the Alt gestures
 
 ```bash
 ./install-integration.sh                       # uses dist/*.AppImage
 ./install-integration.sh /path/to/executable   # or an explicit binary
 ```
 
-The installer writes:
+Run the installer inside the desktop you want to set up. It always writes:
 
 - `~/.local/bin/hyprland-converter` — wrapper around the AppImage/binary
 - `~/.local/share/applications/hyprland-converter.desktop` — app launcher entry
 - `~/.config/autostart/hyprland-converter.desktop` — starts `--daemon` at login
-- `~/.config/hypr/hyprland-converter.lua` — the Alt tap/hold binds
-- a guarded `dofile(...)` block in `~/.config/hypr/hyprland.lua` (backed up)
 
-It then reloads Hyprland and starts the daemon (which adds the tray icon).
-Remove everything with:
+Some desktops ignore XDG autostart entries, so it also adds a marked block to
+their config (after a backup):
+
+- **Hyprland, Lua config**: `~/.config/hypr/hyprland.lua` loads
+  `~/.config/hypr/hyprland-converter.lua`, which holds the Alt binds
+- **Hyprland, `hyprland.conf`**: an `exec-once` line
+- **Sway**: an `exec` line in `~/.config/sway/config`
+- **labwc**: a line in `~/.config/labwc/autostart`
+
+For river, Wayfire and a manually started niri it prints the line to add. It
+also reports missing permissions and tools, but never runs `sudo` itself. Then it
+starts the daemon, which adds the tray icon. Remove everything with:
 
 ```bash
 ./install-integration.sh --uninstall
 ```
 
-If your Hyprland config is not Lua, bind Alt (on release or long press,
-depending on your version) to `hyprland-converter --trigger`, and a separate
-double-tap-friendly key to `hyprland-converter --links`.
+Outside Hyprland's Lua config, the daemon recognises the Alt gestures itself by
+reading the keyboard, which needs membership of the `input` group. To avoid
+that, bind two keys of your choice to `hyprland-converter --trigger` and
+`hyprland-converter --links`.
 
 ## Quick start (AppImage)
 
@@ -211,12 +233,13 @@ You can add a Thunar custom action (Edit → Configure custom actions):
 Then right-click a file in Thunar → *Convert with Hyprland Converter* opens the
 format wheel for that file.
 
-## Wayland / Hyprland note
+## XWayland note
 
 `winit` 0.28/0.30 (used by current stable `eframe`) only emits file-drop events
 on X11, not on native Wayland. To make dropping a file onto the link wheel work,
 the wheel starts through XWayland when both `WAYLAND_DISPLAY` and `DISPLAY` are
-set. Hyprland provides XWayland by default.
+set. Most compositors provide XWayland by default; niri needs
+`xwayland-satellite`.
 
 - To keep native Wayland (drag and drop will not work, but pasting a link still
   does), set `HYPR_CONVERTER_NATIVE_WAYLAND=1`.
@@ -230,6 +253,9 @@ set. Hyprland provides XWayland by default.
 - Rust 1.85+ (built and tested with a current stable toolchain)
 - `ffmpeg` for audio/video (images work without it)
 - `yt-dlp` for YouTube downloads from the double-tap link wheel
+- `wl-clipboard` to read the selected file and copied links
+- Membership of the `input` group for the Alt gestures (not needed on Hyprland
+  with a Lua config)
 - A StatusNotifier tray host (Waybar, etc.) for the tray icon
 - XWayland for drag-and-drop on Wayland (optional; pasting links works without
   it)

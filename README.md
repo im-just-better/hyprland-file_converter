@@ -1,8 +1,9 @@
 # Hyprland Converter
 
-A wheel-only file converter for Hyprland, written in Rust with `egui`/`eframe`.
-It runs quietly in the system tray and opens a radial format wheel around the
-mouse cursor when you ask for one.
+A wheel-only file converter for Wayland desktops, written in Rust with `egui`/`eframe`.
+It runs quietly in the system tray and opens a radial format wheel when you ask
+for one. It started on Hyprland and also supports Sway, KDE Plasma, niri, labwc,
+Wayfire, river and, with one extra step, GNOME and COSMIC.
 
 ![Alt format wheel](hyprland-converter-gui/assets/wheel.png)
 
@@ -21,6 +22,18 @@ mouse cursor when you ask for one.
 - Lightweight background daemon and optional login autostart, so wheels open
   instantly
 - Ships as a self-contained AppImage with bundled GTK
+
+## Supported desktops
+
+| Desktop | Selected file | Wheel opens |
+|---|---|---|
+| Hyprland | read automatically | at the cursor |
+| Sway | read automatically | at the cursor |
+| KDE Plasma | read automatically, needs `/dev/uinput` access | at the cursor |
+| niri, labwc, Wayfire, river and other wlroots-style compositors | read automatically | where the compositor puts it, usually centered |
+| GNOME, COSMIC, others | copy the file with **Ctrl+C** first, then hold Alt | where the compositor puts it |
+
+Details are in the [usage guide](hyprland-converter-gui/USAGE.md#desktop-support).
 
 ## Quick start
 
@@ -42,9 +55,9 @@ Install the Alt hotkeys, the tray autostart and the app launcher:
 ./install-integration.sh
 ```
 
-The installer writes a wrapper in `~/.local/bin`, a desktop launcher, an
-autostart entry, and a `hyprland-converter.lua` snippet sourced by
-`~/.config/hypr/hyprland.lua`.
+Run it inside the desktop you want to set up. It writes a wrapper in
+`~/.local/bin`, a desktop launcher and an autostart entry, adds a start line to
+the Hyprland, Sway or labwc config, and lists anything left for you to do.
 
 ## Tray menu
 
@@ -63,7 +76,10 @@ autostart entry, and a `hyprland-converter.lua` snippet sourced by
 
 - `ffmpeg` for audio and video conversion
 - `yt-dlp` for YouTube downloads
-- A Wayland compositor (Hyprland) with a StatusNotifier tray host such as
-  Waybar. XWayland is used for drag and drop when available; without working
+- `wl-clipboard` to read the selected file and copied links
+- Membership of the `input` group for the Alt gestures, except on Hyprland with a
+  Lua config
+- A Wayland desktop with a StatusNotifier tray host such as Waybar or Plasma
+  (GNOME needs the AppIndicator extension). XWayland is used for drag and drop when available; without working
   XWayland the wheels fall back to native Wayland and drag and drop is
   unavailable.

@@ -39,10 +39,10 @@ const KNOWN: &[&str] = &[
 
 /// True when any of the window's classes belongs to a file manager. Pass both
 /// the current and the initial class; some toolkits only set one correctly.
-pub fn is_file_manager(classes: &[&str]) -> bool {
+pub fn is_file_manager(classes: &[impl AsRef<str>]) -> bool {
     let classes: Vec<String> = classes
         .iter()
-        .map(|class| class.trim().to_lowercase())
+        .map(|class| class.as_ref().trim().to_lowercase())
         .filter(|class| !class.is_empty())
         .collect();
     let user_list = std::env::var(USER_LIST_VAR).unwrap_or_default();

@@ -2,10 +2,10 @@
 
 ## Overview
 
-A tray-resident, wheel-only file converter for Hyprland, built with
+A tray-resident, wheel-only file converter for Wayland desktops, built with
 `eframe`/`egui`. There is no full converter window. The app runs as a
 background daemon with a StatusNotifier tray icon, and all interaction happens
-through radial wheels around the mouse cursor:
+through radial wheels:
 
 - **Hold Alt** with a file selected in any graphical file manager: radial format wheel
 - **Double-tap Alt** anywhere: YouTube link downloader wheel
@@ -20,7 +20,7 @@ It ships as a self-contained AppImage.
    - No-argument launch starts the daemon and registers a tray icon
    - Left-click opens the YouTube link wheel
    - Right-click offers *Open YouTube link wheel*, *Convert a file…*, *Quit*
-   - Optional XDG autostart entry and Hyprland start hook
+   - Optional XDG autostart entry, plus start hooks for Hyprland, Sway and labwc
    - Exits cleanly on *Quit* or `--uninstall`
 
 2. **Alt format wheel**
@@ -66,6 +66,36 @@ It ships as a self-contained AppImage.
 - `ffmpeg` (system binary): audio and video conversion
 - `yt-dlp` (system binary): YouTube link downloads
 
+- `wayland-client`, `wayland-protocols-wlr`, `wayland-protocols-misc`: focused
+  window and virtual keyboard on wlroots-style compositors
+- `zbus`: KWin scripts on KDE Plasma
+- `evdev`, `nix`: Alt gestures from `/dev/input`, Ctrl+C through `/dev/uinput`
+
+### Source layout
+
+| File | Purpose |
+|---|---|
+| `main.rs` | command line, X11/Wayland backend choice |
+| `daemon.rs`, `tray.rs` | background process, socket, tray icon |
+| `desktop.rs` | everything that differs between desktops |
+| `wayland.rs`, `kwin.rs`, `input.rs` | protocol, KWin and evdev/uinput backends |
+| `capture.rs`, `filemanager.rs` | reading the selected file |
+| `wheel.rs`, `ring.rs` | the two wheels and their drawing |
+| `convert.rs`, `mesh.rs`, `youtube.rs` | conversions and downloads |
+
+### Desktop backends
+
+| Desktop | Focus | Ctrl+C | Placement |
+|---|---|---|---|
+| Hyprland | IPC socket | IPC socket | IPC socket |
+| Sway | wlr-foreign-toplevel | virtual-keyboard | `swaymsg` |
+| niri, labwc, Wayfire, river, … | wlr-foreign-toplevel | virtual-keyboard | compositor |
+| KDE Plasma | KWin script | uinput | KWin script |
+| GNOME, COSMIC, others | unknown | not attempted | compositor |
+
+When the focus is unknown nothing is typed, because Ctrl+C would interrupt a
+focused terminal. The wheel then uses a file the user has copied.
+
 ### Key design decisions
 
 1. **Tray-only process.** Opening the app with no arguments runs
@@ -90,12 +120,17 @@ It ships as a self-contained AppImage.
    processes force `WINIT_UNIX_BACKEND=x11`. `HYPR_CONVERTER_NATIVE_WAYLAND=1`
    opts out, and the wheel retries on native Wayland if the X11 backend fails.
 6. **Wheel placement.** The wheel is a frameless, translucent, always-on-top
-   window; once mapped, `place_wheel_window` makes it float and centers it on
-   the cursor using `hyprctl` dispatchers.
+   window; once mapped, `desktop::place_wheel` centers it on the cursor where the
+   desktop has an interface for that. Elsewhere its fixed size makes tiling
+   compositors float it at a position of their choice.
 7. **Progress reporting.** ffmpeg runs with `-progress pipe:1`; the wheel parses
    `out_time_ms` against the clip length or ffprobe duration and draws a real
    progress bar (falling back to a travelling segment until data arrives).
-8. **Tap/hold detection in Lua.** Alt is bound as the raw `Alt_L` keysym (a
+8. **Tap/hold detection.** The daemon reads the keyboards in `/dev/input` and
+   turns Alt events into gestures (`input.rs`). Other keys cancel, and so does a
+   mouse button held at the 450 ms mark, so Alt+drag opens nothing. On Hyprland
+   with a Lua config the compositor does this instead and needs no permissions:
+   Alt is bound as the raw `Alt_L` keysym (a
    modifier key does not trigger `ALT + ALT_L` binds). The press handler starts
    a 450 ms `hl.timer`; its release handler opens the link wheel when the
    previous tap is still inside that window, and otherwise arms the next tap.
@@ -178,6 +213,8 @@ copies such as `/usr/lib/vmware/lib/libgdk_pixbuf-2.0.so.0/`.
 `cargo test` covers file type detection, image conversion (PNG with alpha →
 JPEG/WebP), 3D round-trips (OBJ → OBJ/STL/PLY/GLB), video → GIF, video → audio,
 URI-list parsing, wheel format/output naming, YouTube URL normalization,
-yt-dlp progress parsing, link action definitions, and wheel hit-testing. Tests
+yt-dlp progress parsing, link action definitions, wheel hit-testing, Alt gesture
+recognition, and monitor and Sway tree geometry. Tests
 that need `ffmpeg` skip automatically when it is absent; the real-network
-yt-dlp download test is marked `#[ignore]` (run with `--ignored`).
+yt-dlp download test and the tests that create virtual input devices are marked
+`#[ignore]` (run with `--ignored`).

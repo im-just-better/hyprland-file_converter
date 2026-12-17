@@ -198,8 +198,10 @@ fn load_ply(path: &Path) -> Result<Mesh> {
                 .or_else(|| property_indices(face, "vertex_index"))
                 .context("PLY face is missing vertex indices")?;
             // Fan-triangulate polygons.
-            for window in indices.windows(3) {
-                mesh.indices.push([window[0], window[1], window[2]]);
+            if let Some((first, rest)) = indices.split_first() {
+                for edge in rest.windows(2) {
+                    mesh.indices.push([*first, edge[0], edge[1]]);
+                }
             }
         }
     }
@@ -594,5 +596,23 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
         [v[0] / length, v[1] / length, v[2] / length]
     } else {
         [0.0, 0.0, 1.0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ply_polygons_become_triangle_fans() {
+        let path = std::env::temp_dir().join(format!("converter-fan-{}.ply", std::process::id()));
+        let ply = "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\n\
+            property float y\nproperty float z\nelement face 1\n\
+            property list uchar int vertex_indices\nend_header\n\
+            0 0 0\n1 0 0\n1 1 0\n0 1 0\n4 0 1 2 3\n";
+        std::fs::write(&path, ply).unwrap();
+        let mesh = load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mesh.indices, [[0, 1, 2], [0, 2, 3]]);
     }
 }

@@ -2,7 +2,7 @@
 name = "hyprland_converter_gui"
 version = "0.1.0"
 edition = "2024"
-description = "A GUI file converter for Hyprland with drag-and-drop support"
+description = "A radial file converter for Wayland desktops"
 license = "MIT"
 repository = "https://github.com/yourusername/hyprland-converter-gui"
 keywords = ["converter", "gui", "image", "audio", "video"]
@@ -20,3 +20,14 @@ ply-rs = "0.1.3"
 gltf = "1.4.1"
 serde_json = "1.0.154"
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+evdev = "0.13"
+nix = { version = "0.29", default-features = false, features = ["fs", "inotify"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
