@@ -91,3 +91,7 @@ and lists anything left for you to do.
   (GNOME needs the AppIndicator extension)
 - XWayland (optional) for drag and drop, and for opening at the cursor on labwc,
   Wayfire and river. Without it the wheels use native Wayland.
+
+## License
+
+[MIT](LICENSE). The libraries bundled in the AppImage keep their own licenses.

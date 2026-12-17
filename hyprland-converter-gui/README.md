@@ -274,4 +274,7 @@ set. Most compositors provide XWayland by default; niri needs
 
 ## License
 
-This project is licensed under the MIT License.
+The source code is licensed under the [MIT License](../LICENSE).
+
+The AppImage also bundles GTK and other system libraries. They keep their own
+licenses, mostly the LGPL, and are not covered by the MIT License.
