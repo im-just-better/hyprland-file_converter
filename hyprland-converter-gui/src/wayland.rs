@@ -282,7 +282,7 @@ impl Probe {
     }
 }
 
-fn memory_file() -> Option<OwnedFd> {
+pub fn memory_file() -> Option<OwnedFd> {
     nix::sys::memfd::memfd_create(
         c"hyprland-converter",
         nix::sys::memfd::MemFdCreateFlag::MFD_CLOEXEC,

@@ -1,7 +1,7 @@
 //! A conversion or download running on a worker thread.
 
-use std::io::{self, BufRead, BufReader, Read};
-use std::process::{Command, Stdio};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Shared between the wheel and the worker: progress one way, cancellation the
@@ -27,6 +27,10 @@ impl Job {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
     /// Runs a program and reports the progress that `parse` finds in its output
     /// lines. Stops the program when the job is cancelled. The inner error is
     /// what the program wrote to stderr.
@@ -35,6 +39,30 @@ impl Job {
         command: &mut Command,
         parse: impl Fn(&str) -> Option<f32>,
     ) -> io::Result<Result<(), String>> {
+        let result = self.stream(command, |output| {
+            for line in output.split(b'\n').map_while(Result::ok) {
+                if self.is_cancelled() {
+                    break;
+                }
+                if let Some(fraction) = parse(&String::from_utf8_lossy(&line)) {
+                    // Finished only when the program has exited.
+                    self.report(fraction.min(0.99));
+                }
+            }
+        })?;
+        if result.is_ok() {
+            self.report(1.0);
+        }
+        Ok(result)
+    }
+
+    /// Runs a program and hands its output to `read`, which should return early
+    /// when the job is cancelled. The program is stopped in that case.
+    pub fn stream<T>(
+        &self,
+        command: &mut Command,
+        read: impl FnOnce(BufReader<ChildStdout>) -> T,
+    ) -> io::Result<Result<T, String>> {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -50,24 +78,16 @@ impl Job {
             }
             String::from_utf8_lossy(&text).into_owned()
         });
-        if let Some(stdout) = child.stdout.take() {
-            for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-                if self.cancelled.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    break;
-                }
-                if let Some(fraction) = parse(&String::from_utf8_lossy(&line)) {
-                    // Finished only when the program has exited.
-                    self.report(fraction.min(0.99));
-                }
-            }
+        let stdout = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+        let value = read(BufReader::with_capacity(1 << 16, stdout));
+        if self.is_cancelled() {
+            let _ = child.kill();
         }
 
         let status = child.wait()?;
         let errors = errors.join().unwrap_or_default();
         Ok(if status.success() {
-            self.report(1.0);
-            Ok(())
+            Ok(value)
         } else {
             Err(errors)
         })

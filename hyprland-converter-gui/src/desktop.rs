@@ -139,11 +139,11 @@ pub fn place_wheel(size: f32, cursor: Option<Cursor>) -> bool {
         (Desktop::Niri, None) | (Desktop::Other, _) => return false,
     };
     std::thread::spawn(move || {
-        for _ in 0..25 {
-            if place(size) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(40));
+        // Start fast, because the wheel is visible in the wrong place until then.
+        let mut pause = Duration::from_millis(1);
+        while !place(size) && pause < Duration::from_millis(500) {
+            std::thread::sleep(pause);
+            pause = pause * 5 / 4;
         }
     });
     true

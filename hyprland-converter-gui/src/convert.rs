@@ -2,12 +2,15 @@
 //! are converted in-process, audio and video through `ffmpeg`.
 
 use crate::job::Job;
-use crate::mesh;
+use crate::{gif, mesh};
 use anyhow::{Context, Result, bail};
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgb, RgbImage, Rgba};
-use std::io::{ErrorKind, Write};
+use jpeg_encoder::SamplingFactor;
+use std::fs::File;
+use std::io::{BufRead, BufWriter, Cursor, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 const IMAGE_FORMATS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tiff"];
 const AUDIO_FORMATS: &[&str] = &["mp3", "wav", "flac", "aac", "ogg", "m4a", "wma"];
@@ -137,7 +140,7 @@ pub fn convert_file(input: &Path, output: &Path, options: ConvertOptions, job: &
         Kind::Audio => convert_audio(input, output, &target, job),
         Kind::Video if target == "gif" => convert_video_to_gif(input, output, options, job),
         Kind::Video if AUDIO_FORMATS.contains(&target.as_str()) => {
-            extract_audio(input, output, job)
+            extract_audio(input, output, &target, job)
         }
         Kind::Video => convert_video(input, output, &target, job),
         Kind::Other => bail!("Unsupported file type"),
@@ -171,25 +174,27 @@ fn convert_image(input: &Path, output: &Path, target: &str) -> Result<()> {
     // Give every encoder pixels it accepts.
     let alpha = image.color().has_alpha();
     let image = match format {
-        ImageFormat::Jpeg => flatten_on_white(image),
-        ImageFormat::Bmp | ImageFormat::Gif | ImageFormat::WebP if alpha => {
-            image.into_rgba8().into()
-        }
-        ImageFormat::Bmp | ImageFormat::Gif | ImageFormat::WebP => image.into_rgb8().into(),
+        ImageFormat::Jpeg => return write_jpeg(&flatten_on_white(image), output),
+        ImageFormat::Gif => return gif::write_still(&image.into_rgba8(), create(output)?),
+        ImageFormat::Bmp | ImageFormat::WebP if alpha => image.into_rgba8().into(),
+        ImageFormat::Bmp | ImageFormat::WebP => image.into_rgb8().into(),
         ImageFormat::Tiff if image.color() == ColorType::La16 => image.into_rgba16().into(),
         ImageFormat::Tiff if image.color() == ColorType::La8 => image.into_rgba8().into(),
         _ => image,
     };
 
-    let file = std::fs::File::create(output)
-        .with_context(|| format!("Could not create {}", output.display()))?;
-    let mut writer = std::io::BufWriter::new(file);
+    // Some encoders write single bytes, which is much faster in memory.
+    let mut bytes = Cursor::new(Vec::new());
     image
-        .write_to(&mut writer, format)
-        .with_context(|| format!("Could not write {}", output.display()))?;
-    writer
-        .flush()
+        .write_to(&mut bytes, format)
+        .and_then(|()| Ok(std::fs::write(output, bytes.into_inner())?))
         .with_context(|| format!("Could not write {}", output.display()))
+}
+
+fn create(output: &Path) -> Result<BufWriter<File>> {
+    File::create(output)
+        .map(BufWriter::new)
+        .with_context(|| format!("Could not create {}", output.display()))
 }
 
 /// Detects the format from the contents, because downloaded images often have
@@ -206,12 +211,12 @@ fn read_image(input: &Path) -> Result<DynamicImage> {
 
 /// JPEG has no transparency. Dropping it would reveal the hidden color of
 /// transparent pixels, which is usually black.
-fn flatten_on_white(image: DynamicImage) -> DynamicImage {
+fn flatten_on_white(image: DynamicImage) -> RgbImage {
     if !image.color().has_alpha() {
-        return image.into_rgb8().into();
+        return image.into_rgb8();
     }
     let image = image.into_rgba8();
-    RgbImage::from_fn(image.width(), image.height(), |x, y| {
+    RgbImage::from_par_fn(image.width(), image.height(), |x, y| {
         let Rgba([r, g, b, alpha]) = *image.get_pixel(x, y);
         let blend = |channel: u8| {
             let (channel, alpha) = (u16::from(channel), u16::from(alpha));
@@ -219,76 +224,292 @@ fn flatten_on_white(image: DynamicImage) -> DynamicImage {
         };
         Rgb([r, g, b].map(blend))
     })
-    .into()
+}
+
+fn write_jpeg(image: &RgbImage, output: &Path) -> Result<()> {
+    let side = |value| u16::try_from(value).context("The picture is too large for a JPEG.");
+    let (width, height) = (side(image.width())?, side(image.height())?);
+    let mut bytes = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 75);
+    // Keep the full color resolution.
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder
+        .encode(image, width, height, jpeg_encoder::ColorType::Rgb)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| Ok(std::fs::write(output, &bytes)?))
+        .with_context(|| format!("Could not write {}", output.display()))
 }
 
 fn convert_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
-    let mut command = ffmpeg(input);
+    let streams = matches!(target, "aac" | "m4a" | "ogg")
+        .then(|| probe(input))
+        .flatten();
+    let copy = streams.is_some_and(|streams| streams.audio_fits(target));
+    let mut command = ffmpeg(&[], input);
     // Cover art is a video stream. Only these formats get it right by default;
     // others fail or turn the picture into a video.
     if !matches!(target, "mp3" | "flac") {
         command.arg("-vn");
     }
-    run_ffmpeg(command.arg(output), media_duration(input), job)
+    if copy {
+        command.args(["-c:a", "copy"]);
+    }
+    run_ffmpeg(command, input, output, job)
 }
 
 /// Extracts the first audio stream from a video.
-fn extract_audio(input: &Path, output: &Path, job: &Job) -> Result<()> {
-    let mut command = ffmpeg(input);
-    command.args(["-vn", "-map", "0:a:0"]).arg(output);
-    run_ffmpeg(&mut command, media_duration(input), job)
+fn extract_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
+    let copy = target != "wav" && probe(input).is_some_and(|streams| streams.audio_fits(target));
+    let mut command = ffmpeg(&[], input);
+    command.args(["-vn", "-map", "0:a:0"]);
+    if copy {
+        command.args(["-c:a", "copy"]);
+    }
+    run_ffmpeg(command, input, output, job)
 }
 
 fn convert_video(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
-    // H.264 cannot store odd sizes, and players expect 4:2:0 color in MP4.
-    let filter = match target {
-        "webm" => "null",
-        "mp4" => "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
-        _ => "crop=trunc(iw/2)*2:trunc(ih/2)*2",
-    };
-    let mut command = ffmpeg(input);
-    command.args(["-vf", filter]).arg(output);
-    run_ffmpeg(&mut command, media_duration(input), job)
+    let streams = probe(input).unwrap_or_default();
+    // These old containers lack timestamps that others need.
+    let complete = !matches!(extension_of(input).as_str(), "avi" | "mpg" | "mpeg");
+    let copy_video = complete && streams.video_fits(target);
+    let copy_audio = complete && streams.audio_fits(target);
+
+    let result = encode_video(input, output, target, (copy_video, copy_audio), job);
+    // Some streams cannot be moved as they are, or bring back parts that were cut
+    // out. Encoding always works.
+    let copied = copy_video || copy_audio;
+    let good = || !copied || (result.is_ok() && same_length(input, output));
+    if job.is_cancelled() || good() {
+        return result;
+    }
+    encode_video(input, output, target, (false, false), job)
 }
 
-/// Saves the first `options.gif_seconds` of a video as a looping GIF using
-/// ffmpeg's palette pipeline (far better colours than a plain GIF encode).
+fn encode_video(
+    input: &Path,
+    output: &Path,
+    target: &str,
+    (copy_video, copy_audio): (bool, bool),
+    job: &Job,
+) -> Result<()> {
+    let mut command = ffmpeg(&[], input);
+    if copy_video {
+        command.args(["-c:v", "copy"]);
+    } else {
+        // H.264 cannot store odd sizes, and players expect 4:2:0 color in MP4.
+        command.args(match target {
+            // Real-time mode looks the same and is ten times faster.
+            "webm" => [
+                ["-c:v", "libvpx-vp9"],
+                ["-deadline", "realtime"],
+                ["-cpu-used", "6"],
+                ["-row-mt", "1"],
+                ["-tile-columns", "6"],
+            ]
+            .as_flattened(),
+            // The lower CRF makes up for the quality that the preset costs.
+            "mp4" => [
+                ["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"],
+                ["-c:v", "libx264"],
+                ["-preset", "veryfast"],
+                ["-crf", "21"],
+            ]
+            .as_flattened(),
+            "mkv" => [
+                ["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2"],
+                ["-c:v", "libx264"],
+                ["-preset", "veryfast"],
+                ["-crf", "21"],
+            ]
+            .as_flattened(),
+            _ => &["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2"],
+        });
+    }
+    if copy_audio {
+        command.args(["-c:a", "copy"]);
+    }
+    run_ffmpeg(command, input, output, job)
+}
+
+fn same_length(one: &Path, other: &Path) -> bool {
+    match (media_duration(one), media_duration(other)) {
+        (Some(one), Some(other)) => (one - other).abs() < 0.15,
+        _ => true,
+    }
+}
+
+/// The codecs of the streams that ffmpeg picks by default.
+#[derive(Debug, Default, PartialEq)]
+struct Streams {
+    video: String,
+    pixels: String,
+    rotated: bool,
+    /// Trimmed without encoding: the file still has what comes before the start,
+    /// and players skip it.
+    trimmed: bool,
+    audio: String,
+}
+
+impl Streams {
+    /// Whether the picture can move to another container without encoding it
+    /// again, which is instant and keeps the quality.
+    fn video_fits(&self, target: &str) -> bool {
+        // Not every container stores the rotation that phones add.
+        !self.rotated
+            && !self.trimmed
+            && match target {
+                "mp4" => self.video == "h264" && self.pixels == "yuv420p",
+                "mkv" => matches!(self.video.as_str(), "h264" | "hevc" | "vp8" | "vp9" | "av1"),
+                "webm" => matches!(self.video.as_str(), "vp8" | "vp9" | "av1"),
+                _ => false,
+            }
+    }
+
+    fn audio_fits(&self, target: &str) -> bool {
+        let fitting: &[&str] = match target {
+            "mp3" => &["mp3"],
+            "aac" | "m4a" => &["aac"],
+            "ogg" => &["vorbis", "opus"],
+            "mp4" => &["aac", "mp3"],
+            "mkv" => &["aac", "mp3", "ac3", "eac3", "flac", "opus", "vorbis"],
+            "webm" => &["opus", "vorbis"],
+            _ => &[],
+        };
+        !self.trimmed && fitting.contains(&self.audio.as_str())
+    }
+}
+
+/// Reads the codecs. `None` when ffprobe is unavailable or fails.
+fn probe(input: &Path) -> Option<Streams> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-of", "json"])
+        .args(["-read_intervals", "%+#20", "-show_entries"])
+        .arg(
+            "stream=codec_type,codec_name,pix_fmt:stream_side_data=rotation\
+             :packet=codec_type,pts_time",
+        )
+        .arg(input)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    parse_streams(&output.stdout)
+}
+
+/// With several streams of a kind ffmpeg prefers the best one, so only copy when
+/// there is no choice.
+fn parse_streams(json: &[u8]) -> Option<Streams> {
+    let json: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let only = |kind: &str| {
+        let mut found = json["streams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|stream| stream["codec_type"] == kind);
+        found.next().filter(|_| found.next().is_none())
+    };
+    let text = |stream: Option<&serde_json::Value>, name: &str| {
+        let value = stream.and_then(|stream| stream[name].as_str());
+        value.unwrap_or_default().to_string()
+    };
+    let (video, audio) = (only("video"), only("audio"));
+    Some(Streams {
+        video: text(video, "codec_name"),
+        pixels: text(video, "pix_fmt"),
+        rotated: video
+            .and_then(|video| video["side_data_list"].as_array())
+            .into_iter()
+            .flatten()
+            .any(|data| data["rotation"].as_f64().is_some_and(|angle| angle != 0.0)),
+        trimmed: json["packets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|packet| {
+                // Encoders put a few hundredths of silence before the sound.
+                let start = if packet["codec_type"] == "video" {
+                    0.0
+                } else {
+                    -0.1
+                };
+                let time = packet["pts_time"]
+                    .as_str()
+                    .and_then(|time| time.parse().ok());
+                time.is_some_and(|time: f64| time < start)
+            }),
+        audio: text(audio, "codec_name"),
+    })
+}
+
+/// Saves the first `options.gif_seconds` of a video as a looping GIF. ffmpeg
+/// only decodes and shrinks it; its own GIF colors take many times longer.
 fn convert_video_to_gif(
     input: &Path,
     output: &Path,
     options: ConvertOptions,
     job: &Job,
 ) -> Result<()> {
-    let fps = options.gif_fps.max(1);
+    let fps = options.gif_fps.clamp(1, 100);
     let width = options.gif_width.max(2);
     let seconds = options.gif_seconds.max(1);
     // Small videos keep their size.
-    let filter = format!(
-        "fps={fps},scale='min({width},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
-    );
-    let clip = f64::from(seconds);
-    let length = media_duration(input).map_or(clip, |total| total.min(clip));
-    // Limit the input: the palette step reads all of it before the first frame.
-    let mut command = ffmpeg_with(&["-t", &seconds.to_string()], input);
-    command.args(["-vf", &filter, "-loop", "0"]).arg(output);
-    run_ffmpeg(&mut command, Some(length), job)
+    let filter = format!("fps={fps},scale='min({width},iw)':-1:flags=lanczos");
+    let mut command = ffmpeg(&["-t", &seconds.to_string()], input);
+    command.args(["-an", "-sn", "-vf", &filter]).args([
+        "-f",
+        "image2pipe",
+        "-c:v",
+        "ppm",
+        "pipe:1",
+    ]);
+
+    let mut size = (0, 0);
+    let expected = (fps * seconds) as f32;
+    let frames = finished(job.stream(&mut command, |mut pictures| {
+        let mut frames = Vec::new();
+        while !job.is_cancelled()
+            && let Some((found, pixels)) = read_ppm(&mut pictures)
+        {
+            size = found;
+            frames.push(pixels);
+            // Leave some for the colors.
+            job.report(frames.len() as f32 / expected * 0.8);
+        }
+        frames
+    }))?;
+    if frames.is_empty() {
+        bail!("The video has no picture.");
+    }
+    gif::write_clip(size, &frames, fps, create(output)?)?;
+    job.report(1.0);
+    Ok(())
 }
 
-/// ffmpeg reading `input` and reporting machine-readable progress. The input
-/// options apply before decoding.
-fn ffmpeg_with(input_options: &[&str], input: &Path) -> Command {
+/// Reads one picture of a PPM stream: `P6`, the size, `255` and the pixels.
+fn read_ppm(stream: &mut impl BufRead) -> Option<((u32, u32), Vec<u8>)> {
+    let mut header = String::new();
+    for _ in 0..3 {
+        stream.read_line(&mut header).ok()?;
+    }
+    let mut fields = header.split_whitespace().skip(1);
+    let mut number = || fields.next()?.parse::<u32>().ok();
+    let (width, height) = (number()?, number()?);
+    let length = width as usize * height as usize * 3;
+    let mut pixels = Vec::with_capacity(length);
+    stream.take(length as u64).read_to_end(&mut pixels).ok()?;
+    (pixels.len() == length).then_some(((width, height), pixels))
+}
+
+/// ffmpeg reading `input`. The input options apply before decoding.
+fn ffmpeg(input_options: &[&str], input: &Path) -> Command {
     let mut command = Command::new("ffmpeg");
     command
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"])
-        .args(["-progress", "pipe:1", "-nostats"])
+        .args(["-y", "-hide_banner", "-loglevel", "error"])
+        .args(["-nostdin", "-nostats"])
         .args(input_options)
         .arg("-i")
         .arg(input);
     command
-}
-
-fn ffmpeg(input: &Path) -> Command {
-    ffmpeg_with(&[], input)
 }
 
 /// Total media duration in seconds, used to turn ffmpeg's `out_time` into a
@@ -318,12 +539,22 @@ fn parse_ffmpeg_progress(line: &str) -> Option<f64> {
         .map(|value| value / 1_000_000.0)
 }
 
-fn run_ffmpeg(command: &mut Command, seconds: Option<f64>, job: &Job) -> Result<()> {
-    let seconds = seconds.filter(|seconds| *seconds > 0.0);
-    match job.run(command, |line| {
-        Some((parse_ffmpeg_progress(line)? / seconds?) as f32)
-    }) {
-        Ok(Ok(())) => Ok(()),
+fn run_ffmpeg(mut command: Command, input: &Path, output: &Path, job: &Job) -> Result<()> {
+    command.args(["-progress", "pipe:1"]).arg(output);
+    // Do not wait for the length; it is only needed for the progress bar.
+    let length = OnceLock::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| length.set(media_duration(input).filter(|seconds| *seconds > 0.0)));
+        finished(job.run(&mut command, |line| {
+            let done = parse_ffmpeg_progress(line)?;
+            Some((done / (*length.get()?)?) as f32)
+        }))
+    })
+}
+
+fn finished<T>(result: std::io::Result<Result<T, String>>) -> Result<T> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
         Ok(Err(errors)) => bail!("{}", ffmpeg_error(&errors)),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             bail!("ffmpeg is not installed.")
@@ -397,6 +628,31 @@ mod tests {
         assert_eq!(decoder.into_frames().collect_frames().unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copies_only_streams_that_fit() {
+        let phone = br#"{"streams": [
+            {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p",
+             "side_data_list": [{}, {"rotation": -90}]},
+            {"codec_type": "audio", "codec_name": "aac"}]}"#;
+        let streams = parse_streams(phone).unwrap();
+        assert!(!streams.video_fits("mkv") && streams.audio_fits("mkv"));
+        let streams = Streams {
+            rotated: false,
+            ..streams
+        };
+        assert!(streams.video_fits("mkv") && streams.video_fits("mp4"));
+        assert!(!streams.video_fits("webm") && !streams.audio_fits("webm"));
+        assert!(!streams.audio_fits("mp3") && streams.audio_fits("m4a"));
+
+        let trimmed = br#"{"packets": [{"codec_type": "video", "pts_time": "-1.5"}],
+            "streams": [{"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p"}]}"#;
+        assert!(!parse_streams(trimmed).unwrap().video_fits("mp4"));
+
+        let two = br#"{"streams": [{"codec_type": "audio", "codec_name": "aac"},
+            {"codec_type": "audio", "codec_name": "aac"}]}"#;
+        assert_eq!(parse_streams(two).unwrap(), Streams::default());
     }
 
     #[test]
@@ -711,5 +967,37 @@ mod tests {
             "ffmpeg: height not divisible by 2"
         );
         assert_eq!(ffmpeg_error(""), "ffmpeg: stopped unexpectedly");
+    }
+
+    /// `BENCH="photo.jpg:png photo.jpg:gif" cargo test --release bench_convert -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_convert() {
+        let dir = temp_dir("bench");
+        for pair in std::env::var("BENCH").unwrap_or_default().split(' ') {
+            let Some((input, ext)) = pair.rsplit_once(':') else {
+                continue;
+            };
+            let output = dir.join(format!("out.{ext}"));
+            let start = std::time::Instant::now();
+            let result = convert_file(
+                Path::new(input),
+                &output,
+                ConvertOptions::default(),
+                &Job::default(),
+            );
+            let size = fs::metadata(&output).map_or(0, |meta| meta.len());
+            println!(
+                "{:>10} -> {ext:5} {:8.0} ms {:>9} {}",
+                file_name(Path::new(input)),
+                start.elapsed().as_secs_f64() * 1000.0,
+                human_size(size),
+                result.map_or_else(|err| format!("{err:#}"), |()| String::new())
+            );
+            if let Some(keep) = std::env::var_os("KEEP") {
+                let _ = fs::copy(&output, Path::new(&keep).join(format!("out.{ext}")));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

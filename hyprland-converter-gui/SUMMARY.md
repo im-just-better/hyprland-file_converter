@@ -3,7 +3,7 @@
 ## Overview
 
 A tray-resident, wheel-only file converter for Wayland desktops, built with
-`eframe`/`egui`. There is no full converter window. The app runs as a
+`egui`. There is no full converter window. The app runs as a
 background daemon with a StatusNotifier tray icon, and all interaction happens
 through radial wheels:
 
@@ -58,32 +58,35 @@ It ships as a self-contained AppImage.
 ## Technical implementation
 
 ### Dependencies
-- `eframe` / `egui` 0.24: wheel window, UI and theming
-- `image` 0.25: image decoding and conversion
+- `egui` 0.24, `egui-winit`, `winit` 0.28: layout, input and the wheel window
+- `x11rb`, `wayland-client` 0.29: showing the drawn image
+- `image` 0.25, `jpeg-encoder`: image decoding and conversion
+- `gif`, `color_quant`, `rayon`: GIF encoding on all cores
 - `ksni` 0.3: KDE/freedesktop StatusNotifier tray icon (blocking API,
   `async-io` runtime)
-- `rfd` 0.12: file picker for the tray's *Convert a file…* item
 - `anyhow`: error reporting
-- `tobj`, `stl_io`, `ply-rs`, `gltf`, `serde_json`: 3D model loading/writing
+- `tobj`, `stl_io`, `gltf`, `serde_json`: 3D model loading/writing
 - `ffmpeg` (system binary): audio and video conversion
 - `yt-dlp` (system binary): YouTube link downloads
 
 - `wayland-client`, `wayland-protocols-wlr`, `wayland-protocols-misc`: focused
   window and virtual keyboard on wlroots-style compositors
-- `zbus`: KWin scripts on KDE Plasma
+- `zbus`: KWin scripts on KDE Plasma, and the portal's file picker
 - `evdev`, `nix`: Alt gestures from `/dev/input`, Ctrl+C through `/dev/uinput`
 
 ### Source layout
 
 | File | Purpose |
 |---|---|
-| `main.rs` | command line, X11/Wayland backend choice |
+| `main.rs` | command line |
 | `daemon.rs`, `tray.rs` | background process, socket, tray icon |
 | `desktop.rs` | everything that differs between desktops |
 | `wayland.rs`, `kwin.rs`, `input.rs` | protocol, KWin and evdev/uinput backends |
 | `capture.rs`, `filemanager.rs` | reading the selected file |
 | `wheel.rs`, `ring.rs` | the two wheels and their drawing |
-| `convert.rs`, `mesh.rs`, `youtube.rs` | conversions and downloads |
+| `window.rs`, `raster.rs` | the window, and drawing it on the CPU |
+| `picker.rs` | the *Convert a file…* dialog |
+| `convert.rs`, `gif.rs`, `mesh.rs`, `ply.rs`, `youtube.rs` | conversions and downloads |
 | `job.rs` | running ffmpeg and yt-dlp: progress, errors, cancelling |
 
 ### Desktop backends
@@ -104,8 +107,8 @@ focused terminal. The wheel then uses a file the user has copied.
 
 1. **Tray-only process.** Opening the app with no arguments runs
    `--daemon`; there is no code path that opens a full converter window. A file
-   argument opens the wheel instead. `--pick` spawns a short-lived picker
-   process and then a fresh wheel process, so GTK and winit state never mix.
+   argument opens the wheel instead. `--pick` asks for a file first, through
+   the desktop portal.
 2. **StatusNotifier tray.** `ksni` registers the icon on the session bus. The
    embedded PNG is resized to 64×64 and converted to ARGB32, so the icon works
    even if the icon theme does not know the app. The tray handle is held for the
@@ -113,16 +116,17 @@ focused terminal. The wheel then uses a file the user has copied.
    hotkey socket.
 3. **Warm daemon.** `--daemon` binds a Unix socket in `XDG_RUNTIME_DIR` and
    spawns wheel children, so login-start stays cheap and wheels open fast. The
-   daemon keeps the AppImage mounted. `--trigger` and `--links` start the daemon
+   daemon keeps the AppImage mounted and links to the program inside it
+   (`hyprland-converter.run`), which the installed wrapper runs directly: that
+   takes about 1 ms instead of 6. `--trigger` and `--links` start the daemon
    on demand if it is not already running.
 4. **Selection capture via clipboard.** A long Alt press runs `--trigger`, which
    asks the focused file manager for Ctrl+C, reads `text/uri-list`, and sends the
-   wheel request to the daemon. Clipboard polling is tight (~25 ms) so the wheel
-   opens as soon as the selection is copied.
-5. **XWayland for drag and drop.** `winit` 0.28 (used by eframe 0.24) only
-   emits file-drop events on X11. On a Wayland session with `DISPLAY` set, wheel
-   processes force `WINIT_UNIX_BACKEND=x11`. `HYPR_CONVERTER_NATIVE_WAYLAND=1`
-   opts out, and the wheel retries on native Wayland if the X11 backend fails.
+   wheel request to the daemon. `wl-paste --watch` reports the copy, so the
+   wheel opens as soon as the selection arrives.
+5. **XWayland for drag and drop.** `winit` 0.28 only emits file-drop events
+   on X11, so wheels use XWayland when it can be reached. `HYPR_CONVERTER_NATIVE_WAYLAND=1`
+   opts out.
 6. **Wheel placement.** The wheel is a frameless, translucent, always-on-top
    window; once mapped, `desktop::place_wheel` centers it on the cursor where the
    desktop has an interface for that. niri and wlroots-style compositors do not
@@ -150,9 +154,22 @@ focused terminal. The wheel then uses a file the user has copied.
    parsed into the center bar. Dropped files are validated by
    `first_convertible_file`; the link wheel then hands the window over to a
    `WheelApp` in place.
-10. **AppImage packaging.** `build-appimage.sh` runs `linuxdeploy` with its GTK
-    plugin and then `appimagetool`. GTK is bundled; `ffmpeg` and `yt-dlp` are
-    intentionally left as system dependencies.
+10. **No OpenGL.** Loading a graphics driver took longer than everything else
+    together. `raster.rs` draws egui's triangles on a few cores, redraws only
+    what changed, and gives the same picture. The first frame is drawn while the
+    display connection is still being made. On X11 the image is the window
+    background, so the server repaints it by itself.
+11. **Copy before encoding.** `convert.rs` asks ffprobe for the codecs and copies
+    streams that fit the new container. Rotated, trimmed and very old files are
+    encoded, and so is a copy whose length is off. WebM uses VP9's real-time mode
+    and H.264 the `veryfast` preset with a lower CRF: measured quality stays
+    about the same.
+12. **GIF colors.** `gif.rs` picks 255 colors from a sample of the pixels and looks
+    up the closest one in a 64×64×64 table. ffmpeg only decodes and shrinks the
+    clip.
+13. **AppImage packaging.** The program only needs the C library, so the AppImage
+    contains just the binary, the icon and the desktop entry. `ffmpeg` and
+    `yt-dlp` are intentionally left as system dependencies.
 
 ## Usage
 
@@ -177,7 +194,7 @@ MP3, WAV, FLAC, AAC, OGG, M4A, WMA
 
 ### Video formats
 MP4, MOV, AVI, MKV, WMV, WebM, FLV, MPG, MPEG
-- Video → GIF (choose 3–60 seconds, palette-optimized)
+- Video → GIF (choose 3–60 seconds, shared palette)
 - Video → audio (first audio track)
 
 ### 3D model formats
@@ -210,10 +227,7 @@ cargo build --release
 # dist/HyprlandConverter-x86_64.AppImage
 ```
 
-The AppImage build script caches `linuxdeploy`, its GTK plugin and
-`appimagetool` in `.appimage-tools/`. It also patches the GTK plugin to stop it
-from scanning nested library directories, which avoids picking up stray system
-copies such as `/usr/lib/vmware/lib/libgdk_pixbuf-2.0.so.0/`.
+The AppImage build script caches `appimagetool` in `.appimage-tools/`.
 
 ## Tests
 
@@ -223,5 +237,6 @@ URI-list parsing, wheel format/output naming, YouTube URL normalization,
 yt-dlp progress parsing, link action definitions, wheel hit-testing, Alt gesture
 recognition, and monitor and Sway tree geometry. Tests
 that need `ffmpeg` skip automatically when it is absent; the real-network
-yt-dlp download test and the tests that create virtual input devices are marked
+yt-dlp download test, a conversion benchmark and the tests that create virtual
+input devices are marked
 `#[ignore]` (run with `--ignored`).

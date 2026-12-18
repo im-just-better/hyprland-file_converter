@@ -12,8 +12,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use ply_rs::parser::Parser;
-use ply_rs::ply::{DefaultElement, Property};
+use crate::ply;
+use rayon::prelude::*;
 
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
@@ -171,70 +171,15 @@ fn load_stl(path: &Path) -> Result<Mesh> {
 }
 
 fn load_ply(path: &Path) -> Result<Mesh> {
-    let mut file =
-        File::open(path).with_context(|| format!("Could not open PLY {}", path.display()))?;
-    let parser = Parser::<DefaultElement>::new();
-    let ply = parser
-        .read_ply(&mut file)
-        .with_context(|| format!("Could not read PLY {}", path.display()))?;
-
-    let vertices = ply
-        .payload
-        .get("vertex")
-        .or_else(|| ply.payload.get("vertices"))
-        .context("PLY file has no vertex element")?;
-
-    let mut mesh = Mesh::default();
-    for vertex in vertices {
-        let x = property_f32(vertex, "x").context("PLY vertex is missing x")?;
-        let y = property_f32(vertex, "y").context("PLY vertex is missing y")?;
-        let z = property_f32(vertex, "z").context("PLY vertex is missing z")?;
-        mesh.positions.push([x, y, z]);
-    }
-
-    if let Some(faces) = ply.payload.get("face").or_else(|| ply.payload.get("faces")) {
-        for face in faces {
-            let indices = property_indices(face, "vertex_indices")
-                .or_else(|| property_indices(face, "vertex_index"))
-                .context("PLY face is missing vertex indices")?;
-            // Fan-triangulate polygons.
-            if let Some((first, rest)) = indices.split_first() {
-                for edge in rest.windows(2) {
-                    mesh.indices.push([*first, edge[0], edge[1]]);
-                }
-            }
-        }
-    }
-
+    let read = || ply::parse(&std::fs::read(path)?);
+    let ply = read().with_context(|| format!("Could not read PLY {}", path.display()))?;
+    let mut mesh = Mesh {
+        positions: ply.positions,
+        indices: ply.triangles,
+        normals: Vec::new(),
+    };
     mesh.ensure_normals();
     Ok(mesh)
-}
-
-fn property_f32(element: &DefaultElement, key: &str) -> Option<f32> {
-    match element.get(key)? {
-        Property::Char(v) => Some(*v as f32),
-        Property::UChar(v) => Some(*v as f32),
-        Property::Short(v) => Some(*v as f32),
-        Property::UShort(v) => Some(*v as f32),
-        Property::Int(v) => Some(*v as f32),
-        Property::UInt(v) => Some(*v as f32),
-        Property::Float(v) => Some(*v),
-        Property::Double(v) => Some(*v as f32),
-        _ => None,
-    }
-}
-
-fn property_indices(element: &DefaultElement, key: &str) -> Option<Vec<u32>> {
-    let values = match element.get(key)? {
-        Property::ListChar(v) => v.iter().filter_map(|x| u32::try_from(*x).ok()).collect(),
-        Property::ListUChar(v) => v.iter().map(|x| *x as u32).collect(),
-        Property::ListShort(v) => v.iter().filter_map(|x| u32::try_from(*x).ok()).collect(),
-        Property::ListUShort(v) => v.iter().map(|x| *x as u32).collect(),
-        Property::ListInt(v) => v.iter().filter_map(|x| u32::try_from(*x).ok()).collect(),
-        Property::ListUInt(v) => v.clone(),
-        _ => return None,
-    };
-    Some(values)
 }
 
 type Mat4 = [[f32; 4]; 4];
@@ -392,16 +337,37 @@ fn write_obj(mesh: &Mesh, output: &Path) -> Result<()> {
     let mut writer = BufWriter::new(file);
 
     writeln!(writer, "# Converted by Hyprland Converter")?;
-    for p in &mesh.positions {
-        writeln!(writer, "v {} {} {}", p[0], p[1], p[2])?;
-    }
-    for n in &mesh.normals {
-        writeln!(writer, "vn {} {} {}", n[0], n[1], n[2])?;
-    }
-    for &[a, b, c] in &mesh.indices {
-        writeln!(writer, "f {0}//{0} {1}//{1} {2}//{2}", a + 1, b + 1, c + 1)?;
-    }
+    write_lines(&mut writer, &mesh.positions, |out, [x, y, z]| {
+        writeln!(out, "v {x} {y} {z}")
+    })?;
+    write_lines(&mut writer, &mesh.normals, |out, [x, y, z]| {
+        writeln!(out, "vn {x} {y} {z}")
+    })?;
+    write_lines(&mut writer, &mesh.indices, |out, corners| {
+        let [a, b, c] = corners.map(|index| index + 1);
+        writeln!(out, "f {a}//{a} {b}//{b} {c}//{c}")
+    })?;
     writer.flush()?;
+    Ok(())
+}
+
+/// Formats on all cores, because turning numbers into text is slow.
+fn write_lines<T: Sync>(
+    writer: &mut impl Write,
+    items: &[T],
+    line: impl Fn(&mut Vec<u8>, &T) -> std::io::Result<()> + Sync,
+) -> Result<()> {
+    let parts: Vec<Vec<u8>> = items
+        .par_chunks(1 << 14)
+        .map(|items| {
+            let mut text = Vec::with_capacity(items.len() * 40);
+            items.iter().try_for_each(|item| line(&mut text, item))?;
+            Ok(text)
+        })
+        .collect::<std::io::Result<_>>()?;
+    for part in parts {
+        writer.write_all(&part)?;
+    }
     Ok(())
 }
 
@@ -440,7 +406,7 @@ fn write_ply(mesh: &Mesh, output: &Path) -> Result<()> {
     let mut writer = BufWriter::new(file);
 
     writeln!(writer, "ply")?;
-    writeln!(writer, "format ascii 1.0")?;
+    writeln!(writer, "format binary_little_endian 1.0")?;
     writeln!(writer, "comment Converted by Hyprland Converter")?;
     writeln!(writer, "element vertex {}", mesh.positions.len())?;
     writeln!(writer, "property float x")?;
@@ -453,15 +419,16 @@ fn write_ply(mesh: &Mesh, output: &Path) -> Result<()> {
     writeln!(writer, "property list uchar int vertex_indices")?;
     writeln!(writer, "end_header")?;
 
-    for (position, normal) in mesh.positions.iter().zip(mesh.normals.iter()) {
-        writeln!(
-            writer,
-            "{} {} {} {} {} {}",
-            position[0], position[1], position[2], normal[0], normal[1], normal[2]
-        )?;
+    for (position, normal) in mesh.positions.iter().zip(&mesh.normals) {
+        for value in position.iter().chain(normal) {
+            writer.write_all(&value.to_le_bytes())?;
+        }
     }
-    for &[a, b, c] in &mesh.indices {
-        writeln!(writer, "3 {a} {b} {c}")?;
+    for triangle in &mesh.indices {
+        writer.write_all(&[3])?;
+        for index in triangle {
+            writer.write_all(&index.to_le_bytes())?;
+        }
     }
     writer.flush()?;
     Ok(())
@@ -637,15 +604,30 @@ mod tests {
     }
 
     #[test]
-    fn ply_polygons_become_triangle_fans() {
-        let path = std::env::temp_dir().join(format!("converter-fan-{}.ply", std::process::id()));
-        let ply = "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\n\
-            property float y\nproperty float z\nelement face 1\n\
-            property list uchar int vertex_indices\nend_header\n\
-            0 0 0\n1 0 0\n1 1 0\n0 1 0\n4 0 1 2 3\n";
-        std::fs::write(&path, ply).unwrap();
-        let mesh = load(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(mesh.indices, [[0, 1, 2], [0, 2, 3]]);
+    fn every_format_keeps_the_shape() {
+        let mut mesh = Mesh {
+            positions: vec![
+                [0.0, 0.0, 0.1],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.5, 0.0],
+                [0.0, 1.0, -7.25],
+            ],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            normals: Vec::new(),
+        };
+        let corners = |mesh: &Mesh| -> Vec<[f32; 3]> {
+            let corners = mesh.indices.as_flattened().iter();
+            corners
+                .map(|index| mesh.positions[*index as usize])
+                .collect()
+        };
+        for format in ["obj", "stl", "ply", "glb"] {
+            let path = std::env::temp_dir()
+                .join(format!("converter-shape-{}.{format}", std::process::id()));
+            write(&mut mesh, &path, format).unwrap();
+            let result = load(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(corners(&result), corners(&mesh), "{format}");
+        }
     }
 }

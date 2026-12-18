@@ -37,6 +37,14 @@ pub fn run() {
     };
     let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
 
+    // The launcher script runs this link while it works, which skips mounting the
+    // AppImage again for every gesture.
+    let link = runtime_dir().join("hyprland-converter.run");
+    let _ = std::fs::remove_file(&link);
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::os::unix::fs::symlink(exe, &link);
+    }
+
     // Keep the tray handle alive for the whole daemon lifetime.
     let _tray = tray::spawn();
 
@@ -67,6 +75,7 @@ pub fn run() {
         }
     }
 
+    let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_file(&socket);
 }
 

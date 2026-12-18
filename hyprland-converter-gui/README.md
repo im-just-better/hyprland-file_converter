@@ -1,7 +1,7 @@
 # Hyprland Converter
 
 A tray-resident, wheel-only file converter for Wayland desktops built with
-`egui`/`eframe`. There is no full converter window: the app starts in the
+`egui`. There is no full converter window: the app starts in the
 system tray, and its only UI is the radial wheel.
 
 <p align="center">
@@ -33,13 +33,16 @@ system tray, and its only UI is the radial wheel.
   downloads; **Esc** cancels a conversion and removes the unfinished file
 - **Clean light theme**: a white backdrop with layered grey surfaces, smoothly
   rounded segments and a charcoal hover, so it stays calm over any wallpaper
+- **Fast**: the wheel is drawn without OpenGL and opens within a couple of
+  frames, conversions use all cores, and videos are copied instead of encoded
+  again when the new format allows it (MP4 ↔ MKV is instant and lossless)
 - **Safe output naming**: outputs never overwrite existing files; taken names
   get a `_converted` suffix
 - **Tray icon**: runs headless in the background, starts at login via the
   optional installer, and keeps the wheels opening instantly
 - Accepts a file path on the command line, so it also works as a file manager custom
   action (`%F`)
-- Ships as a self-contained **AppImage** with bundled GTK
+- Ships as a single 5 MB **AppImage**
 
 ## Supported desktops
 
@@ -129,7 +132,7 @@ needs the AppIndicator extension.
 - **Left-click** the icon: open the YouTube link wheel
 - **Right-click**: *Open YouTube link wheel*, *Convert a file…*, *Quit*
 
-*Convert a file…* opens a normal file picker and then the format wheel for the
+*Convert a file…* opens the desktop's file picker and then the format wheel for the
 chosen file. *Quit* stops the background daemon and removes the tray icon until
 the app is started again or you log in.
 
@@ -183,8 +186,7 @@ chmod +x HyprlandConverter-x86_64.AppImage
 ./HyprlandConverter-x86_64.AppImage photo.png  # wheel for one file
 ```
 
-The AppImage bundles GTK and the app's libraries. `ffmpeg` and `yt-dlp` are
-**not** bundled; install them on the target machine for audio/video conversion
+`ffmpeg` and `yt-dlp` are **not** bundled; install them on the target machine for audio/video conversion
 and YouTube downloads.
 
 ## Build from source
@@ -211,10 +213,8 @@ The binary is `target/release/hyprland_converter_gui`.
 
 Output: `dist/HyprlandConverter-x86_64.AppImage`.
 
-The script downloads `linuxdeploy`, its GTK plugin, and `appimagetool` into
-`.appimage-tools/` (cached between runs). Build-host requirements: `cargo`,
-`curl`, `patchelf`, `gdk-pixbuf-query-loaders`, `gtk-update-icon-cache`,
-and `update-desktop-database`. The app and tray icon is
+The script needs `cargo` and `curl`, and downloads `appimagetool` into
+`.appimage-tools/` once. The app and tray icon is
 `assets/hyprland-converter.png`.
 
 ## Command-line modes
@@ -247,7 +247,7 @@ format wheel for that file.
 
 ## XWayland note
 
-`winit` 0.28 (used by `eframe` 0.24) only emits file-drop events
+`winit` 0.28 only emits file-drop events
 on X11, not on native Wayland. To make dropping a file onto the link wheel work,
 the wheel starts through XWayland when both `WAYLAND_DISPLAY` and `DISPLAY` are
 set. Most compositors provide XWayland by default; niri needs
@@ -256,8 +256,7 @@ set. Most compositors provide XWayland by default; niri needs
 - To keep native Wayland (drag and drop will not work, but pasting a link still
   does), set `HYPR_CONVERTER_NATIVE_WAYLAND=1`.
 - To force a backend yourself, set `WINIT_UNIX_BACKEND=wayland` or `x11`.
-- If the X11 backend cannot create a GL surface, the wheel automatically
-  restarts on native Wayland.
+- If the X server cannot be reached, the wheel uses native Wayland.
 - The tray daemon itself does not open a window and is unaffected.
 
 ## Requirements
@@ -269,12 +268,11 @@ set. Most compositors provide XWayland by default; niri needs
 - Membership of the `input` group for the Alt gestures (not needed on Hyprland
   with a Lua config)
 - A StatusNotifier tray host (Waybar, etc.) for the tray icon
+- `xdg-desktop-portal` with a file chooser, or `zenity` or `kdialog`, for *Convert a
+  file…* in the tray menu (most desktops have one)
 - XWayland (optional) for drag and drop, and for opening at the cursor on labwc,
   Wayfire and river
 
 ## License
 
 The source code is licensed under the [MIT License](../LICENSE).
-
-The AppImage also bundles GTK and other system libraries. They keep their own
-licenses, mostly the LGPL, and are not covered by the MIT License.

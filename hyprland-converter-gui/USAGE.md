@@ -18,7 +18,7 @@ Open a file directly in the wheel:
 ./HyprlandConverter-x86_64.AppImage ~/Pictures/photo.png
 ```
 
-The AppImage includes the app's libraries and GTK. Install `ffmpeg` separately
+Install `ffmpeg` separately
 to convert audio and video.
 
 ### Option B: build and run
@@ -280,8 +280,6 @@ echo "$WAYLAND_DISPLAY" "$DISPLAY"
 - Dragging from an already-running native Wayland Thunar into an XWayland window
   is unreliable on Hyprland. Use the tray's **Convert a file…** item or hold Alt
   in the file manager instead.
-- If XWayland has no working GLX (`GLXBadFBConfig`), the wheel restarts itself
-  on native Wayland automatically, where drag and drop is unavailable.
 
 ### The AppImage does not start
 

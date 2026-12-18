@@ -1,6 +1,6 @@
 # Hyprland Converter
 
-A wheel-only file converter for Wayland desktops, written in Rust with `egui`/`eframe`.
+A wheel-only file converter for Wayland desktops, written in Rust with `egui`.
 It runs quietly in the system tray and opens a radial format wheel when you ask
 for one. It started on Hyprland and also supports Sway, KDE Plasma, niri, labwc,
 Wayfire, river and, with one extra step, GNOME and COSMIC.
@@ -27,7 +27,7 @@ Wayfire, river and, with one extra step, GNOME and COSMIC.
 - Image, audio, video and 3D-model conversion
 - Lightweight background daemon and optional login autostart, so wheels open
   instantly
-- Ships as a self-contained AppImage with bundled GTK
+- Ships as a single 5 MB AppImage
 
 ## Supported desktops
 
@@ -89,9 +89,11 @@ and lists anything left for you to do.
   Lua config
 - A Wayland desktop with a StatusNotifier tray host such as Waybar or Plasma
   (GNOME needs the AppIndicator extension)
+- A desktop portal with a file chooser, or `zenity` or `kdialog`, for *Convert a
+  file…*
 - XWayland (optional) for drag and drop, and for opening at the cursor on labwc,
   Wayfire and river. Without it the wheels use native Wayland.
 
 ## License
 
-[MIT](LICENSE). The libraries bundled in the AppImage keep their own licenses.
+[MIT](LICENSE)

@@ -70,6 +70,7 @@ fn download_to(dir: &Path, action: LinkAction, url: &str, job: &Job) -> Result<P
     let mut command = Command::new("yt-dlp");
     command
         .args(["--newline", "--no-playlist", "--no-simulate", "--progress"])
+        .args(["--concurrent-fragments", "8"])
         .args(["--progress-template", "download:%(progress._percent_str)s"])
         .args(["--print-to-file", "after_move:filepath"])
         .arg(&print_file)

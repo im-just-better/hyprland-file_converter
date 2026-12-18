@@ -10,9 +10,9 @@ use crate::convert::{
 };
 use crate::job::Job;
 use crate::ring::*;
+use crate::window::{self, App};
 use crate::youtube::{self, LINK_ACTIONS, LinkAction};
 use crate::{capture, daemon, desktop};
-use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -24,7 +24,7 @@ const GIF_LENGTHS: [u32; 6] = [3, 5, 10, 15, 30, 60];
 
 /// Opens the format wheel for a file, or for a copied one when none is given.
 /// Does nothing without a supported file.
-pub fn run_wheel(input: Option<PathBuf>) -> eframe::Result<()> {
+pub fn run_wheel(input: Option<PathBuf>) -> anyhow::Result<()> {
     let Some(input) = input.or_else(capture::file_from_clipboard) else {
         return Ok(());
     };
@@ -35,7 +35,7 @@ pub fn run_wheel(input: Option<PathBuf>) -> eframe::Result<()> {
 }
 
 /// Opens the link wheel, through the warm daemon when possible.
-pub fn run_links() -> eframe::Result<()> {
+pub fn run_links() -> anyhow::Result<()> {
     if !daemon::is_child() && daemon::open_links() {
         return Ok(());
     }
@@ -43,7 +43,7 @@ pub fn run_links() -> eframe::Result<()> {
 }
 
 /// Opens the format wheel for the file selected in the focused file manager.
-pub fn run_trigger() -> eframe::Result<()> {
+pub fn run_trigger() -> anyhow::Result<()> {
     match capture::selected_file() {
         // Children of the daemon already start fast, so open it right here.
         Some(path) if daemon::is_child() || !daemon::open_wheel(&path) => run_wheel(Some(path)),
@@ -51,66 +51,11 @@ pub fn run_trigger() -> eframe::Result<()> {
     }
 }
 
-fn open_window(app: impl eframe::App + 'static) -> eframe::Result<()> {
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Hyprland Converter")
-        .with_app_id(desktop::WHEEL_CLASS)
-        .with_inner_size([WHEEL_SIZE, WHEEL_SIZE])
-        // A fixed size also makes tiling compositors float the window.
-        .with_min_inner_size([WHEEL_SIZE, WHEEL_SIZE])
-        .with_max_inner_size([WHEEL_SIZE, WHEEL_SIZE])
-        .with_resizable(false)
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_always_on_top();
+fn open_window(app: impl App) -> anyhow::Result<()> {
     let cursor = desktop::cursor();
-    if let Some(cursor) = &cursor {
-        viewport = viewport.with_position(cursor.wheel_position(WHEEL_SIZE));
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Hyprland Converter",
-        options,
-        Box::new(move |_| {
-            let placed = desktop::place_wheel(WHEEL_SIZE, cursor.clone());
-            Box::new(Window {
-                app,
-                cursor: cursor.filter(|_| !placed),
-            })
-        }),
-    )
-}
-
-/// Corrects the position of a wheel that had to place itself.
-struct Window<A> {
-    app: A,
-    cursor: Option<desktop::Cursor>,
-}
-
-impl<A: eframe::App> eframe::App for Window<A> {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // X11 scaling makes the wheel larger and is only known by now.
-        let scale = ctx.pixels_per_point();
-        if let Some(cursor) = self.cursor.take()
-            && scale != 1.0
-        {
-            let [x, y] = cursor.wheel_position(WHEEL_SIZE * scale);
-            let position = egui::pos2(x / scale, y / scale);
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
-        }
-        self.app.update(ctx, frame);
-    }
-
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        self.app.on_exit(gl);
-    }
-
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        self.app.clear_color(visuals)
-    }
+    window::run(app, cursor.as_ref(), || {
+        desktop::place_wheel(WHEEL_SIZE, cursor.clone())
+    })
 }
 
 fn close(ctx: &egui::Context) {
@@ -335,8 +280,8 @@ impl WheelApp {
     }
 }
 
-impl eframe::App for WheelApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App for WheelApp {
+    fn update(&mut self, ctx: &egui::Context) {
         self.status.poll();
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             // Back out of the GIF length chooser before closing.
@@ -353,12 +298,8 @@ impl eframe::App for WheelApp {
             .close_when_done(ctx, Duration::from_millis(1100));
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.status.cancel();
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
     }
 }
 
@@ -602,13 +543,13 @@ impl LinkWheelApp {
     }
 }
 
-impl eframe::App for LinkWheelApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+impl App for LinkWheelApp {
+    fn update(&mut self, ctx: &egui::Context) {
         if self.file_app.is_none() {
             self.handle_dropped_files(ctx);
         }
         if let Some(file_app) = &mut self.file_app {
-            file_app.update(ctx, frame);
+            file_app.update(ctx);
             return;
         }
 
@@ -626,15 +567,11 @@ impl eframe::App for LinkWheelApp {
             .close_when_done(ctx, Duration::from_millis(1800));
     }
 
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.status.cancel();
         if let Some(file_app) = &mut self.file_app {
-            file_app.on_exit(gl);
+            file_app.on_exit();
         }
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
     }
 }
 

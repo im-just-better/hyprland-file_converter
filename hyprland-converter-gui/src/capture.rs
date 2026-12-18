@@ -24,19 +24,20 @@ pub fn selected_file() -> Option<PathBuf> {
         Focus::Window { .. } | Focus::Nothing => return None,
     };
 
-    // Remember the clipboard first: if Ctrl+C did not copy anything (no
-    // selection), the old contents must not be converted.
+    let timeout = Duration::from_millis(1400);
+    if let Some(watch) = ClipboardWatch::start() {
+        if !desktop::send_copy() {
+            return file_from_clipboard();
+        }
+        return watch.selection(timeout);
+    }
+    // Remember the clipboard: if Ctrl+C did not copy anything (no selection),
+    // the old contents must not be converted.
     let before = clipboard_files();
-    let mut watch = ClipboardWatch::start();
     if !desktop::send_copy() {
         return before.as_deref().and_then(parse_file_list);
     }
-    wait_for_selection(
-        &title,
-        before.as_deref(),
-        watch.as_mut(),
-        Duration::from_millis(1400),
-    )
+    wait_for_selection(&title, before.as_deref(), timeout)
 }
 
 /// Notices every new clipboard owner, even one that offers identical contents.
@@ -45,7 +46,6 @@ pub fn selected_file() -> Option<PathBuf> {
 struct ClipboardWatch {
     child: std::process::Child,
     events: Receiver<()>,
-    copied: bool,
 }
 
 impl ClipboardWatch {
@@ -67,11 +67,7 @@ impl ClipboardWatch {
                 }
             }
         });
-        let watch = Self {
-            child,
-            events,
-            copied: false,
-        };
+        let watch = Self { child, events };
         // The first event reports the existing clipboard. Without it a later
         // event would be ambiguous, so fall back to comparing contents.
         watch
@@ -81,9 +77,18 @@ impl ClipboardWatch {
             .map(|()| watch)
     }
 
-    fn copied(&mut self) -> bool {
-        self.copied |= self.events.try_recv().is_ok();
-        self.copied
+    /// The file copied since the watch started.
+    fn selection(&self, timeout: Duration) -> Option<PathBuf> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.events.recv_timeout(left).ok()?;
+            // Some programs copy in several steps, so wait for the next one when
+            // this is not a file yet.
+            if let Some(file) = file_from_clipboard() {
+                return Some(file);
+            }
+        }
     }
 }
 
@@ -94,34 +99,24 @@ impl Drop for ClipboardWatch {
     }
 }
 
-/// Waits for a fresh selection. The watcher knows for certain whether Ctrl+C
-/// copied anything. Without it, a copy is accepted when the clipboard changed or
-/// when the file lives in the folder named in the file manager's title (the user
-/// re-copied an already-copied file). Stale contents are rejected, so Alt with
-/// nothing selected does not convert an old file.
-fn wait_for_selection(
-    title: &str,
-    before: Option<&str>,
-    mut watch: Option<&mut ClipboardWatch>,
-    timeout: Duration,
-) -> Option<PathBuf> {
+/// Waits for a fresh selection where the clipboard cannot be watched. A copy is
+/// accepted when the clipboard changed or when the file lives in the folder named
+/// in the file manager's title (the user re-copied an already-copied file). Stale
+/// contents are rejected, so Alt with nothing selected does not convert an old
+/// file.
+fn wait_for_selection(title: &str, before: Option<&str>, timeout: Duration) -> Option<PathBuf> {
     let start = Instant::now();
     loop {
-        // Check before reading, so the contents are at least as new as the copy.
-        let copied = watch.as_mut().map(|watch| watch.copied());
-        if copied != Some(false)
-            && let Some(text) = clipboard_files()
+        if let Some(text) = clipboard_files()
             && let Some(path) = parse_file_list(&text)
-            && (copied == Some(true)
-                || before != Some(text.as_str())
-                || title_matches_folder(title, &path))
+            && (before != Some(text.as_str()) || title_matches_folder(title, &path))
         {
             return Some(path);
         }
         if start.elapsed() >= timeout {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -209,7 +204,7 @@ pub fn file_from_clipboard() -> Option<PathBuf> {
     clipboard_files().and_then(|text| parse_file_list(&text))
 }
 
-fn parse_file_list(text: &str) -> Option<PathBuf> {
+pub fn parse_file_list(text: &str) -> Option<PathBuf> {
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {

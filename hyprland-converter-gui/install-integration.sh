@@ -176,6 +176,10 @@ fi
 
 cat > "$WRAPPER" <<EOF
 #!/bin/sh
+# The running daemon links to its unpacked program, which starts much faster
+# than the AppImage.
+running="\${XDG_RUNTIME_DIR:-/tmp}/hyprland-converter.run"
+[ "\$1" != --daemon ] && [ -x "\$running" ] && exec "\$running" "\$@"
 exec "$APP" "\$@"
 EOF
 chmod +x "$WRAPPER"

@@ -1,6 +1,6 @@
 //! Geometry and painting shared by both wheels.
 
-use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rounding, Stroke};
+use egui::{self, Align2, Color32, FontId, Painter, Pos2, Rounding, Stroke};
 
 pub const WHEEL_SIZE: f32 = 560.0;
 pub const OUTER_RADIUS: f32 = 250.0;
