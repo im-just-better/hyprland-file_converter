@@ -25,4 +25,16 @@ else
     exit 1
 fi
 
+echo "Running Hyprland gesture test..."
+if command -v lua &> /dev/null; then
+    if lua tests/hyprland_gestures.lua; then
+        echo "✓ Hyprland gesture test passed"
+    else
+        echo "✗ Hyprland gesture test failed"
+        exit 1
+    fi
+else
+    echo "Skipped: lua is not installed"
+fi
+
 echo "Build test completed successfully!"

@@ -248,9 +248,11 @@ hyprland-converter --daemon            # background tray daemon (autostart)
 ### Double-tap Alt does nothing
 
 - Check the keyboard permission as described above.
-- On Hyprland, re-run `./install-integration.sh`, check `hyprctl configerrors` and
-  confirm both binds exist: `hyprctl binds | grep -i Converter`. One entry should
-  be a normal `Alt_L` bind and the other its `release` counterpart.
+- On Hyprland, re-run `./install-integration.sh` (also needed after an upgrade to
+  update the gestures), check `hyprctl configerrors` and confirm the binds exist:
+  `hyprctl binds | grep -i Converter`. There should be an `Alt_L` bind, plus mouse
+  button and scroll binds that cancel the gesture (on Hyprland 0.55 also an
+  `Alt_L` `release` bind).
 - Double-tap within 450 ms. Test the wheel directly with
   `hyprland-converter --links`.
 - If that prints `X11 backend failed ... restarting with native Wayland` and the

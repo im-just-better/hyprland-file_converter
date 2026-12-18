@@ -141,13 +141,16 @@ focused terminal. The wheel then uses a file the user has copied.
    turns Alt events into gestures (`input.rs`). Other keys cancel, and so does a
    mouse button held at the 450 ms mark, so Alt+drag opens nothing. On Hyprland
    with a Lua config the compositor does this instead and needs no permissions:
-   Alt is bound as the raw `Alt_L` keysym (a
-   modifier key does not trigger `ALT + ALT_L` binds). The press handler starts
-   a 450 ms `hl.timer`; its release handler opens the link wheel when the
-   previous tap is still inside that window, and otherwise arms the next tap.
-   Holding the key past 450 ms opens the file-format wheel instead. Alt combos
-   such as Alt+Tab call `hyprland_converter_cancel_alt`, which clears pending
-   timers so no wheel pops up during window switching.
+   Alt is bound as the raw `Alt_L` keysym (a modifier key does not trigger
+   `ALT + ALT_L` binds). That press bind starts a 450 ms `hl.timer`. The release
+   and every other key come from Hyprland's `input.keyboard.key` event, because
+   Hyprland drops the `Alt_L` release bind once another bind used a key during
+   the hold. A release inside the window of the previous tap opens the link
+   wheel, otherwise it arms the next tap; holding past 450 ms opens the
+   file-format wheel. Any other key, and mouse buttons and scrolling (passive
+   binds), cancel the gesture. Hyprland 0.55 has no key event and falls back to
+   an `Alt_L` release bind, where other keys cancel only if the user's own binds
+   call `hyprland_converter_cancel_alt`, which stays as a hook.
 9. **Link downloads.** `--links` opens a variant of the wheel with a text field.
    The URL is normalized to a `youtu.be` video id, then `yt-dlp` runs on a worker
    thread with `--print-to-file` for the final path and progress-template output

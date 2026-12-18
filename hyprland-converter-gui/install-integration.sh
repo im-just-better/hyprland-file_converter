@@ -226,51 +226,55 @@ hl.window_rule({
     no_anim = true,
 })
 
--- Alt is bound as a raw keysym instead of a modifier: Hyprland only delivers
--- bind events for modifier keys that way. Press and release are tracked
--- separately, so two quick taps open the YouTube wheel while keeping Alt held
--- opens the format wheel for the selected file.
+-- Holding Alt for 450 ms opens the format wheel, a double tap opens the link
+-- wheel. Any other key, mouse button or scroll while Alt is down cancels the
+-- gesture, so Alt+Tab, Alt+drag and the like open nothing.
 local HOLD_MS = 450
 local TAP_MS = 450
 
 local hold_timer = nil
 local tap_timer = nil
-local hold_fired = false
-local alt_suppressed = false
+local last_code = nil -- keycode of the latest key press
+local alt_code = nil -- keycode that produces Alt_L in this layout
+local held_buttons = {}
+
+local function cancel_alt()
+    if hold_timer then
+        hold_timer:set_enabled(false)
+        hold_timer = nil
+    end
+    if tap_timer then
+        tap_timer:set_enabled(false)
+        tap_timer = nil
+    end
+end
 
 local function alt_press()
-    if alt_suppressed then
-        alt_suppressed = false
+    -- The key event runs before the bind, so the latest key is Alt itself.
+    -- Learning it from there also works on remapped keyboards.
+    alt_code = last_code
+    if hold_timer then
         return
     end
-    if hold_timer then
-        return -- key repeat while Alt is held
+    if next(held_buttons) then
+        cancel_alt() -- already dragging
+        return
     end
-    hold_fired = false
     hold_timer = hl.timer(function()
         hold_timer = nil
-        hold_fired = true
-        if tap_timer then
-            tap_timer:set_enabled(false)
-            tap_timer = nil
-        end
+        cancel_alt() -- a hold is never half of a double tap
         hl.exec_cmd(converter .. " --trigger")
     end, { timeout = HOLD_MS, type = "oneshot" })
 end
 
 local function alt_release()
-    if alt_suppressed then
-        alt_suppressed = false
+    -- No pending hold means it already fired or was cancelled. This also
+    -- ignores duplicate releases from input methods.
+    if not hold_timer then
         return
     end
-    if hold_timer then
-        hold_timer:set_enabled(false)
-        hold_timer = nil
-    end
-    if hold_fired then
-        hold_fired = false
-        return
-    end
+    hold_timer:set_enabled(false)
+    hold_timer = nil
     if tap_timer then
         tap_timer:set_enabled(false)
         tap_timer = nil
@@ -282,34 +286,72 @@ local function alt_release()
     end
 end
 
+-- Alt is bound as a raw keysym instead of a modifier: Hyprland only delivers
+-- bind events for modifier keys that way. The press bind only fires with no
+-- other modifier held, which is what we want.
 hl.bind("Alt_L", alt_press, {
     non_consuming = true,
-    description = "Converter: double-tap Alt for the YouTube wheel",
-})
-hl.bind("Alt_L", alt_release, {
-    release = true,
-    non_consuming = true,
-    description = "Converter: hold Alt for the selected file wheel",
+    description = "Converter: hold or double-tap Alt to open a wheel",
 })
 
--- Exposed for diagnostics (hyprctl repl) and for the Alt+Tab handlers below.
-_G.hyprland_converter_alt_press = alt_press
-_G.hyprland_converter_alt_release = alt_release
-
--- Alt+Tab and other Alt combos cancel a pending tap/hold so the wheels do not
--- pop up while switching windows or zooming.
-_G.hyprland_converter_cancel_alt = function()
-    if hold_timer then
-        hold_timer:set_enabled(false)
-        hold_timer = nil
-    end
-    if tap_timer then
-        tap_timer:set_enabled(false)
-        tap_timer = nil
-    end
-    hold_fired = false
-    alt_suppressed = true
+if hl.is_key_down then
+    -- The release comes from the key event, not from a release bind: Hyprland
+    -- drops the release bind once another bind used a key during the hold,
+    -- which would leave the gesture state stuck. The key event is never
+    -- shadowed and also sees every other key, so those cancel the gesture.
+    hl.on("input.keyboard.key", function(code, _, state)
+        if state == 1 then
+            last_code = code
+            if code ~= alt_code then
+                cancel_alt()
+            end
+        elseif code == alt_code then
+            alt_release()
+        end
+    end)
+else
+    -- Hyprland 0.55 has no key event; other keys cannot cancel there unless
+    -- their binds call hyprland_converter_cancel_alt.
+    hl.bind("Alt_L", alt_release, {
+        release = true,
+        non_consuming = true,
+        description = "Converter: Alt released",
+    })
 end
+
+-- There is no Lua mouse event. Passive binds see every click without
+-- swallowing it; locked and dont_inhibit make sure a release is not missed.
+for _, button in ipairs({ "mouse:272", "mouse:273", "mouse:274" }) do
+    hl.bind(button, function()
+        held_buttons[button] = true
+        cancel_alt()
+    end, {
+        non_consuming = true,
+        ignore_mods = true,
+        locked = true,
+        dont_inhibit = true,
+        description = "Converter: mouse button cancels the Alt gesture",
+    })
+    hl.bind(button, function()
+        held_buttons[button] = nil
+    end, {
+        release = true,
+        non_consuming = true,
+        ignore_mods = true,
+        locked = true,
+        dont_inhibit = true,
+        description = "Converter: mouse button released",
+    })
+end
+for _, wheel in ipairs({ "mouse_up", "mouse_down" }) do
+    hl.bind("ALT + " .. wheel, cancel_alt, {
+        non_consuming = true,
+        description = "Converter: scrolling cancels the Alt gesture",
+    })
+end
+
+-- Existing configs call this from their own Alt binds; keep the name.
+_G.hyprland_converter_cancel_alt = cancel_alt
 
 -- Keep a warm background process so the wheel opens without a cold start.
 hl.on("hyprland.start", function()
