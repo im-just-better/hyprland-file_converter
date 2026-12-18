@@ -18,14 +18,19 @@ use std::time::{Duration, Instant};
 /// Desktops that hide the focused window, or do not let us type into it, use a
 /// file the user copied themselves instead.
 pub fn selected_file() -> Option<PathBuf> {
-    let title = match desktop::focus() {
+    // Needed in a moment; starting it takes as long as finding the focus.
+    let watch = std::thread::spawn(ClipboardWatch::start);
+    let focus = desktop::focus();
+    // Always wait for it: dropping the watch is what ends its program.
+    let watch = watch.join().ok().flatten();
+    let title = match focus {
         Focus::Window { classes, title } if is_file_manager(&classes) => title,
         Focus::Unknown => return file_from_clipboard(),
         Focus::Window { .. } | Focus::Nothing => return None,
     };
 
     let timeout = Duration::from_millis(1400);
-    if let Some(watch) = ClipboardWatch::start() {
+    if let Some(watch) = watch {
         if !desktop::send_copy() {
             return file_from_clipboard();
         }

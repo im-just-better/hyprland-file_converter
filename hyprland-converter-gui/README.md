@@ -42,7 +42,7 @@ system tray, and its only UI is the radial wheel.
   optional installer, and keeps the wheels opening instantly
 - Accepts a file path on the command line, so it also works as a file manager custom
   action (`%F`)
-- Ships as a single 5 MB **AppImage**
+- Ships as a single 6 MB **AppImage**
 
 ## Supported desktops
 
@@ -100,8 +100,8 @@ center; short ones switch straight to the saved file name.
 </p>
 
 Under the hood the gesture asks the focused file manager to copy its selection,
-reads the `text/uri-list` clipboard entry, and sends the wheel request to the
-warm background daemon (starting it on demand if needed). If no supported file
+reads the `text/uri-list` clipboard entry, and opens the wheel. The window is
+set up meanwhile, and the background daemon is started if it is not running. If no supported file
 is selected (or the focused window is not a file manager), nothing happens — a
 stray Alt press never opens a window.
 

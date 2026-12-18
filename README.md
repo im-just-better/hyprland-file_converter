@@ -27,7 +27,7 @@ Wayfire, river and, with one extra step, GNOME and COSMIC.
 - Image, audio, video and 3D-model conversion
 - Lightweight background daemon and optional login autostart, so wheels open
   instantly
-- Ships as a single 5 MB AppImage
+- Ships as a single 6 MB AppImage
 
 ## Supported desktops
 

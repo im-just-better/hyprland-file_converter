@@ -2,17 +2,15 @@
 //!
 //! It holds the AppImage mount open, owns the tray icon, watches for the Alt
 //! gestures where the compositor cannot, and opens wheels in child processes.
-//! Other instances ask for a wheel over a Unix socket, one request per
-//! connection: `links`, `quit`, or `wheel <path>`.
+//! A Unix socket shows that it runs, and `quit` written to it ends it.
 
 use crate::input::{self, Gesture};
 use crate::{desktop, tray};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -64,14 +62,8 @@ pub fn run() {
         if stream.read_to_end(&mut request).is_err() {
             continue;
         }
-        match request.as_slice() {
-            b"quit" => break,
-            b"links" => spawn_self(["--links"]),
-            request => {
-                if let Some(path) = request.strip_prefix(b"wheel ") {
-                    spawn_self([OsStr::new("--wheel"), OsStr::from_bytes(path)]);
-                }
-            }
+        if request == b"quit" {
+            break;
         }
     }
 
@@ -79,53 +71,28 @@ pub fn run() {
     let _ = std::fs::remove_file(&socket);
 }
 
-/// True in processes the daemon started to show a window.
-pub fn is_child() -> bool {
-    std::env::var_os(CHILD_VAR).is_some()
-}
-
-/// Asks the daemon to open the link wheel.
-pub fn open_links() -> bool {
-    request(b"links")
-}
-
-/// Asks the daemon to open the format wheel for a file.
-pub fn open_wheel(path: &Path) -> bool {
-    let mut message = OsString::from("wheel ");
-    message.push(path);
-    request(&message.into_vec())
-}
-
-pub fn quit() {
-    send(b"quit");
-}
-
-/// Sends a request, starting the daemon first when it is not running. The
-/// AppImage start-up cost is then paid once instead of on every gesture.
-fn request(message: &[u8]) -> bool {
-    if send(message) {
-        return true;
+/// Starts the daemon when it is not running, so that the next wheel opens fast.
+pub fn keep_warm() {
+    // The daemon started this process.
+    if std::env::var_os(CHILD_VAR).is_some() || UnixStream::connect(socket_path()).is_ok() {
+        return;
     }
     let Ok(exe) = std::env::current_exe() else {
-        return false;
+        return;
     };
-    let started = Command::new(exe)
+    let _ = Command::new(exe)
         .arg("--daemon")
-        .env_remove(CHILD_VAR)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .is_ok();
-    started
-        && (0..60).any(|_| {
-            std::thread::sleep(Duration::from_millis(25));
-            send(message)
-        })
+        .spawn();
 }
 
-fn send(message: &[u8]) -> bool {
-    UnixStream::connect(socket_path()).is_ok_and(|mut stream| stream.write_all(message).is_ok())
+/// Asks the running daemon to exit.
+pub fn quit() {
+    if let Ok(mut stream) = UnixStream::connect(socket_path()) {
+        let _ = stream.write_all(b"quit");
+    }
 }
 
 pub fn spawn_self<I, S>(args: I)

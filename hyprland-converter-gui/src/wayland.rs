@@ -109,7 +109,7 @@ fn try_send_copy() -> Option<()> {
     let mut flush = || {
         queue.roundtrip(&mut state).ok()?;
         // Toolkits drop shortcuts whose press and release share a timestamp.
-        std::thread::sleep(Duration::from_millis(8));
+        std::thread::sleep(Duration::from_millis(2));
         Some(())
     };
     flush()?;

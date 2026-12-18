@@ -27,19 +27,20 @@ pub trait App: Send {
     fn on_exit(&mut self);
 }
 
-/// Shows the app until it closes itself. `on_show` runs right before the window
-/// appears, and returns whether the desktop takes care of its position.
-pub fn run(
-    mut app: impl App,
-    cursor: Option<&Cursor>,
-    on_show: impl FnOnce() -> bool,
+/// Shows the app until it closes itself. `prepare` returns it together with the
+/// cursor, or `None` to open nothing. `place` moves the window when it appears and
+/// returns whether the desktop takes care of its position.
+pub fn run<A: App>(
+    prepare: impl FnOnce() -> Option<(A, Option<Cursor>)> + Send,
+    place: impl FnOnce(Option<Cursor>) -> bool,
 ) -> Result<()> {
     let ctx = egui::Context::default();
     let mut canvas = Canvas::default();
-    // Connecting to the display is mostly waiting. Draw the first frame
-    // meanwhile; if its size turns out wrong, it is simply drawn again.
-    let (x11, mut event_loop) = std::thread::scope(|scope| {
-        scope.spawn(|| {
+    // Connecting to the display is mostly waiting. Find the file and draw the
+    // first frame meanwhile; if its size turns out wrong, it is drawn again.
+    let (x11, mut event_loop, prepared) = std::thread::scope(|scope| {
+        let prepared = scope.spawn(|| {
+            let (mut app, cursor) = prepare()?;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -50,14 +51,19 @@ pub fn run(
             };
             let output = ctx.run(input, |ctx| app.update(ctx));
             canvas.draw((WHEEL_SIZE as usize, WHEEL_SIZE as usize), output, &ctx);
+            Some((app, cursor))
         });
         let x11 = x11::connect();
         let mut builder = EventLoopBuilder::<()>::with_user_event();
         if x11.is_some() {
             builder.with_x11();
         }
-        (x11, builder.build())
+        (x11, builder.build(), prepared.join())
     });
+    let prepared = prepared.map_err(|_| anyhow!("Could not prepare the wheel"))?;
+    let Some((mut app, cursor)) = prepared else {
+        return Ok(());
+    };
 
     let wake = Mutex::new(event_loop.create_proxy());
     ctx.set_request_repaint_callback(move |info| {
@@ -75,7 +81,7 @@ pub fn run(
         .map_or(1.0, |monitor| monitor.scale_factor());
     // X11 windows are measured in pixels, so scaling makes the wheel larger.
     let position = |scale: f64| {
-        cursor.map(|cursor| {
+        cursor.as_ref().map(|cursor| {
             let [x, y] = cursor.wheel_position(WHEEL_SIZE * scale as f32);
             PhysicalPosition::new(x, y)
         })
@@ -132,7 +138,7 @@ pub fn run(
     }
     painter.window.set_visible(true);
     let shown_at = Instant::now();
-    let placed_by_desktop = on_show();
+    let placed_by_desktop = place(cursor);
     let mut expected = position.filter(|_| !placed_by_desktop);
 
     if open {

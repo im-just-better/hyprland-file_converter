@@ -69,8 +69,10 @@ cp assets/hyprland-converter.desktop assets/hyprland-converter.png "$APPDIR/"
 ln -s hyprland-converter.png "$APPDIR/.DirIcon"
 ln -s usr/bin/hyprland-converter "$APPDIR/AppRun"
 rm -f "$OUTPUT"
-# Extracting the tool also works where FUSE is missing.
-ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" "$APPDIR" "$OUTPUT"
+# Extracting the tool also works where FUSE is missing. Small blocks take less
+# memory while the daemon keeps the AppImage mounted.
+ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" \
+    --mksquashfs-opt -b --mksquashfs-opt 32K "$APPDIR" "$OUTPUT"
 
 log "Done: $OUTPUT ($(du -h "$OUTPUT" | cut -f1))"
 echo "Run it with: $OUTPUT"

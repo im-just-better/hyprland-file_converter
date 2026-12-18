@@ -121,8 +121,8 @@ focused terminal. The wheel then uses a file the user has copied.
    takes about 1 ms instead of 6. `--trigger` and `--links` start the daemon
    on demand if it is not already running.
 4. **Selection capture via clipboard.** A long Alt press runs `--trigger`, which
-   asks the focused file manager for Ctrl+C, reads `text/uri-list`, and sends the
-   wheel request to the daemon. `wl-paste --watch` reports the copy, so the
+   asks the focused file manager for Ctrl+C, and reads `text/uri-list` while the
+   window is being set up in parallel. `wl-paste --watch` reports the copy, so the
    wheel opens as soon as the selection arrives.
 5. **XWayland for drag and drop.** `winit` 0.28 only emits file-drop events
    on X11, so wheels use XWayland when it can be reached. `HYPR_CONVERTER_NATIVE_WAYLAND=1`

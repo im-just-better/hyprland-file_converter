@@ -25,37 +25,34 @@ const GIF_LENGTHS: [u32; 6] = [3, 5, 10, 15, 30, 60];
 /// Opens the format wheel for a file, or for a copied one when none is given.
 /// Does nothing without a supported file.
 pub fn run_wheel(input: Option<PathBuf>) -> anyhow::Result<()> {
-    let Some(input) = input.or_else(capture::file_from_clipboard) else {
-        return Ok(());
-    };
-    match Kind::from_path(&input) {
-        Kind::Other => Ok(()),
-        kind => open_window(WheelApp::new(input, kind)),
-    }
+    open_window(|| format_wheel(input.or_else(capture::file_from_clipboard)?))
 }
 
-/// Opens the link wheel, through the warm daemon when possible.
+/// Opens the link wheel.
 pub fn run_links() -> anyhow::Result<()> {
-    if !daemon::is_child() && daemon::open_links() {
-        return Ok(());
-    }
-    open_window(LinkWheelApp::new())
+    daemon::keep_warm();
+    open_window(|| Some(LinkWheelApp::new()))
 }
 
 /// Opens the format wheel for the file selected in the focused file manager.
 pub fn run_trigger() -> anyhow::Result<()> {
-    match capture::selected_file() {
-        // Children of the daemon already start fast, so open it right here.
-        Some(path) if daemon::is_child() || !daemon::open_wheel(&path) => run_wheel(Some(path)),
-        _ => Ok(()),
+    daemon::keep_warm();
+    open_window(|| format_wheel(capture::selected_file()?))
+}
+
+fn format_wheel(input: PathBuf) -> Option<WheelApp> {
+    match Kind::from_path(&input) {
+        Kind::Other => None,
+        kind => Some(WheelApp::new(input, kind)),
     }
 }
 
-fn open_window(app: impl App) -> anyhow::Result<()> {
-    let cursor = desktop::cursor();
-    window::run(app, cursor.as_ref(), || {
-        desktop::place_wheel(WHEEL_SIZE, cursor.clone())
-    })
+/// Shows what `prepare` returns. It runs while the window is being set up.
+fn open_window<A: App>(prepare: impl FnOnce() -> Option<A> + Send) -> anyhow::Result<()> {
+    window::run(
+        || Some((prepare()?, desktop::cursor())),
+        |cursor| desktop::place_wheel(WHEEL_SIZE, cursor),
+    )
 }
 
 fn close(ctx: &egui::Context) {
