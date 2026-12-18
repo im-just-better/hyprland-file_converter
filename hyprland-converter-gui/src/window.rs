@@ -132,7 +132,8 @@ pub fn run(
     }
     painter.window.set_visible(true);
     let shown_at = Instant::now();
-    let mut expected = position.filter(|_| !on_show());
+    let placed_by_desktop = on_show();
+    let mut expected = position.filter(|_| !placed_by_desktop);
 
     if open {
         event_loop.run_return(|event, _, flow| match event {
