@@ -62,6 +62,11 @@ does nothing; the tray icon is already there.
 On some desktops the wheel opens in the middle of the screen instead, or needs the
 file to be copied first; see [Desktop support](#desktop-support).
 
+Holding Alt copies the selection, so what you had copied before is put back
+afterwards (not when it came from a password manager). The daemon holds it, because
+Wayland data lives only as long as its owner: if you quit the tray app, a clipboard
+that was put back is gone.
+
 If no supported file is selected (or the focused window is not a file manager),
 nothing happens. The wheel converts with sensible defaults (next to the input
 file, never overwriting it).
@@ -299,6 +304,16 @@ The AppImage does not bundle `ffmpeg`.
 
 Only files with a known media extension are accepted. See
 [Supported file types](#supported-file-types).
+
+### `hyprland-converter: photo.png: no such file`
+
+A file you pass on the command line (or from a file manager action) cannot be
+converted: it does not exist, is a folder, is not a supported type, or cannot be
+read. The message goes to the terminal; without one it also shows as a desktop
+notification. With several files the first convertible one is used, and the message
+names the first file. An unknown option prints the help and exits with code 2.
+Starting the app while it already runs in the tray prints
+`hyprland-converter is already running in the tray`.
 
 ### Conversion fails
 

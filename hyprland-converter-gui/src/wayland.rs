@@ -207,14 +207,14 @@ pub fn cursor() -> Option<Cursor> {
 }
 
 /// Handles the next events. `None` after the deadline or a connection error.
-fn dispatch_until(
+pub fn dispatch_until<S>(
     connection: &Connection,
-    queue: &mut EventQueue<Probe>,
-    probe: &mut Probe,
+    queue: &mut EventQueue<S>,
+    state: &mut S,
     deadline: Instant,
 ) -> Option<()> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    if queue.dispatch_pending(probe).ok()? > 0 {
+    if queue.dispatch_pending(state).ok()? > 0 {
         return Some(());
     }
     connection.flush().ok()?;
@@ -228,7 +228,7 @@ fn dispatch_until(
         return None;
     }
     guard.read().ok()?;
-    queue.dispatch_pending(probe).ok()?;
+    queue.dispatch_pending(state).ok()?;
     Some(())
 }
 

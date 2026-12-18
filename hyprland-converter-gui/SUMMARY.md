@@ -83,6 +83,7 @@ It ships as a self-contained AppImage.
 | `desktop.rs` | everything that differs between desktops |
 | `wayland.rs`, `kwin.rs`, `input.rs` | protocol, KWin and evdev/uinput backends |
 | `capture.rs`, `filemanager.rs` | reading the selected file |
+| `clipboard.rs` | saving, restoring and watching the Wayland clipboard |
 | `wheel.rs`, `ring.rs` | the two wheels and their drawing |
 | `window.rs`, `raster.rs` | the window, and drawing it on the CPU |
 | `picker.rs` | the *Convert a file…* dialog |
@@ -114,16 +115,26 @@ focused terminal. The wheel then uses a file the user has copied.
    even if the icon theme does not know the app. The tray handle is held for the
    daemon's lifetime; if no tray host is present, the daemon still serves the
    hotkey socket.
-3. **Warm daemon.** `--daemon` binds a Unix socket in `XDG_RUNTIME_DIR` and
-   spawns wheel children, so login-start stays cheap and wheels open fast. The
+3. **Warm daemon.** `--daemon` binds a Unix socket in `XDG_RUNTIME_DIR` (`quit`
+   ends the daemon; a request starting with `clipboard\0` carries a clipboard to
+   offer, see 4) and spawns wheel children, so login-start stays cheap and wheels open fast. The
    daemon keeps the AppImage mounted and links to the program inside it
    (`hyprland-converter.run`), which the installed wrapper runs directly: that
    takes about 1 ms instead of 6. `--trigger` and `--links` start the daemon
    on demand if it is not already running.
 4. **Selection capture via clipboard.** A long Alt press runs `--trigger`, which
    asks the focused file manager for Ctrl+C, and reads `text/uri-list` while the
-   window is being set up in parallel. `wl-paste --watch` reports the copy, so the
-   wheel opens as soon as the selection arrives.
+   window is being set up in parallel. `clipboard.rs` is a native client of
+   `ext-data-control` (or `wlr-data-control`): it notices the copy as soon as it
+   happens, so the wheel opens at once. Before the copy it saves every format of
+   the clipboard (all read at the same time, at most 800 ms and 64 MiB), and
+   afterwards it gives them back. Wayland data lives only as long as its owner, so
+   the daemon takes over: the trigger writes the saved formats to the daemon's
+   socket and the daemon offers them until something else is copied. Quitting the
+   tray app therefore drops a restored clipboard. A clipboard marked with
+   `x-kde-passwordManagerHint` is never saved, because the password manager clears
+   its own copy later and ours would stay. Without a data-control protocol the
+   clipboard is read with `wl-paste` and not restored.
 5. **XWayland for drag and drop.** `winit` 0.28 only emits file-drop events
    on X11, so wheels use XWayland when it can be reached. `HYPR_CONVERTER_NATIVE_WAYLAND=1`
    opts out.

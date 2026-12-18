@@ -3,26 +3,26 @@
 //! Wayland has no protocol for that, so the trigger makes the file manager copy
 //! its selection and reads the clipboard.
 
+use crate::clipboard::Clipboard;
 use crate::convert::Kind;
+use crate::daemon;
 use crate::desktop::{self, Focus};
 use crate::filemanager::is_file_manager;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 /// The file to convert, or `None` when the focused window is not a file manager
 /// or has no supported file selected: a stray gesture never opens a window.
 ///
 /// Desktops that hide the focused window, or do not let us type into it, use a
-/// file the user copied themselves instead.
+/// file the user copied themselves instead. The clipboard the user had is put
+/// back afterwards.
 pub fn selected_file() -> Option<PathBuf> {
-    // Needed in a moment; starting it takes as long as finding the focus.
-    let watch = std::thread::spawn(ClipboardWatch::start);
+    // Needed in a moment; connecting takes as long as finding the focus.
+    let clipboard = std::thread::spawn(Clipboard::connect);
     let focus = desktop::focus();
-    // Always wait for it: dropping the watch is what ends its program.
-    let watch = watch.join().ok().flatten();
+    let clipboard = clipboard.join().ok().flatten();
     let title = match focus {
         Focus::Window { classes, title } if is_file_manager(&classes) => title,
         Focus::Unknown => return file_from_clipboard(),
@@ -30,11 +30,22 @@ pub fn selected_file() -> Option<PathBuf> {
     };
 
     let timeout = Duration::from_millis(1400);
-    if let Some(watch) = watch {
+    if let Some(mut clipboard) = clipboard {
+        let saved = clipboard.save();
         if !desktop::send_copy() {
             return file_from_clipboard();
         }
-        return watch.selection(timeout);
+        let (file, changed) = wait_for_copy(&mut clipboard, timeout);
+        // Without a change nothing was overwritten. A failure here must not
+        // keep the wheel from opening.
+        if changed && let Some(saved) = saved {
+            if saved.is_empty() {
+                clipboard.clear();
+            } else {
+                daemon::restore_clipboard(&saved);
+            }
+        }
+        return file;
     }
     // Remember the clipboard: if Ctrl+C did not copy anything (no selection),
     // the old contents must not be converted.
@@ -45,63 +56,27 @@ pub fn selected_file() -> Option<PathBuf> {
     wait_for_selection(&title, before.as_deref(), timeout)
 }
 
-/// Notices every new clipboard owner, even one that offers identical contents.
-/// That makes converting the same file twice work in file managers whose title
-/// does not name the open folder.
-struct ClipboardWatch {
-    child: std::process::Child,
-    events: Receiver<()>,
-}
-
-impl ClipboardWatch {
-    /// Returns `None` when the compositor or `wl-paste` cannot watch.
-    fn start() -> Option<Self> {
-        let mut child = Command::new("wl-paste")
-            .args(["--watch", "echo"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let stdout = child.stdout.take()?;
-        let (sender, events) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if line.is_err() || sender.send(()).is_err() {
-                    break;
-                }
-            }
-        });
-        let watch = Self { child, events };
-        // The first event reports the existing clipboard. Without it a later
-        // event would be ambiguous, so fall back to comparing contents.
-        watch
-            .events
-            .recv_timeout(Duration::from_millis(300))
-            .ok()
-            .map(|()| watch)
-    }
-
-    /// The file copied since the watch started.
-    fn selection(&self, timeout: Duration) -> Option<PathBuf> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            self.events.recv_timeout(left).ok()?;
-            // Some programs copy in several steps, so wait for the next one when
-            // this is not a file yet.
-            if let Some(file) = file_from_clipboard() {
-                return Some(file);
-            }
+/// The file the file manager copied, and whether the clipboard changed at all.
+/// Notices every new clipboard owner, even one that offers identical contents,
+/// which makes converting the same file twice work.
+fn wait_for_copy(clipboard: &mut Clipboard, timeout: Duration) -> (Option<PathBuf>, bool) {
+    let mut deadline = Instant::now() + timeout;
+    let mut changed = false;
+    while clipboard.wait_for_change(deadline).is_some() {
+        changed = true;
+        // Some programs copy in several steps, so wait for the next one when
+        // this is not a file yet.
+        if let Some(file) = clipboard
+            .read_first(FILE_FORMATS)
+            .and_then(|text| parse_file_list(&text))
+        {
+            return (Some(file), true);
         }
+        // Not a file manager's copy (a folder, a text): do not overwrite what the
+        // user copies by themselves in the meantime.
+        deadline = deadline.min(Instant::now() + Duration::from_millis(300));
     }
-}
-
-impl Drop for ClipboardWatch {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    (None, changed)
 }
 
 /// Waits for a fresh selection where the clipboard cannot be watched. A copy is

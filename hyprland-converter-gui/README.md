@@ -100,7 +100,8 @@ center; short ones switch straight to the saved file name.
 </p>
 
 Under the hood the gesture asks the focused file manager to copy its selection,
-reads the `text/uri-list` clipboard entry, and opens the wheel. The window is
+reads the `text/uri-list` clipboard entry, puts the clipboard you had back (through
+the background daemon), and opens the wheel. The window is
 set up meanwhile, and the background daemon is started if it is not running. If no supported file
 is selected (or the focused window is not a file manager), nothing happens — a
 stray Alt press never opens a window.

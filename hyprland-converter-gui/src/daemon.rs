@@ -2,8 +2,10 @@
 //!
 //! It holds the AppImage mount open, owns the tray icon, watches for the Alt
 //! gestures where the compositor cannot, and opens wheels in child processes.
-//! A Unix socket shows that it runs, and `quit` written to it ends it.
+//! A Unix socket shows that it runs, and `quit` written to it ends it. A saved
+//! clipboard written to it is offered again, for as long as the daemon lives.
 
+use crate::clipboard::{self, Contents};
 use crate::input::{self, Gesture};
 use crate::{desktop, tray};
 use std::ffi::OsStr;
@@ -12,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CHILD_VAR: &str = "HYPR_CONVERTER_DAEMON_CHILD";
 
@@ -20,6 +22,7 @@ pub fn run() {
     let socket = socket_path();
     // Autostart and a compositor start hook can both fire; only keep one.
     if UnixStream::connect(&socket).is_ok() {
+        eprintln!("hyprland-converter is already running in the tray");
         return;
     }
     let _ = std::fs::remove_file(&socket);
@@ -65,6 +68,13 @@ pub fn run() {
         if request == b"quit" {
             break;
         }
+        // Wayland data lives only as long as its owner, and the process that
+        // saved the clipboard ends soon: this one owns it from now on.
+        if let Some(rest) = request.strip_prefix(clipboard::REQUEST_PREFIX)
+            && let Some(contents) = Contents::from_bytes(rest)
+        {
+            std::thread::spawn(|| clipboard::serve(contents));
+        }
     }
 
     let _ = std::fs::remove_file(&link);
@@ -92,6 +102,24 @@ pub fn keep_warm() {
 pub fn quit() {
     if let Ok(mut stream) = UnixStream::connect(socket_path()) {
         let _ = stream.write_all(b"quit");
+    }
+}
+
+/// Hands the clipboard back to the user through the daemon. Returns false when
+/// the daemon does not answer.
+pub fn restore_clipboard(contents: &Contents) -> bool {
+    // The daemon may just have been started by `keep_warm`.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        if let Ok(mut stream) = UnixStream::connect(socket_path()) {
+            let mut request = clipboard::REQUEST_PREFIX.to_vec();
+            request.extend(contents.to_bytes());
+            return stream.write_all(&request).is_ok();
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

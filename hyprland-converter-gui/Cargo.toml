@@ -25,7 +25,7 @@ rayon = "1"
 serde_json = "1.0.154"
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 color_quant = "1.1"
