@@ -84,65 +84,25 @@ and images with a wrong extension are still recognised.
 - Read: OBJ, STL, PLY, glTF, GLB
 - Write: OBJ, STL, PLY, GLB
 
-## Alt format wheel
+## Using it
 
-Select a file in any graphical file manager, then **hold Alt** until the
-wheel appears. The selected file's name is in the
-center, and the target formats are arranged in a ring. Click a format to
-convert immediately; the wheel closes when the file is saved.
+The [usage guide](USAGE.md) explains both wheels, upscaling, the tray icon, every
+desktop and troubleshooting. In short:
 
-Clicking **GIF** for a video turns the ring into the clip lengths (3, 5, 10, 15,
-30 seconds or 1 minute) before the conversion starts. Click the center or press
-**Esc** to go back to the formats without converting. During a conversion
-**Esc** cancels it and removes the unfinished file. Long conversions show a
-progress bar in the center; short ones switch straight to the saved file name.
+- Select a file, hold **Alt**, click a format. The result is saved beside the file.
+- **GIF** and **UPSCALE** turn the ring into their options. Click the center or
+  press **Esc** to go back.
+- **Esc** during a conversion cancels it and removes the unfinished file.
+- Double-tap **Alt**, paste a link (a copied one is filled in), click **MP3**,
+  **MP4** or **MP4 720p**. Or drop a file on that wheel.
+- If no supported file is selected, or the focused window is not a file manager,
+  nothing happens: a stray Alt press never opens a window.
 
 <p align="center">
   <img src="assets/wheel-gif.png" alt="Choosing the GIF length" width="320">
   <img src="assets/wheel-progress.png" alt="A running conversion" width="320">
   <img src="assets/wheel-upscale.png" alt="Choosing how much larger" width="320">
 </p>
-
-Under the hood the gesture asks the focused file manager to copy its selection,
-reads the `text/uri-list` clipboard entry, puts the clipboard you had back (through
-the background daemon), and opens the wheel. The window is
-set up meanwhile, and the background daemon is started if it is not running. If no supported file
-is selected (or the focused window is not a file manager), nothing happens — a
-stray Alt press never opens a window.
-
-## YouTube link wheel
-
-**Double-tap Alt** anywhere to open the link wheel. A link already in the
-clipboard is filled in automatically; otherwise paste one with **Ctrl+V**. Pick
-**MP3**, **MP4** (up to 1080p), or **MP4 720p** in the ring to download. The center
-shows live progress, and finished files are saved to your download folder as `<title> [<video-id>].<ext>`.
-
-Drop a file onto this wheel instead of pasting a link and it switches to the
-format ring for that file, so the same shortcut handles both files and YouTube
-links.
-
-Downloads need [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) on `PATH`; the wheel
-shows a clear error when it is missing. `Esc` closes the wheel, and the window
-stays open while a download is running.
-
-Both gestures use a 450 ms window: the second quick tap opens the link wheel, while
-keeping Alt held opens the format wheel for the selected file.
-
-## Tray icon
-
-Opening the app without arguments starts the daemon and registers a
-StatusNotifier tray icon. It needs a tray host such as Waybar or Plasma; GNOME
-needs the AppIndicator extension.
-
-- **Left-click** the icon: open the YouTube link wheel
-- **Right-click**: *Open YouTube link wheel*, *Convert a file…*, *Quit*
-
-*Convert a file…* opens the desktop's file picker and then the format wheel for the
-chosen file. *Quit* stops the background daemon and removes the tray icon until
-the app is started again or you log in.
-
-The tray icon is drawn from the bundled app artwork, so it does not depend on
-the installed icon theme.
 
 ## Install autostart and the Alt gestures
 
@@ -218,8 +178,8 @@ The binary is `target/release/hyprland_converter_gui`.
 
 Output: `dist/HyprlandConverter-x86_64.AppImage`.
 
-The script needs `cargo` and `curl`, and downloads `appimagetool` into
-`.appimage-tools/` once. The app and tray icon is
+The script needs `cargo`, `curl` and `unzip`. It downloads `appimagetool` and the
+upscaling engine ncnn into `.appimage-tools/` once. The app and tray icon is
 `assets/hyprland-converter.png`.
 
 ## Command-line modes
@@ -239,16 +199,8 @@ With no arguments — or with `--daemon` — the process stays in the background
 with a tray icon. If the daemon is already running, starting it again simply
 exits without opening anything.
 
-### Thunar custom action
-
-You can add a Thunar custom action (Edit → Configure custom actions):
-
-- **Name**: Convert with Hyprland Converter
-- **Command**: `/absolute/path/to/hyprland_converter_gui %F`
-- **Appearance conditions**: your media file types
-
-Then right-click a file in Thunar → *Convert with Hyprland Converter* opens the
-format wheel for that file.
+A file argument also works as a file manager action; see
+[Thunar custom action](USAGE.md#thunar-custom-action-optional).
 
 ## XWayland note
 
@@ -269,7 +221,8 @@ set. Most compositors provide XWayland by default; niri needs
 - Rust 1.89+ (built and tested with a current stable toolchain)
 - `ffmpeg` for audio/video (images work without it)
 - `yt-dlp` for YouTube downloads from the double-tap link wheel
-- `wl-clipboard` to read the selected file and copied links
+- `wl-clipboard`, only where the compositor has no data-control protocol (GNOME):
+  everywhere else the clipboard is read directly
 - Membership of the `input` group for the Alt gestures (not needed on Hyprland
   with a Lua config)
 - A StatusNotifier tray host (Waybar, etc.) for the tray icon

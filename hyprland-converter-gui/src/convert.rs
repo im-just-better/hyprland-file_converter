@@ -459,7 +459,10 @@ pub(crate) fn read_image(input: &Path) -> Result<Source> {
     reader.limits(limits);
     let format = reader.format();
     let mut decoder = reader.into_decoder()?;
-    let orientation = decoder.orientation()?;
+    // Damaged EXIF is no reason to fail: show the picture as stored.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     // Without the profile the colors are off, but the picture is still there.
     let profile = decoder.icc_profile().ok().flatten();
     let mut image = DynamicImage::from_decoder(decoder)?;

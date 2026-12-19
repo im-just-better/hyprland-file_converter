@@ -38,7 +38,8 @@ required for it to be visible.
 - **Right-click**:
   - **Open YouTube link wheel** — same as a double-tap Alt
   - **Convert a file…** — choose a file, then open the format wheel for it
-  - **Quit** — stop the background daemon and remove the tray icon
+  - **Quit** — stop the background daemon and remove the tray icon. Conversions and
+    upscales that are still running finish normally.
 
 Starting the app again with no arguments while the daemon is already running
 does nothing; the tray icon is already there.
@@ -117,7 +118,8 @@ original is never touched.
   with a *Cancel* button, and in the end says *Saved clip_upscaled-2x.mp4* or
   why it failed. Closing the wheel in any other way, including **Esc**, cancels
   the job. Logging out also cancels it and removes the unfinished file.
-  Without a notification service the job just finishes quietly.
+  Dismissing the notification does not stop the job; the result is still
+  announced. Without a notification service the job just finishes quietly.
 
 ## Desktop support
 
@@ -286,8 +288,7 @@ hyprland-converter --daemon            # background tray daemon (autostart)
 - Check the daemon is alive: `pgrep -f 'hyprland-converter.*--daemon'`.
 - Start it manually and watch the output:
   `hyprland-converter --daemon`.
-- If the tray host was started after the daemon, restart the daemon:
-  `pkill -f 'hyprland-converter.*--daemon'` and start it again.
+- The icon appears by itself when the tray host starts later than the daemon.
 
 ### Holding Alt does nothing
 
@@ -298,7 +299,7 @@ hyprland-converter --daemon            # background tray daemon (autostart)
   [Permission for the Alt gestures](#permission-for-the-alt-gestures).
 - On GNOME and COSMIC, copy the file first. On Plasma, see
   [Permission for KDE Plasma](#permission-for-kde-plasma).
-- Make sure `wl-clipboard` is installed.
+- On GNOME, make sure `wl-clipboard` is installed.
 - Make sure the file manager window is focused when you hold Alt.
 - Confirm the daemon is running: `pgrep -f 'hyprland-converter.*--daemon'`.
 - Test the wheel itself: `hyprland-converter --wheel photo.png`.
@@ -392,7 +393,8 @@ The wheel for that file opens.
 - Rust 1.89+ (only when building from source)
 - `ffmpeg` for audio/video
 - `yt-dlp` for YouTube downloads
-- `wl-clipboard` to read the selected file and copied links
+- `wl-clipboard`, only where the compositor has no data-control protocol (GNOME):
+  everywhere else the clipboard is read directly
 - Membership of the `input` group for the Alt gestures (not needed on Hyprland with a
   Lua config)
 - A StatusNotifier tray host such as Waybar for the tray icon

@@ -67,8 +67,10 @@ impl AltTracker {
 /// `(is Alt, is pressed)` for one key change.
 type KeyChange = (bool, bool);
 
-/// Calls `on_gesture` for every Alt gesture. Returns an explanation when no
-/// keyboard can be read; otherwise runs forever on background threads.
+/// Calls `on_gesture` for every Alt gesture, on background threads that run
+/// forever. Returns an explanation when no keyboard can be read at the start.
+/// With inotify the threads run anyway, and pick up a keyboard that is plugged
+/// in, or becomes readable, later.
 pub fn watch_gestures(on_gesture: impl Fn(Gesture) + Send + 'static) -> Result<(), String> {
     let (sender, keys) = mpsc::channel();
     let watched = Arc::new(Mutex::new(HashSet::new()));
@@ -88,11 +90,17 @@ pub fn watch_gestures(on_gesture: impl Fn(Gesture) + Send + 'static) -> Result<(
         .flatten()
         .filter(|entry| watch_keyboard(&entry.path(), &sender, &watched))
         .count();
-    if readable == 0 {
-        return Err(format!(
+    let missing = (readable == 0).then(|| {
+        format!(
             "no readable keyboard in {DEVICE_DIR}; add your user to the \"input\" group \
              to use the Alt gestures, or bind keys to --trigger and --links"
-        ));
+        )
+    });
+    // Nothing would ever find one.
+    if hotplug.is_none()
+        && let Some(message) = missing
+    {
+        return Err(message);
     }
 
     if let Some(inotify) = hotplug {
@@ -127,7 +135,7 @@ pub fn watch_gestures(on_gesture: impl Fn(Gesture) + Send + 'static) -> Result<(
             }
         }
     });
-    Ok(())
+    missing.map_or(Ok(()), Err)
 }
 
 /// Starts a reader thread for a keyboard. Returns false for other devices, for

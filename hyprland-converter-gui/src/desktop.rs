@@ -92,6 +92,7 @@ pub fn send_copy() -> bool {
 /// `install-integration.sh` writes for Hyprland.
 pub fn has_compositor_gestures() -> bool {
     let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
     Desktop::current() == Desktop::Hyprland
@@ -147,6 +148,32 @@ pub fn place_wheel(size: f32, cursor: Option<Cursor>) -> bool {
         }
     });
     true
+}
+
+/// Whether a window with this pid belongs to another wheel of ours, which may
+/// still be converting when a new one opens. The pid of a window is not always
+/// that of its program (on niri, XWayland windows report xwayland-satellite),
+/// so it counts only when it runs the same program as this one.
+fn is_other_wheel(pid: &Value) -> bool {
+    let Some(pid) = pid.as_u64().filter(|pid| *pid > 0) else {
+        return false;
+    };
+    if pid == u64::from(std::process::id()) {
+        return false;
+    }
+    let name = |path: String| {
+        std::fs::read_link(path)
+            .ok()?
+            .file_name()
+            .map(ToOwned::to_owned)
+    };
+    match (
+        name(format!("/proc/{pid}/exe")),
+        name("/proc/self/exe".into()),
+    ) {
+        (Some(other), Some(own)) => other == own,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -263,8 +290,15 @@ fn hyprland_place(size: f32) -> bool {
     let Some(cursor) = hyprland_cursor() else {
         return false;
     };
+    let Some(address) = hyprland_json("clients")
+        .as_ref()
+        .and_then(hyprland_own_address)
+    else {
+        return false;
+    };
     let [x, y] = cursor.wheel_position(size);
-    let window = format!("class:{WHEEL_CLASS}");
+    // By address: an older wheel has the same class.
+    let window = format!("address:{address}");
     hyprland_dispatch(
         &format!("hl.dsp.window.float({{ window = \"{window}\", action = \"enable\" }})"),
         &format!("setfloating {window}"),
@@ -273,11 +307,21 @@ fn hyprland_place(size: f32) -> bool {
             "hl.dsp.window.move({{ window = \"{window}\", x = {x:.0}, y = {y:.0}, relative = false }})"
         ),
         &format!("movewindowpixel exact {x:.0} {y:.0},{window}"),
-    ) && hyprland_wheel_is_at(x, y)
+    ) && hyprland_wheel_is_at(&address, x, y)
+}
+
+/// The address of the wheel that this process opened, skipping older ones.
+fn hyprland_own_address(clients: &Value) -> Option<String> {
+    clients
+        .as_array()?
+        .iter()
+        .find(|client| client["class"] == WHEEL_CLASS && !is_other_wheel(&client["pid"]))?["address"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Dispatchers also report success before the window exists, so check.
-fn hyprland_wheel_is_at(x: f32, y: f32) -> bool {
+fn hyprland_wheel_is_at(address: &str, x: f32, y: f32) -> bool {
     let close = |value: &Value, target: f32| {
         value
             .as_f64()
@@ -288,7 +332,7 @@ fn hyprland_wheel_is_at(x: f32, y: f32) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|clients| {
             clients.iter().any(|client| {
-                client["class"] == WHEEL_CLASS
+                client["address"] == address
                     && close(&client["at"][0], x)
                     && close(&client["at"][1], y)
             })
@@ -314,10 +358,15 @@ fn niri_request(request: &Value) -> Option<Value> {
 
 fn niri_wheel() -> Option<Value> {
     let windows = niri_request(&json!("Windows"))?;
-    let mut windows = windows["Windows"].as_array()?.iter();
+    newest_niri_wheel(windows["Windows"].as_array()?).cloned()
+}
+
+/// The wheel that this process opened: the newest, as ids only grow.
+fn newest_niri_wheel(windows: &[Value]) -> Option<&Value> {
     windows
-        .find(|window| window["app_id"] == WHEEL_CLASS)
-        .cloned()
+        .iter()
+        .filter(|window| window["app_id"] == WHEEL_CLASS && !is_other_wheel(&window["pid"]))
+        .max_by_key(|window| window["id"].as_u64())
 }
 
 fn niri_place(size: f32, cursor: &Cursor) -> bool {
@@ -369,22 +418,28 @@ fn swaymsg(args: &[&str]) -> Option<Value> {
 }
 
 fn sway_place(size: f32) -> bool {
-    // XWayland windows have a class, native ones an app id.
-    let Some(criteria) = ["app_id", "class"].into_iter().find_map(|key| {
-        let criteria = format!("[{key}=\"^{WHEEL_CLASS}$\"]");
-        swaymsg(&[&format!(
-            "{criteria} floating enable, border none, move position cursor"
-        )])?;
-        Some(criteria)
-    }) else {
+    let Some(id) = swaymsg(&["-t", "get_tree"])
+        .as_ref()
+        .and_then(sway_wheel_node)
+        .and_then(|node| node["id"].as_u64())
+    else {
         return false;
     };
+    // By container: an older wheel has the same app id.
+    let criteria = format!("[con_id={id}]");
+    if swaymsg(&[&format!(
+        "{criteria} floating enable, border none, move position cursor"
+    )])
+    .is_none()
+    {
+        return false;
+    }
 
     // "move position cursor" can push the wheel over the edge of the output.
     if let (Some(tree), Some(outputs)) = (
         swaymsg(&["-t", "get_tree"]),
         swaymsg(&["-t", "get_outputs"]),
-    ) && let Some(window) = sway_wheel_area(&tree)
+    ) && let Some(window) = sway_wheel_node(&tree).and_then(|node| sway_area(&node["rect"]))
     {
         let (x, y) = (
             window.x + window.width / 2.0,
@@ -417,15 +472,19 @@ fn sway_area(rect: &Value) -> Option<Area> {
     })
 }
 
-fn sway_wheel_area(node: &Value) -> Option<Area> {
-    if node["app_id"] == WHEEL_CLASS || node["window_properties"]["class"] == WHEEL_CLASS {
-        return sway_area(&node["rect"]);
+/// The wheel that this process opened. XWayland windows have a class, native
+/// ones an app id.
+fn sway_wheel_node(node: &Value) -> Option<&Value> {
+    if (node["app_id"] == WHEEL_CLASS || node["window_properties"]["class"] == WHEEL_CLASS)
+        && !is_other_wheel(&node["pid"])
+    {
+        return Some(node);
     }
     ["nodes", "floating_nodes"]
         .iter()
         .filter_map(|name| node[*name].as_array())
         .flatten()
-        .find_map(sway_wheel_area)
+        .find_map(sway_wheel_node)
 }
 
 #[cfg(test)]
@@ -485,8 +544,87 @@ mod tests {
             json!({"app_id": null, "window_properties": {"class": WHEEL_CLASS}, "rect": rect}),
         ] {
             let tree = json!({"nodes": [{"nodes": [], "floating_nodes": [wheel]}]});
-            assert_eq!(sway_wheel_area(&tree).unwrap().x, 1.0);
+            let node = sway_wheel_node(&tree).unwrap();
+            assert_eq!(sway_area(&node["rect"]).unwrap().x, 1.0);
         }
-        assert!(sway_wheel_area(&json!({"nodes": []})).is_none());
+        assert!(sway_wheel_node(&json!({"nodes": []})).is_none());
+    }
+
+    /// A process that counts as another wheel: a program of the same name.
+    struct OtherWheel(std::process::Child, PathBuf);
+
+    impl OtherWheel {
+        fn start(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("hyprland-converter-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join(std::env::current_exe().unwrap().file_name().unwrap());
+            std::fs::copy("/bin/sleep", &exe).unwrap();
+            // A program that another test forks at this moment still holds the
+            // copy open for writing, which makes the start fail for a moment.
+            let child = (0..100)
+                .find_map(|_| {
+                    Command::new(&exe).arg("20").spawn().ok().or_else(|| {
+                        std::thread::sleep(Duration::from_millis(20));
+                        None
+                    })
+                })
+                .expect("the copy of sleep starts");
+            Self(child, dir)
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for OtherWheel {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    #[test]
+    fn recognises_other_wheels_by_their_program() {
+        let other = OtherWheel::start("pid");
+        assert!(is_other_wheel(&json!(other.pid())));
+        assert!(!is_other_wheel(&json!(std::process::id())));
+        assert!(!is_other_wheel(&json!(0)));
+        assert!(!is_other_wheel(&json!(-1)));
+        assert!(!is_other_wheel(&Value::Null));
+        // Another program, such as xwayland-satellite on niri.
+        assert!(!is_other_wheel(&json!(1)));
+    }
+
+    #[test]
+    fn skips_older_wheels_when_two_are_open() {
+        let other = OtherWheel::start("two");
+        let old = json!(other.pid());
+        let ours = json!(std::process::id());
+
+        let clients = json!([
+            {"class": WHEEL_CLASS, "pid": old, "address": "0x1"},
+            {"class": "kitty", "pid": ours, "address": "0x2"},
+            {"class": WHEEL_CLASS, "pid": ours, "address": "0x3"},
+        ]);
+        assert_eq!(hyprland_own_address(&clients).as_deref(), Some("0x3"));
+        assert_eq!(hyprland_own_address(&json!([clients[0]])), None);
+
+        let windows = [
+            json!({"app_id": WHEEL_CLASS, "pid": old, "id": 9}),
+            json!({"app_id": WHEEL_CLASS, "pid": ours, "id": 4}),
+            json!({"app_id": WHEEL_CLASS, "pid": ours, "id": 7}),
+        ];
+        assert_eq!(newest_niri_wheel(&windows).unwrap()["id"], 7);
+        assert!(newest_niri_wheel(&windows[..1]).is_none());
+
+        let rect = json!({"x": 1, "y": 2, "width": 560, "height": 560});
+        let tree = json!({"nodes": [{"nodes": [], "floating_nodes": [
+            {"app_id": WHEEL_CLASS, "pid": old, "id": 10, "rect": rect},
+            {"app_id": WHEEL_CLASS, "pid": ours, "id": 11, "rect": rect},
+        ]}]});
+        assert_eq!(sway_wheel_node(&tree).unwrap()["id"], 11);
     }
 }

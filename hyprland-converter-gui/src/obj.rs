@@ -7,6 +7,7 @@
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
 /// The size that pieces are cut to.
@@ -108,21 +109,54 @@ fn parse_pieces(bytes: &[u8], size: usize) -> Result<Obj> {
     let pairs = resolved
         .iter()
         .flat_map(|r| r.positions.iter().zip(&r.normals));
-    Ok(unite(&positions, &normals, pairs))
+    Ok(unite(&positions, &normals, triangles.len(), pairs))
+}
+
+/// Hashes the one `u64` that a vertex is known by. The standard hash is made
+/// to resist attacks and takes most of the time here.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        // The table takes the low bits for the slot and the high ones for its
+        // control bytes: spread the product over both.
+        let product = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = product ^ (product >> 32);
+    }
 }
 
 /// One vertex for each pair of position and normal, in the order of first use.
+/// `count` is the number of triangles.
 fn unite<'a>(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
+    count: usize,
     triangles: impl Iterator<Item = (&'a [u32; 3], &'a [u32; 3])>,
 ) -> Obj {
-    let mut known: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut obj = Obj::default();
+    // Usually about one vertex for each position.
+    let mut known: HashMap<u64, u32, BuildHasherDefault<KeyHasher>> =
+        HashMap::with_capacity_and_hasher(positions.len(), BuildHasherDefault::default());
+    let mut obj = Obj {
+        positions: Vec::with_capacity(positions.len()),
+        normals: Vec::with_capacity(positions.len()),
+        triangles: Vec::with_capacity(count),
+    };
     for (corners, normal_corners) in triangles {
         let mut triangle = [0; 3];
         for ((out, &position), &normal) in triangle.iter_mut().zip(corners).zip(normal_corners) {
-            *out = *known.entry((position, normal)).or_insert_with(|| {
+            let key = u64::from(position) << 32 | u64::from(normal);
+            *out = *known.entry(key).or_insert_with(|| {
                 obj.positions.push(positions[position as usize]);
                 obj.normals.push(normals[normal as usize]);
                 obj.positions.len() as u32 - 1

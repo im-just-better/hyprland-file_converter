@@ -1,40 +1,19 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Checks formatting and lints, runs the tests, and the Hyprland gesture test.
+set -euo pipefail
 
-# Test script for Hyprland Converter GUI
-echo "Testing Hyprland Converter GUI build..."
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
-# Check if cargo is available
-if ! command -v cargo &> /dev/null; then
-    echo "Error: Cargo is not installed. Please install Rust first."
-    exit 1
-fi
+command -v cargo >/dev/null || { echo "Error: cargo is not installed." >&2; exit 1; }
 
-echo "Checking project structure..."
-if [ ! -f "Cargo.toml" ]; then
-    echo "Error: Cargo.toml not found"
-    exit 1
-fi
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 
-echo "Running cargo check..."
-cargo check
-
-if [ $? -eq 0 ]; then
-    echo "✓ Project compiles successfully"
+if command -v lua >/dev/null; then
+    lua tests/hyprland_gestures.lua
 else
-    echo "✗ Project failed to compile"
-    exit 1
+    echo "Skipped the Lua test: lua is not installed"
 fi
 
-echo "Running Hyprland gesture test..."
-if command -v lua &> /dev/null; then
-    if lua tests/hyprland_gestures.lua; then
-        echo "✓ Hyprland gesture test passed"
-    else
-        echo "✗ Hyprland gesture test failed"
-        exit 1
-    fi
-else
-    echo "Skipped: lua is not installed"
-fi
-
-echo "Build test completed successfully!"
+echo "All tests passed"

@@ -31,10 +31,11 @@ static ICON: LazyLock<ksni::Icon> = LazyLock::new(|| {
 /// Keeps the tray service alive for as long as the value is held.
 pub(crate) struct TrayHandle(#[allow(dead_code)] Handle<ConverterTray>);
 
-/// Registers the tray icon. Returns `None` when no StatusNotifier host is
-/// available; the daemon still works without it.
+/// Registers the tray icon. The icon appears when a StatusNotifier host starts,
+/// which may be after the daemon. Returns `None` when the tray service cannot
+/// be set up; the daemon still works without it.
 pub(crate) fn spawn() -> Option<TrayHandle> {
-    match (ConverterTray).spawn() {
+    match ConverterTray.assume_sni_available(true).spawn() {
         Ok(handle) => Some(TrayHandle(handle)),
         Err(err) => {
             eprintln!("hyprland-converter tray: {err}");

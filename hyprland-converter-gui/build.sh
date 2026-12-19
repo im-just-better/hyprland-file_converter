@@ -1,28 +1,12 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Builds the release binary.
+set -euo pipefail
 
-# Build script for Hyprland Converter GUI
-echo "Building Hyprland Converter GUI..."
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
-# Check if cargo is available
-if ! command -v cargo &> /dev/null; then
-    echo "Error: Cargo is not installed. Please install Rust first."
-    exit 1
-fi
+command -v cargo >/dev/null || { echo "Error: cargo is not installed." >&2; exit 1; }
 
-# Build the project
-echo "Building release version..."
 cargo build --release
 
-if [ $? -eq 0 ]; then
-    echo "Build successful!"
-    echo "Binary location: ./target/release/hyprland_converter_gui"
-    echo ""
-    echo "Run with:"
-    echo "  ./target/release/hyprland_converter_gui"
-    echo ""
-    echo "To build a portable AppImage instead, run:"
-    echo "  ./build-appimage.sh"
-else
-    echo "Build failed!"
-    exit 1
-fi
+echo "Built: $PWD/target/release/hyprland_converter_gui"
+echo "For a portable AppImage run ./build-appimage.sh"

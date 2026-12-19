@@ -25,9 +25,10 @@ Wayfire, river and, with one extra step, GNOME and COSMIC.
 - GIF length menu on the ring (3 seconds to 1 minute) and live progress in the
   wheel center; **Esc** cancels a conversion
 - Image, audio, video and 3D-model conversion
+- **Upscaling** of pictures and videos, 2× or 4×, on the graphics card
 - Lightweight background daemon and optional login autostart, so wheels open
   instantly
-- Ships as a single 6 MB AppImage
+- Ships as a single AppImage of about 18 MB, upscaler included
 
 ## Supported desktops
 
@@ -84,7 +85,8 @@ and lists anything left for you to do.
 
 - `ffmpeg` for audio and video conversion
 - `yt-dlp` for YouTube downloads
-- `wl-clipboard` to read the selected file and copied links
+- `wl-clipboard`, only where the compositor has no data-control protocol (GNOME):
+  everywhere else the clipboard is read directly
 - Membership of the `input` group for the Alt gestures, except on Hyprland with a
   Lua config
 - A Wayland desktop with a StatusNotifier tray host such as Waybar or Plasma

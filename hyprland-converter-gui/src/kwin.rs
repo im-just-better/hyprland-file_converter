@@ -20,7 +20,8 @@ else reply("none", "", "", "");
 
 const PLACE_SCRIPT: &str = r#"
 const windows = workspace.windowList ? workspace.windowList() : workspace.clientList();
-const wheel = windows.find((window) => String(window.resourceClass) === WHEEL_CLASS);
+const wheel = windows.find((window) =>
+    String(window.resourceClass) === WHEEL_CLASS && (!window.pid || window.pid === PID));
 if (wheel) {
     const cursor = workspace.cursorPos;
     const output = workspace.screenAt ? workspace.screenAt(cursor) : wheel.screen;
@@ -60,8 +61,10 @@ pub fn place_wheel(_size: f32) -> bool {
 fn run_script(body: &str) -> Option<[String; 4]> {
     let connection = Connection::session().ok()?;
     let address = connection.unique_name()?.to_string();
+    let pid = std::process::id();
     let script = format!(
         "const WHEEL_CLASS = {WHEEL_CLASS:?};\n\
+         const PID = {pid};\n\
          const reply = (a, b, c, d) => callDBus({address:?}, \"/\", {REPLY_INTERFACE:?}, \"Reply\", a, b, c, d);\n\
          {body}"
     );

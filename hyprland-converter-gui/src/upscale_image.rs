@@ -158,7 +158,7 @@ pub fn picture_size(input: &Path) -> Option<(u32, u32)> {
         .ok()?;
     let (width, height) = decoder.dimensions();
     let turned = matches!(
-        decoder.orientation().ok()?,
+        decoder.orientation().unwrap_or(Orientation::NoTransforms),
         Orientation::Rotate90
             | Orientation::Rotate270
             | Orientation::Rotate90FlipH

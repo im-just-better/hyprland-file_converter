@@ -26,6 +26,7 @@ NCNN_VERSION="20261020"
 NCNN_ZIP_SHA256="d3152bf1bc0003b41f7cc8f50636df4fa28c87e63afaa21122e5f4bf759f50ca"
 NCNN_LIB="$TOOLS_DIR/ncnn/libncnn.so.1"
 NCNN_LICENSE="$TOOLS_DIR/ncnn/LICENSE.txt"
+NCNN_STAMP="$TOOLS_DIR/ncnn/version"
 
 skip_build=false
 for arg in "$@"; do
@@ -66,9 +67,13 @@ fi
 
 # The upscaler is ncnn. It is loaded at run time, so the program starts without
 # it, but the AppImage carries it in usr/lib, where the program looks.
-if [[ ! -s "$NCNN_LIB" ]]; then
+# The version is stored after the download, so that raising it fetches the new
+# library. One without a stored version is fetched once more.
+if [[ ! -s "$NCNN_LIB" || "$(cat "$NCNN_STAMP" 2>/dev/null || true)" != "$NCNN_VERSION" ]]; then
     log "Downloading ncnn $NCNN_VERSION"
     mkdir -p "$TOOLS_DIR/ncnn"
+    # The license belongs to the version as well.
+    rm -f "$NCNN_LICENSE" "$NCNN_STAMP"
     zip="$TOOLS_DIR/ncnn-$NCNN_VERSION.zip"
     curl -fL --retry 3 -o "$zip.part" \
         "https://github.com/Tencent/ncnn/releases/download/$NCNN_VERSION/ncnn-$NCNN_VERSION-ubuntu-2204-shared.zip"
@@ -78,6 +83,7 @@ if [[ ! -s "$NCNN_LIB" ]]; then
     # libncnn.so.1 in the archive is a link; the real file has the full version.
     unzip -p "$zip" "*/lib/libncnn.so.1.0.$NCNN_VERSION" > "$NCNN_LIB.part"
     mv "$NCNN_LIB.part" "$NCNN_LIB"
+    echo "$NCNN_VERSION" > "$NCNN_STAMP"
 fi
 if [[ ! -s "$NCNN_LICENSE" ]]; then
     curl -fL --retry 3 -o "$NCNN_LICENSE.part" \

@@ -7,7 +7,7 @@
 
 use crate::clipboard::{self, Contents};
 use crate::input::{self, Gesture};
-use crate::{desktop, tray};
+use crate::{desktop, job, tray};
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use std::ffi::OsStr;
@@ -41,6 +41,8 @@ pub fn run() {
         }
     };
     let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+    // Logout and `pkill` end the daemon the same way as the tray menu.
+    job::on_termination(quit);
 
     // The launcher script runs this link while it works, which skips mounting the
     // AppImage again for every gesture.
@@ -62,7 +64,12 @@ pub fn run() {
         eprintln!("hyprland-converter daemon: {err}");
     }
 
-    for mut stream in listener.incoming().flatten() {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else {
+            // A lasting error such as too many open files must not spin.
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
         // A stuck client must not block the daemon.
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
         let mut request = Vec::new();
@@ -83,6 +90,54 @@ pub fn run() {
 
     let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_file(&socket);
+    hold_mount_for_wheels();
+}
+
+/// Wheels run from the AppImage mount, which goes away with the last process
+/// that holds the runtime's keep-alive pipe, and they would die with SIGBUS.
+/// The pipe survives `exec`, so become a process that only waits for them. It
+/// ends the tray, the lock and the clipboard offers, so a new daemon may start.
+fn hold_mount_for_wheels() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let in_appimage = std::env::var_os("APPDIR").is_some_and(|dir| exe.starts_with(dir));
+    if in_appimage && others_run_from(&exe) {
+        let err = Command::new(exe)
+            .arg("--hold-mount")
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .exec();
+        eprintln!("hyprland-converter daemon: cannot hold the mount: {err}");
+    }
+}
+
+/// Waits until no other process runs from this program.
+pub fn hold_mount() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    while others_run_from(&exe) {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Whether a process other than this one runs from the file `exe`.
+fn others_run_from(exe: &Path) -> bool {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let own = std::process::id().to_string();
+    processes.flatten().any(|entry| {
+        let name = entry.file_name();
+        name.to_string_lossy()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            && name != *own
+            && std::fs::read_link(entry.path().join("exe")).is_ok_and(|other| other == exe)
+    })
 }
 
 /// Waits until this process may be the daemon. `None` when it may not; the
@@ -176,8 +231,8 @@ where
         return;
     };
     // A group of its own: a wheel may go on working in the background, and must
-    // not end with a signal that goes to the daemon's group, nor does it matter
-    // when the daemon quits.
+    // not end with a signal that goes to the daemon's group. When the daemon
+    // quits, `hold_mount` keeps the AppImage mount for it.
     let child = Command::new(exe)
         .args(args)
         .env(CHILD_VAR, "1")
@@ -223,6 +278,35 @@ mod tests {
         assert!(try_lock(&dir).unwrap().is_ok());
         // No folder, no lock file: the daemon goes on without.
         assert!(try_lock(&dir.join("missing")).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_other_processes_that_run_from_a_program() {
+        let dir =
+            std::env::temp_dir().join(format!("hyprland-converter-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sleep");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let exe = exe.canonicalize().unwrap();
+
+        assert!(!others_run_from(&exe));
+        // A program that another test forks at this moment still holds the
+        // copy open for writing, which makes the start fail for a moment.
+        let mut child = (0..100)
+            .find_map(|_| {
+                Command::new(&exe).arg("20").spawn().ok().or_else(|| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                })
+            })
+            .expect("the copy of sleep starts");
+        assert!(others_run_from(&exe));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!others_run_from(&exe));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

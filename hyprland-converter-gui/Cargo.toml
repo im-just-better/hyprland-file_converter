@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "A radial file converter for Wayland desktops"
 license = "MIT"
-repository = "https://github.com/yourusername/hyprland-converter-gui"
+repository = "https://github.com/im-just-better/hyprland-file_converter"
 keywords = ["converter", "gui", "image", "audio", "video"]
 categories = ["multimedia", "graphics", "command-line-utilities"]
 

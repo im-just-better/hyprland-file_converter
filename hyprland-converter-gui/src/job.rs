@@ -3,8 +3,8 @@
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Once, Weak};
 
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
@@ -189,7 +189,7 @@ impl Running<'_> {
 /// The write end of the pipe that the signal handler uses. -1 before.
 static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-extern "C" fn on_termination(_: i32) {
+extern "C" fn handle_termination(_: i32) {
     use std::os::fd::BorrowedFd;
     let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
     if fd >= 0 {
@@ -199,13 +199,14 @@ extern "C" fn on_termination(_: i32) {
     }
 }
 
-/// Cancels `job` when the program is told to end, at logout or by `kill`, so
-/// that the programs it started are stopped and the unfinished file is removed
-/// by the usual cleanup, instead of being left behind half written. The program
-/// then ends by itself, as the job does. Call it only once.
-pub fn cancel_on_termination(job: std::sync::Arc<Job>) {
+/// Runs `act` on a thread of its own when the program is told to end, at logout
+/// or by `kill`. The default action no longer happens, so `act` has to end the
+/// program or make it end. Call it only once.
+pub fn on_termination(act: impl Fn() + Send + 'static) {
+    use nix::fcntl::OFlag;
     use nix::sys::signal::{SigHandler, signal};
-    let Ok((read, write)) = nix::unistd::pipe() else {
+    // Not inherited, so the programs that jobs start do not keep it open.
+    let Ok((read, write)) = nix::unistd::pipe2(OFlag::O_CLOEXEC) else {
         return;
     };
     SIGNAL_PIPE.store(
@@ -215,14 +216,40 @@ pub fn cancel_on_termination(job: std::sync::Arc<Job>) {
     std::thread::spawn(move || {
         let mut read = std::fs::File::from(read);
         let mut byte = [0];
-        if read.read(&mut byte).is_ok_and(|count| count == 1) {
-            job.cancel();
+        while read.read(&mut byte).is_ok_and(|count| count == 1) {
+            act();
         }
     });
     for terminating in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT] {
         // SAFETY: the handler only writes to a pipe.
-        let _ = unsafe { signal(terminating, SigHandler::Handler(on_termination)) };
+        let _ = unsafe { signal(terminating, SigHandler::Handler(handle_termination)) };
     }
+}
+
+/// The job that a termination signal cancels: the latest one started.
+static CURRENT: Mutex<Weak<Job>> = Mutex::new(Weak::new());
+
+/// Cancels `job` when the program is told to end, so that the programs it
+/// started are stopped and the unfinished file is removed by the usual cleanup,
+/// instead of being left behind half written. The program then ends by itself,
+/// as the job does. Can be called for every new job.
+pub fn cancel_on_termination(job: &Arc<Job>) {
+    static INSTALLED: Once = Once::new();
+    *CURRENT.lock().unwrap() = Arc::downgrade(job);
+    INSTALLED.call_once(|| {
+        on_termination(|| {
+            // Nothing to clean up without a job.
+            if !cancel_latest(&CURRENT) {
+                std::process::exit(143);
+            }
+        })
+    });
+}
+
+/// Cancels the job in `current`. False when there is none any more.
+fn cancel_latest(current: &Mutex<Weak<Job>>) -> bool {
+    let job = current.lock().unwrap().upgrade();
+    job.inspect(|job| job.cancel()).is_some()
 }
 
 #[cfg(test)]
@@ -313,16 +340,13 @@ mod tests {
     }
 
     #[test]
-    fn a_termination_signal_cancels_the_job() {
-        let job = std::sync::Arc::new(Job::default());
-        cancel_on_termination(job.clone());
-        // Only this process gets the signal.
-        nix::sys::signal::raise(Signal::SIGHUP).unwrap();
-        let start = std::time::Instant::now();
-        while !job.is_cancelled() && start.elapsed().as_secs() < 5 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+    fn a_termination_cancels_the_current_job() {
+        // Neither a signal nor `CURRENT`, which the jobs of other tests share.
+        let job = Arc::new(Job::default());
+        let current = Mutex::new(Arc::downgrade(&job));
+        assert!(cancel_latest(&current));
         assert!(job.is_cancelled());
-        // The test program goes on living, where the default would end it.
+        drop(job);
+        assert!(!cancel_latest(&current));
     }
 }

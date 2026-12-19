@@ -47,6 +47,8 @@ enum Mode {
     Pick,
     /// Background process started at login; owns the tray icon.
     Daemon,
+    /// What the daemon becomes when it quits while wheels still run.
+    HoldMount,
     Help,
 }
 
@@ -66,6 +68,7 @@ fn parse_mode(args: &[OsString]) -> Result<Mode, CliError> {
         Some("--links") => Ok(Mode::Links),
         Some("--pick") => Ok(Mode::Pick),
         Some("--daemon") => Ok(Mode::Daemon),
+        Some("--hold-mount") => Ok(Mode::HoldMount),
         Some("--help") | Some("-h") => Ok(Mode::Help),
         Some(arg) if arg.starts_with('-') => Err(CliError::UnknownOption(arg.to_owned())),
         _ if args.is_empty() => Ok(Mode::Daemon),
@@ -132,6 +135,10 @@ fn run_mode(mode: Mode) -> anyhow::Result<()> {
             daemon::run();
             Ok(())
         }
+        Mode::HoldMount => {
+            daemon::hold_mount();
+            Ok(())
+        }
         Mode::Help => {
             println!("{HELP}");
             Ok(())
@@ -164,7 +171,7 @@ fn main() -> anyhow::Result<()> {
         }
         Err(CliError::BadFile(file, reason)) => reject_file(&file, &reason),
     };
-    if !matches!(mode, Mode::Daemon | Mode::Help) {
+    if !matches!(mode, Mode::Daemon | Mode::HoldMount | Mode::Help) {
         // Xlib reads thousands of accent combinations at startup, which takes as
         // long as everything else. Links are the only text typed into a wheel.
         // SAFETY: no other threads exist yet.

@@ -4,7 +4,7 @@
 use crate::job::Job;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
@@ -66,6 +66,9 @@ fn call_notify(
 pub struct Notifier {
     connection: Option<Connection>,
     id: Arc<AtomicU32>,
+    /// The user swept the notification away: more updates would only bring it
+    /// back.
+    dismissed: Arc<AtomicBool>,
     shown: Option<(Instant, i32)>,
     interval: Duration,
 }
@@ -85,6 +88,7 @@ impl Notifier {
         let mut notifier = Self {
             connection,
             id: Arc::new(AtomicU32::new(0)),
+            dismissed: Arc::new(AtomicBool::new(false)),
             shown: None,
             interval: UPDATE_EVERY,
         };
@@ -92,8 +96,8 @@ impl Notifier {
         if notifier.id.load(Ordering::SeqCst) != 0
             && let Some(connection) = notifier.connection.clone()
         {
-            let id = notifier.id.clone();
-            std::thread::spawn(move || cancel_on_action(&connection, &id, &job));
+            let (id, dismissed) = (notifier.id.clone(), notifier.dismissed.clone());
+            std::thread::spawn(move || listen(&connection, &id, &dismissed, &job));
         }
         notifier
     }
@@ -128,11 +132,14 @@ impl Notifier {
     }
 
     /// Updates the progress, at most every two seconds and only when the number
-    /// changed.
+    /// changed. Does nothing once the user dismissed the notification.
     pub fn progress(&mut self, title: &str, percent: i32) {
         let Some((at, shown)) = self.shown else {
             return;
         };
+        if self.dismissed.load(Ordering::SeqCst) {
+            return;
+        }
         if percent != shown && at.elapsed() >= self.interval {
             self.show(title, percent);
         }
@@ -157,12 +164,16 @@ impl Notifier {
     }
 }
 
-/// Waits for the Cancel button of notification `id`. Ends with the connection.
-fn cancel_on_action(connection: &Connection, id: &AtomicU32, job: &Job) {
+/// The reason `NotificationClosed` gives for a notification that the user
+/// dismissed.
+const DISMISSED: u32 = 2;
+
+/// Waits for the Cancel button of notification `id` and for the user dismissing
+/// it. Ends with the connection.
+fn listen(connection: &Connection, id: &AtomicU32, dismissed: &AtomicBool, job: &Job) {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(NAME)
-        .and_then(|rule| rule.member("ActionInvoked"))
         .map(|rule| rule.build());
     let Ok(rule) = rule else { return };
     let Ok(messages) = zbus::blocking::MessageIterator::for_match_rule(rule, connection, None)
@@ -170,11 +181,27 @@ fn cancel_on_action(connection: &Connection, id: &AtomicU32, job: &Job) {
         return;
     };
     for message in messages.flatten() {
-        let Ok((signalled, action)) = message.body().deserialize::<(u32, String)>() else {
-            continue;
-        };
-        if signalled == id.load(Ordering::SeqCst) && action == "cancel" {
-            job.cancel();
+        let header = message.header();
+        let member = header.member().map(|member| member.as_str());
+        let ours = |signalled: u32| signalled == id.load(Ordering::SeqCst);
+        match member {
+            Some("ActionInvoked") => {
+                if let Ok((signalled, action)) = message.body().deserialize::<(u32, String)>()
+                    && ours(signalled)
+                    && action == "cancel"
+                {
+                    job.cancel();
+                }
+            }
+            Some("NotificationClosed") => {
+                if let Ok((closed, reason)) = message.body().deserialize::<(u32, u32)>()
+                    && ours(closed)
+                    && reason == DISMISSED
+                {
+                    dismissed.store(true, Ordering::SeqCst);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -387,6 +414,33 @@ mod tests {
         assert!(!job.is_cancelled());
         emit(7, "cancel");
         assert!(wait_for(|| job.is_cancelled()));
+
+        // Closed for another reason or by another id, the updates go on; the
+        // user dismissing ours stops them, but not the final message.
+        let closed = |id: u32, reason: u32| {
+            service
+                .emit_signal(
+                    None::<&str>,
+                    PATH,
+                    NAME,
+                    "NotificationClosed",
+                    &(id, reason),
+                )
+                .unwrap();
+        };
+        let count = || calls(&log).len();
+        let before = count();
+        closed(9, 2);
+        closed(7, 3);
+        std::thread::sleep(Duration::from_millis(300));
+        notifier.progress("Upscaling clip.mp4", 60);
+        assert_eq!(count(), before + 1);
+        closed(7, 2);
+        std::thread::sleep(Duration::from_millis(300));
+        notifier.progress("Upscaling clip.mp4", 70);
+        assert_eq!(count(), before + 1);
+        notifier.finish("Saved clip_upscaled-2x.mp4");
+        assert_eq!(count(), before + 2);
 
         notifier.close();
         assert_eq!(calls(&log).last(), Some(&Call::Close(7)));

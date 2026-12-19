@@ -100,6 +100,7 @@ impl Status {
         work: impl FnOnce(&Job) -> Result<PathBuf, String> + Send + 'static,
     ) -> Self {
         let job = Arc::new(Job::default());
+        job::cancel_on_termination(&job);
         let (sender, result) = mpsc::channel();
         let (worker_job, repaint) = (job.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -144,6 +145,11 @@ impl Status {
         matches!(self, Self::Running { .. })
     }
 
+    /// Only a termination signal cancels a job while the window is open.
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Running { job, .. } if job.is_cancelled())
+    }
+
     #[cfg(test)]
     fn error(&self) -> Option<&str> {
         match self {
@@ -162,7 +168,6 @@ impl Status {
         let Self::Running { job, result, .. } = self else {
             return;
         };
-        job::cancel_on_termination(job.clone());
         let percent = || (job.fraction() * 100.0).round() as i32;
         let title = format!("Upscaling {name}");
         let mut notifier = notify(&title, percent(), job.clone());
@@ -567,6 +572,11 @@ impl WheelApp {
 
 impl App for WheelApp {
     fn update(&mut self, ctx: &egui::Context) {
+        // `on_exit` waits for the cleanup.
+        if self.status.is_cancelled() {
+            close(ctx);
+            return;
+        }
         self.status.poll();
         self.poll_size();
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -894,6 +904,10 @@ impl App for LinkWheelApp {
             return;
         }
 
+        if self.status.is_cancelled() {
+            close(ctx);
+            return;
+        }
         self.status.poll();
         if !self.status.is_running() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             close(ctx);

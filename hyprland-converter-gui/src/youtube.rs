@@ -64,7 +64,7 @@ pub fn download(action: LinkAction, url: &str, job: &Job) -> Result<PathBuf, Str
 
 /// Returns the saved file, or the folder when yt-dlp did not print a path.
 fn download_to(dir: &Path, action: LinkAction, url: &str, job: &Job) -> Result<PathBuf, String> {
-    let print_file = std::env::temp_dir().join(format!(
+    let print_file = crate::daemon::runtime_dir().join(format!(
         "hyprland-converter-download-{}.path",
         std::process::id()
     ));
@@ -127,10 +127,12 @@ pub fn normalize_youtube_url(input: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return None;
     }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
+    let scheme = ["https://", "http://"].into_iter().find(|scheme| {
+        trimmed
+            .get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    let rest = &trimmed[scheme.map_or(0, str::len)..];
     let lower = rest.to_ascii_lowercase();
     let host_end = lower.find(['/', '?', '#']).unwrap_or(lower.len());
     let host = lower[..host_end]
@@ -147,7 +149,7 @@ pub fn normalize_youtube_url(input: &str) -> Option<String> {
     let lower_path = &lower[host_end..];
     let id = if host == "youtu.be" {
         path.trim_start_matches('/')
-            .split(['?', '#'])
+            .split(['?', '#', '/'])
             .next()
             .unwrap_or_default()
     } else if let Some(prefix) = ["/shorts/", "/live/", "/embed/", "/v/"]
@@ -159,7 +161,10 @@ pub fn normalize_youtube_url(input: &str) -> Option<String> {
             .next()
             .unwrap_or_default()
     } else if lower_path.starts_with("/watch?") {
-        let query = &path["/watch?".len()..];
+        let query = path["/watch?".len()..]
+            .split('#')
+            .next()
+            .unwrap_or_default();
         query
             .split('&')
             .find_map(|pair| {
@@ -266,6 +271,9 @@ mod tests {
             "https://www.youtube.com/shorts/dQw4w9WgXcQ",
             "https://www.youtube.com/live/dQw4w9WgXcQ",
             "  YouTube.com/watch?v=dQw4w9WgXcQ  ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ#t=42s",
+            "https://youtu.be/dQw4w9WgXcQ/",
+            "HTTPS://YOUTU.BE/dQw4w9WgXcQ",
         ] {
             assert_eq!(
                 normalize_youtube_url(input).as_deref(),

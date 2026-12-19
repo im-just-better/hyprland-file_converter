@@ -638,8 +638,10 @@ impl PipeSample for u16 {
     }
 
     fn bytes<'a>(samples: &'a [Self], scratch: &'a mut Vec<u8>) -> &'a [u8] {
-        scratch.clear();
-        scratch.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        scratch.resize(samples.len() * 2, 0);
+        for (pair, sample) in scratch.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+            *pair = sample.to_le_bytes();
+        }
         scratch
     }
 }

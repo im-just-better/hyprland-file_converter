@@ -114,7 +114,6 @@ pub fn load(path: &Path) -> Result<Mesh> {
     }?;
 
     mesh.drop_non_finite();
-    mesh.ensure_normals();
     mesh.validate()?;
     Ok(mesh)
 }
@@ -317,9 +316,12 @@ fn collect_node(
 // Writing
 // ---------------------------------------------------------------------------
 
+/// Expects a mesh that `load` has checked.
 pub fn write(mesh: &mut Mesh, output: &Path, target: &str) -> Result<()> {
-    mesh.ensure_normals();
-    mesh.validate()?;
+    // STL has a normal for each facet, which it calculates itself.
+    if target != "stl" {
+        mesh.ensure_normals();
+    }
 
     match target {
         "obj" => write_obj(mesh, output),

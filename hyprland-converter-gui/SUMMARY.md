@@ -125,6 +125,8 @@ It ships as a self-contained AppImage.
 - **One run at a time.** Two runs on the card at once made the graphics driver
   fail now and then; the second thread only prepares the next tile. It costs
   10 to 15% of the speed.
+- **`fp16_arithmetic` stays off.** It makes the 4× network draw stripes on an
+  RTX 3060, and is not any faster.
 - **A lost card** (suspend, driver reset): when even the smallest tile fails, the
   network and the graphics instance are destroyed and loaded again after a pause
   of 1, 3 and 10 seconds, at most three times without a tile that worked. After
@@ -140,7 +142,9 @@ It ships as a self-contained AppImage.
   memory stays flat.
 - **Background.** The window is destroyed, the process waits for the job and
   updates one notification (at most every 2 seconds) that has a *Cancel*
-  action; SIGTERM or SIGHUP cancel the job so its file is removed.
+  action.
+- **Termination.** SIGTERM, SIGHUP and SIGINT cancel any running job, with or
+  without a window, so that ffmpeg ends and the unfinished file is removed.
 
 ### Desktop backends
 
@@ -172,7 +176,10 @@ focused terminal. The wheel then uses a file the user has copied.
    offer, see 4) and spawns wheel children, so login-start stays cheap and wheels open fast. The
    daemon keeps the AppImage mounted and links to the program inside it
    (`hyprland-converter.run`), which the installed wrapper runs directly: that
-   takes about 1 ms instead of 6. `--trigger` and `--links` start the daemon
+   takes about 1 ms instead of 6. Because those wheels depend on the mount, a
+   daemon that quits while one still works replaces itself with `--hold-mount`,
+   which does nothing but keep the mount until the last of them has ended.
+   `--trigger` and `--links` start the daemon
    on demand if it is not already running.
 4. **Selection capture via clipboard.** A long Alt press runs `--trigger`, which
    asks the focused file manager for Ctrl+C, and reads `text/uri-list` while the
@@ -192,7 +199,8 @@ focused terminal. The wheel then uses a file the user has copied.
    opts out.
 6. **Wheel placement.** The wheel is a frameless, translucent, always-on-top
    window; once mapped, `desktop::place_wheel` centers it on the cursor where the
-   desktop has an interface for that. niri and wlroots-style compositors do not
+   desktop has an interface for that. It looks at the process id, so a second wheel
+   does not move one that is still converting. niri and wlroots-style compositors do not
    share the cursor position, so `wayland::cursor` covers every output with an
    invisible layer-shell surface until the pointer enters one. niri then moves the
    wheel over IPC; elsewhere the wheel requests its position through XWayland.
@@ -234,66 +242,13 @@ focused terminal. The wheel then uses a file the user has copied.
     up the closest one in a 64×64×64 table. ffmpeg only decodes and shrinks the
     clip.
 13. **AppImage packaging.** The program only needs the C library, so the AppImage
-    contains just the binary, the icon and the desktop entry. `ffmpeg` and
+    contains just the binary, ncnn in `usr/lib`, the icon and the desktop entry. `ffmpeg` and
     `yt-dlp` are intentionally left as system dependencies.
 
-## Usage
+## Building and using
 
-```bash
-# AppImage
-./HyprlandConverter-x86_64.AppImage            # tray only
-./HyprlandConverter-x86_64.AppImage photo.png  # wheel for a file
-
-# From source
-cargo build --release
-./target/release/hyprland_converter_gui
-```
-
-## Supported conversions
-
-### Image formats
-PNG, JPG/JPEG, BMP, GIF, WebP, TIFF (any direction supported by the `image`
-crate)
-
-### Audio formats
-MP3, WAV, FLAC, AAC, OGG, M4A, WMA
-
-### Video formats
-MP4, MOV, AVI, MKV, WMV, WebM, FLV, MPG, MPEG
-- Video → GIF (choose 3–60 seconds, shared palette)
-- Video → audio (first audio track)
-
-### 3D model formats
-- Read: OBJ, STL, PLY, glTF, GLB
-- Write: OBJ, STL, PLY, GLB (geometry only)
-
-## Usage modes
-
-```bash
-hyprland_converter_gui                     # tray daemon, no window
-hyprland_converter_gui file.png            # wheel for a file
-hyprland_converter_gui --wheel file.png
-hyprland_converter_gui --trigger           # Alt long-press entry point
-hyprland_converter_gui --links             # Alt double-tap YouTube wheel
-hyprland_converter_gui --pick              # choose a file, then open the wheel
-hyprland_converter_gui --daemon            # login autostart helper
-```
-
-## Build instructions
-
-### Binary
-```bash
-cargo build --release
-# target/release/hyprland_converter_gui
-```
-
-### AppImage
-```bash
-./build-appimage.sh
-# dist/HyprlandConverter-x86_64.AppImage
-```
-
-The AppImage build script caches `appimagetool` in `.appimage-tools/`.
+See the [README](README.md) for the formats, the command line and the build, and
+the [usage guide](USAGE.md) for everything else.
 
 ## Tests
 

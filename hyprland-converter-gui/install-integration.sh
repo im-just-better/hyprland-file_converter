@@ -13,15 +13,16 @@
 set -euo pipefail
 
 WRAPPER="$HOME/.local/bin/hyprland-converter"
-AUTOSTART="$HOME/.config/autostart/hyprland-converter.desktop"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+AUTOSTART="$CONFIG_DIR/autostart/hyprland-converter.desktop"
 LAUNCHER="$HOME/.local/share/applications/hyprland-converter.desktop"
 ICON="$HOME/.local/share/icons/hicolor/512x512/apps/hyprland-converter.png"
-SNIPPET="$HOME/.config/hypr/hyprland-converter.lua"
-HYPR_LUA="$HOME/.config/hypr/hyprland.lua"
-HYPR_CONF="$HOME/.config/hypr/hyprland.conf"
-SWAY_CONF="$HOME/.config/sway/config"
-LABWC_AUTOSTART="$HOME/.config/labwc/autostart"
-NIRI_CONF="$HOME/.config/niri/config.kdl"
+SNIPPET="$CONFIG_DIR/hypr/hyprland-converter.lua"
+HYPR_LUA="$CONFIG_DIR/hypr/hyprland.lua"
+HYPR_CONF="$CONFIG_DIR/hypr/hyprland.conf"
+SWAY_CONF="$CONFIG_DIR/sway/config"
+LABWC_AUTOSTART="$CONFIG_DIR/labwc/autostart"
+NIRI_CONF="$CONFIG_DIR/niri/config.kdl"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MARK_START="-- >>> hyprland-converter (auto-installed) START"
 MARK_END="-- <<< hyprland-converter (auto-installed) END"
@@ -151,10 +152,10 @@ fi
 
 APP="${1:-}"
 if [ -z "$APP" ]; then
-    if [ -x "$PWD/dist/HyprlandConverter-x86_64.AppImage" ]; then
-        APP="$PWD/dist/HyprlandConverter-x86_64.AppImage"
-    elif [ -x "$PWD/target/release/hyprland_converter_gui" ]; then
-        APP="$PWD/target/release/hyprland_converter_gui"
+    if [ -x "$SCRIPT_DIR/dist/HyprlandConverter-x86_64.AppImage" ]; then
+        APP="$SCRIPT_DIR/dist/HyprlandConverter-x86_64.AppImage"
+    elif [ -x "$SCRIPT_DIR/target/release/hyprland_converter_gui" ]; then
+        APP="$SCRIPT_DIR/target/release/hyprland_converter_gui"
     fi
 fi
 
@@ -359,8 +360,12 @@ hl.on("hyprland.start", function()
 end)
 EOF
 
-add_block "$HYPR_LUA" "$MARK_START" "$MARK_END" \
-    'pcall(dofile, os.getenv("HOME") .. "/.config/hypr/hyprland-converter.lua")'
+if [ "$CONFIG_DIR" = "$HOME/.config" ]; then
+    LOAD_SNIPPET='pcall(dofile, os.getenv("HOME") .. "/.config/hypr/hyprland-converter.lua")'
+else
+    LOAD_SNIPPET="pcall(dofile, \"$SNIPPET\")"
+fi
+add_block "$HYPR_LUA" "$MARK_START" "$MARK_END" "$LOAD_SNIPPET"
 }
 
 DESKTOP="$(detect_desktop)"
@@ -408,10 +413,10 @@ case "$DESKTOP" in
         CONFIG="$LABWC_AUTOSTART"
         ;;
     river)
-        NOTES+=("Add this line to ~/.config/river/init: $WRAPPER --daemon &")
+        NOTES+=("Add this line to $CONFIG_DIR/river/init: $WRAPPER --daemon &")
         ;;
     wayfire)
-        NOTES+=("Add this line to [autostart] in ~/.config/wayfire.ini: converter = $WRAPPER --daemon")
+        NOTES+=("Add this line to [autostart] in $CONFIG_DIR/wayfire.ini: converter = $WRAPPER --daemon")
         ;;
     niri)
         if [ -f "$NIRI_CONF" ]; then
@@ -421,7 +426,7 @@ case "$DESKTOP" in
             NOTES+=("Add this to your niri config to hide the border around the wheel:
 $NIRI_RULE")
         fi
-        NOTES+=("If you start niri without niri-session, add to ~/.config/niri/config.kdl: spawn-at-startup \"$WRAPPER\" \"--daemon\"")
+        NOTES+=("If you start niri without niri-session, add to $CONFIG_DIR/niri/config.kdl: spawn-at-startup \"$WRAPPER\" \"--daemon\"")
         ;;
     gnome)
         NOTES+=("GNOME hides the focused window: copy a file with Ctrl+C before holding Alt.")
