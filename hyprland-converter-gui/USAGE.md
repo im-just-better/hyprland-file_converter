@@ -53,7 +53,8 @@ does nothing; the tray icon is already there.
 4. Click a format to convert. The wheel shows a progress bar and closes when the
    file is saved.
 5. For a video, clicking **GIF** first asks for the clip length (3–60 seconds).
-   Press **Esc** to go back to the ring.
+   The ring turns into the six lengths. Click the center or press **Esc** to go
+   back to the formats.
 6. Press **Esc** during a conversion to cancel it. No file is left behind, also
    for pictures and 3D models, which finish first and are then removed.
 7. Pictures and videos have one more segment, **UPSCALE**, which makes them
@@ -78,11 +79,14 @@ file, never overwriting it).
 
 <img src="assets/wheel-upscale.png" alt="Choosing how much larger" width="300">
 
-**UPSCALE** is the last segment of the ring for pictures and videos. It asks
-for **2×** or **4×**, with the size that each would make under it (for example
-3840 × 2160). A result that would be too large (more than 8192 pixels on the
-long side of a video, 400 million pixels or the limit of the format for a
-picture) is dimmed and marked *too large*. **Esc** goes back to the ring.
+**UPSCALE** is the last segment of the ring for pictures and videos. Clicking it
+turns the ring into two halves, **2×** on the left and **4×** on the right, with
+the size that each would make under it (for example 3840 × 2160). A result that
+would be too large (more than 8192 pixels on the long side of a video, 400
+million pixels or the limit of the format for a picture) is dimmed and marked
+*too large*. Click the center or press **Esc** to go back to the formats.
+Clicks are ignored for a moment after the halves appear, so a double click
+cannot start an upscale by accident.
 
 A neural network invents the missing detail, which looks much better than just
 stretching the picture. The result is saved next to the original as

@@ -74,27 +74,75 @@ pub fn center_label(
     painter.galley(position, galley);
 }
 
+/// One button of the ring: its text, maybe a smaller line under it, and
+/// whether it may be picked.
+pub struct Segment<'a> {
+    pub text: &'a str,
+    pub caption: Option<&'a str>,
+    pub enabled: bool,
+}
+
+impl<'a> Segment<'a> {
+    pub fn plain(text: &'a str) -> Self {
+        Self {
+            text,
+            caption: None,
+            enabled: true,
+        }
+    }
+}
+
+const CAPTION_SIZE: f32 = 12.0;
+const CAPTION_GAP: f32 = 2.0;
+const DISABLED_FILL: Color32 = Color32::from_rgb(222, 222, 226);
+/// Caption on the dark fill of a hovered button.
+const CAPTION_HOVER: Color32 = Color32::from_rgb(210, 210, 216);
+
+/// Where the text and the caption sit from the middle of a button, so that the
+/// two lines are centered together.
+pub fn text_offsets(font_size: f32, has_caption: bool) -> (f32, f32) {
+    if has_caption {
+        (
+            -(CAPTION_SIZE + CAPTION_GAP) * 0.5,
+            (font_size + CAPTION_GAP) * 0.5,
+        )
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 /// Paints the ring of buttons.
 pub fn paint_segments<'a>(
     painter: &Painter,
     center: Pos2,
-    labels: impl ExactSizeIterator<Item = &'a str>,
+    segments: impl ExactSizeIterator<Item = Segment<'a>>,
     hovered: Option<usize>,
     font_size: f32,
 ) {
-    let count = labels.len();
+    let count = segments.len();
     let gap = SEGMENT_GAP / (INNER_RADIUS + OUTER_RADIUS);
-    for (index, text) in labels.enumerate() {
+    for (index, segment) in segments.enumerate() {
         let (start, end) = segment_angles(index, count, gap);
-        let (fill, color) = if hovered == Some(index) {
-            (SEGMENT_HOVER, Color32::WHITE)
-        } else {
-            (SEGMENT, LABEL)
+        let (fill, color, caption_color) = match (segment.enabled, hovered == Some(index)) {
+            (false, _) => (DISABLED_FILL, FAINT, FAINT),
+            (true, true) => (SEGMENT_HOVER, Color32::WHITE, CAPTION_HOVER),
+            (true, false) => (SEGMENT, LABEL, MUTED),
         };
         paint_rounded_sector(painter, center, start, end, fill);
-        let middle =
-            egui::Vec2::angled((start + end) * 0.5) * ((INNER_RADIUS + OUTER_RADIUS) * 0.5);
-        label(painter, center + middle, 0.0, font_size, color, text);
+        let middle = center
+            + egui::Vec2::angled((start + end) * 0.5) * ((INNER_RADIUS + OUTER_RADIUS) * 0.5);
+        let (text_y, caption_y) = text_offsets(font_size, segment.caption.is_some());
+        label(painter, middle, text_y, font_size, color, segment.text);
+        if let Some(caption) = segment.caption {
+            label(
+                painter,
+                middle,
+                caption_y,
+                CAPTION_SIZE,
+                caption_color,
+                caption,
+            );
+        }
     }
 }
 
@@ -152,49 +200,6 @@ pub fn paint_progress_with(
         egui::Rect::from_min_size(egui::pos2(left, bar.top()), egui::vec2(width, bar.height()));
     painter.rect_filled(fill, radius, ACCENT);
     label(painter, center, y + 21.0, 10.5, FAINT, caption);
-}
-
-/// A choice in the middle of the wheel: a pill, and maybe a line under it.
-pub struct Choice {
-    pub rect: egui::Rect,
-    pub text: String,
-    pub caption: Option<String>,
-    /// A pill that is dimmed cannot be picked.
-    pub enabled: bool,
-}
-
-/// Paints a title and the choices that replace the ring's text while one of
-/// them is to be picked, and a hint at the bottom.
-pub fn paint_choices(
-    painter: &Painter,
-    center: Pos2,
-    (title, title_y): (&str, f32),
-    choices: &[Choice],
-    hovered: Option<usize>,
-    (hint, hint_y): (&str, f32),
-) {
-    label(painter, center, title_y, 13.0, MUTED, title);
-    for (index, choice) in choices.iter().enumerate() {
-        let (fill, color) = match (choice.enabled, hovered == Some(index)) {
-            (false, _) => (Color32::from_rgb(222, 222, 226), FAINT),
-            (true, true) => (SEGMENT_HOVER, Color32::WHITE),
-            (true, false) => (SEGMENT, LABEL),
-        };
-        painter.rect_filled(choice.rect, Rounding::same(10.0), fill);
-        label(
-            painter,
-            choice.rect.center(),
-            0.0,
-            12.5,
-            color,
-            &choice.text,
-        );
-        if let Some(caption) = &choice.caption {
-            let at = choice.rect.center_bottom() + egui::vec2(0.0, 13.0);
-            label(painter, at, 0.0, 10.5, FAINT, caption);
-        }
-    }
-    label(painter, center, hint_y, 10.5, FAINT, hint);
 }
 
 pub fn paint_full_bar(painter: &Painter, center: Pos2, y: f32) {
@@ -323,59 +328,50 @@ fn rounded_sector_outline(
     let et = |angle: f32| egui::vec2(-angle.sin(), angle.cos());
     let point = |angle: f32, dist: f32| center + er(angle) * dist;
 
+    // Each fillet touches the radial edge and the arc, so its center is
+    // `r` inside the outer arc or `r` outside the inner arc.
+    let phi_o = (r / (outer - r)).asin();
+    let phi_i = (r / (inner + r)).asin();
+
     let mut points = Vec::new();
     // Outer-start corner: radial edge going out, then along the outer arc.
-    push_corner(
-        &mut points,
-        point(start, outer),
-        er(start),
-        et(start),
-        r,
-        steps,
-    );
-    let a0 = start + r / outer;
-    let a1 = end - r / outer;
+    let c = point(start + phi_o, outer - r);
+    push_corner(&mut points, c, -et(start), er(start + phi_o), r, steps);
+    let a0 = start + phi_o;
+    let a1 = end - phi_o;
     for step in 1..arc_steps {
         let angle = a0 + (a1 - a0) * step as f32 / arc_steps as f32;
         points.push(point(angle, outer));
     }
     // Outer-end corner.
-    push_corner(&mut points, point(end, outer), et(end), -er(end), r, steps);
+    let c = point(end - phi_o, outer - r);
+    push_corner(&mut points, c, er(end - phi_o), et(end), r, steps);
     // Inner-end corner: radial edge going in, then back along the inner arc.
-    push_corner(&mut points, point(end, inner), -er(end), -et(end), r, steps);
-    let b0 = end - r / inner;
-    let b1 = start + r / inner;
+    let c = point(end - phi_i, inner + r);
+    push_corner(&mut points, c, et(end), -er(end - phi_i), r, steps);
+    let b0 = end - phi_i;
+    let b1 = start + phi_i;
     for step in 1..arc_steps {
         let angle = b0 + (b1 - b0) * step as f32 / arc_steps as f32;
         points.push(point(angle, inner));
     }
     // Inner-start corner.
-    push_corner(
-        &mut points,
-        point(start, inner),
-        -et(start),
-        er(start),
-        r,
-        steps,
-    );
+    let c = point(start + phi_i, inner + r);
+    push_corner(&mut points, c, -er(start + phi_i), -et(start), r, steps);
     points
 }
 
+/// Points of an arc around `fillet` from direction `from` to `to`, the short way.
 fn push_corner(
     points: &mut Vec<Pos2>,
-    corner: Pos2,
-    t_in: egui::Vec2,
-    t_out: egui::Vec2,
+    fillet: Pos2,
+    from: egui::Vec2,
+    to: egui::Vec2,
     r: f32,
     steps: usize,
 ) {
-    // For a right-angle corner the arc center sits r in both tangent
-    // directions from the sharp corner.
-    let arc_center = corner + (t_out - t_in) * r;
-    let start = -t_out;
-    let end = t_in;
-    let a0 = start.y.atan2(start.x);
-    let a1 = end.y.atan2(end.x);
+    let a0 = from.y.atan2(from.x);
+    let a1 = to.y.atan2(to.x);
     let mut delta = a1 - a0;
     while delta > std::f32::consts::PI {
         delta -= std::f32::consts::TAU;
@@ -385,15 +381,27 @@ fn push_corner(
     }
     for step in 0..=steps {
         let angle = a0 + delta * step as f32 / steps as f32;
-        points.push(arc_center + egui::vec2(angle.cos(), angle.sin()) * r);
+        points.push(fillet + egui::vec2(angle.cos(), angle.sin()) * r);
     }
 }
 
-/// Angular bounds of a ring segment, with the first segment centered at the
-/// top of the wheel and `gap` radians left open on either side.
+/// Where the first segment starts. Normally it is centered at the top of the
+/// wheel; two segments are the left and the right half instead. Drawing and
+/// hit testing both start here, so they cannot disagree.
+fn first_start(count: usize) -> f32 {
+    let span = std::f32::consts::TAU / count as f32;
+    if count == 2 {
+        std::f32::consts::FRAC_PI_2
+    } else {
+        -std::f32::consts::FRAC_PI_2 - span * 0.5
+    }
+}
+
+/// Angular bounds of a ring segment, with `gap` radians left open on either
+/// side.
 pub fn segment_angles(index: usize, count: usize, gap: f32) -> (f32, f32) {
     let span = std::f32::consts::TAU / count as f32;
-    let base = -std::f32::consts::FRAC_PI_2 - span * 0.5 + index as f32 * span;
+    let base = first_start(count) + index as f32 * span;
     (base + gap, base + span - gap)
 }
 
@@ -406,12 +414,9 @@ pub fn segment_at(pointer: Pos2, center: Pos2, count: usize) -> Option<usize> {
     if radius < INNER_RADIUS || radius > OUTER_RADIUS {
         return None;
     }
-    let mut angle = offset.y.atan2(offset.x) + std::f32::consts::FRAC_PI_2;
-    if angle < 0.0 {
-        angle += std::f32::consts::TAU;
-    }
+    let angle = (offset.y.atan2(offset.x) - first_start(count)).rem_euclid(std::f32::consts::TAU);
     let span = std::f32::consts::TAU / count as f32;
-    Some((((angle + span * 0.5) / span).floor() as usize) % count)
+    Some(((angle / span).floor() as usize) % count)
 }
 
 const MIN_SHORTENED: usize = 5;
@@ -442,21 +447,106 @@ mod tests {
     #[test]
     fn segment_hit_testing_matches_the_painted_ring() {
         let center = egui::pos2(280.0, 280.0);
-        for count in [3, 5, 6] {
+        let middle = (INNER_RADIUS + OUTER_RADIUS) * 0.5;
+        let at = |angle: f32| center + egui::Vec2::angled(angle) * middle;
+        for count in 1..=8 {
             for index in 0..count {
                 let (start, end) = segment_angles(index, count, 0.0);
-                let mid = (start + end) * 0.5;
-                let point = center
-                    + egui::vec2(mid.cos(), mid.sin()) * ((INNER_RADIUS + OUTER_RADIUS) * 0.5);
-                assert_eq!(segment_at(point, center, count), Some(index));
+                assert_eq!(
+                    segment_at(at((start + end) * 0.5), center, count),
+                    Some(index)
+                );
+                // Just inside the borders, and just outside them.
+                assert_eq!(segment_at(at(start + 0.01), center, count), Some(index));
+                assert_eq!(segment_at(at(end - 0.01), center, count), Some(index));
+                assert_eq!(
+                    segment_at(at(start - 0.01), center, count),
+                    Some((index + count - 1) % count)
+                );
+                assert_eq!(
+                    segment_at(at(end + 0.01), center, count),
+                    Some((index + 1) % count)
+                );
             }
         }
     }
 
     #[test]
+    fn two_segments_are_the_left_and_the_right_half() {
+        let center = egui::pos2(280.0, 280.0);
+        for y in [-120.0, -30.0, 30.0, 120.0] {
+            assert_eq!(
+                segment_at(center + egui::vec2(-200.0, y), center, 2),
+                Some(0)
+            );
+            assert_eq!(
+                segment_at(center + egui::vec2(200.0, y), center, 2),
+                Some(1)
+            );
+        }
+        // The others still start at the top.
+        assert_eq!(
+            segment_at(center + egui::vec2(0.0, -200.0), center, 3),
+            Some(0)
+        );
+        assert_eq!(
+            segment_at(center + egui::vec2(0.0, -200.0), center, 6),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn the_texts_of_a_segment_fit_inside_it() {
+        let ctx = egui::Context::default();
+        let center = egui::pos2(280.0, 280.0);
+        let gap = SEGMENT_GAP / (INNER_RADIUS + OUTER_RADIUS);
+        let middle = (INNER_RADIUS + OUTER_RADIUS) * 0.5;
+        // Text, caption, font size and the number of segments.
+        let cases: [(&str, Option<&str>, f32, usize); 5] = [
+            ("2×", Some("15360 × 8640"), 24.0, 2),
+            ("4×", Some("too large"), 24.0, 2),
+            ("1 min", None, 19.0, 6),
+            ("10 s", None, 19.0, 6),
+            ("UPSCALE", None, 19.0, 7),
+        ];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for (text, caption, size, count) in cases {
+                let (text_y, caption_y) = text_offsets(size, caption.is_some());
+                let lines = [
+                    (Some(text), text_y, size),
+                    (caption, caption_y, CAPTION_SIZE),
+                ];
+                for index in 0..count {
+                    let (start, end) = segment_angles(index, count, gap);
+                    let spot = center + egui::Vec2::angled((start + end) * 0.5) * middle;
+                    for (line, y, size) in lines {
+                        let Some(line) = line else { continue };
+                        let width = ctx.fonts(|fonts| {
+                            let font = egui::FontId::proportional(size);
+                            fonts.layout_no_wrap(line.into(), font, TEXT).size().x
+                        });
+                        let (half_width, half_height) = (width * 0.5, size * 0.5);
+                        for (x, up) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                            let corner = spot + egui::vec2(x * half_width, y + up * half_height);
+                            let distance = (corner - center).length();
+                            assert!(
+                                (INNER_RADIUS..=OUTER_RADIUS).contains(&distance),
+                                "{line} at {count}"
+                            );
+                            let angle = ((corner - center).angle() - start)
+                                .rem_euclid(std::f32::consts::TAU);
+                            assert!(angle <= end - start, "{line} at {count}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn sector_outline_mirrors_into_a_strip() {
         let center = egui::pos2(0.0, 0.0);
-        for count in 1..=6 {
+        for count in 1..=8 {
             let (start, end) = segment_angles(0, count, 0.03);
             let outline =
                 rounded_sector_outline(center, INNER_RADIUS, OUTER_RADIUS, start, end, 14.0);
@@ -470,6 +560,51 @@ mod tests {
                     .normalized()
                     .dot(inner.to_vec2().normalized());
                 assert!(turn > 0.99, "{turn}");
+            }
+        }
+    }
+
+    #[test]
+    fn sector_outline_has_no_dents() {
+        let center = egui::pos2(0.0, 0.0);
+        let gap = SEGMENT_GAP / (INNER_RADIUS + OUTER_RADIUS);
+        for count in 1..=8 {
+            let (start, end) = segment_angles(0, count, gap);
+            let outline = rounded_sector_outline(
+                center,
+                INNER_RADIUS,
+                OUTER_RADIUS,
+                start,
+                end,
+                SEGMENT_RADIUS,
+            );
+            for point in &outline {
+                let distance = point.distance(center);
+                assert!(distance >= INNER_RADIUS - 0.01, "{distance} at {count}");
+                assert!(distance <= OUTER_RADIUS + 0.01, "{distance} at {count}");
+            }
+            // Signed turn at each point, without the zero-length edges.
+            let len = outline.len();
+            let mut turns = Vec::new();
+            for index in 0..len {
+                let before = outline[index] - outline[(index + len - 1) % len];
+                let after = outline[(index + 1) % len] - outline[index];
+                if before.length() < 1e-4 || after.length() < 1e-4 {
+                    continue;
+                }
+                let turn = before.x * after.y - before.y * after.x;
+                turns.push((index, turn.atan2(before.dot(after))));
+            }
+            for (index, turn) in &turns {
+                assert!(turn.abs() <= 0.2, "turn {turn} at {index} of {count}");
+            }
+            // The outer half is convex, so it never turns the other way.
+            let sign = turns[len / 4].1.signum();
+            for (index, turn) in turns
+                .iter()
+                .filter(|(index, _)| (1..len / 2 - 1).contains(index))
+            {
+                assert!(turn * sign >= -1e-3, "turn {turn} at {index} of {count}");
             }
         }
     }

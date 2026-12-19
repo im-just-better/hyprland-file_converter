@@ -22,8 +22,8 @@ Wayfire, river and, with one extra step, GNOME and COSMIC.
 - Opens right at the mouse cursor on Hyprland, Sway, KDE Plasma, niri, labwc and
   Wayfire
 - Clean light wheel: white backdrop, grey rounded segments and a charcoal hover
-- GIF length chooser (3–60 seconds) and live progress in the wheel center; **Esc**
-  cancels a conversion
+- GIF length menu on the ring (3 seconds to 1 minute) and live progress in the
+  wheel center; **Esc** cancels a conversion
 - Image, audio, video and 3D-model conversion
 - Lightweight background daemon and optional login autostart, so wheels open
   instantly

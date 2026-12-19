@@ -27,8 +27,8 @@ system tray, and its only UI is the radial wheel.
   MP3, MP4 (up to 1080p) or MP4 720p with `yt-dlp`
 - **File drops on the wheel**: dropping a file onto the link wheel switches it to
   the format ring for that file
-- **GIF length chooser**: picking GIF for a video asks for a 3–60 second clip
-  before converting
+- **GIF length menu**: picking GIF for a video turns the ring into the clip
+  lengths (3 seconds to 1 minute) before converting
 - **Upscaling**: the last segment for pictures and videos makes them 2× or 4×
   larger with a neural network on the graphics card (Vulkan), and the job can go
   on in the background with a desktop notification
@@ -91,11 +91,11 @@ wheel appears. The selected file's name is in the
 center, and the target formats are arranged in a ring. Click a format to
 convert immediately; the wheel closes when the file is saved.
 
-Clicking **GIF** for a video opens a small length chooser in the center (3, 5,
-10, 15, 30 or 60 seconds) before the conversion starts. Press **Esc** to go back
-to the ring without converting. During a conversion **Esc** cancels it and removes
-the unfinished file. Long conversions show a progress bar in the
-center; short ones switch straight to the saved file name.
+Clicking **GIF** for a video turns the ring into the clip lengths (3, 5, 10, 15,
+30 seconds or 1 minute) before the conversion starts. Click the center or press
+**Esc** to go back to the formats without converting. During a conversion
+**Esc** cancels it and removes the unfinished file. Long conversions show a
+progress bar in the center; short ones switch straight to the saved file name.
 
 <p align="center">
   <img src="assets/wheel-gif.png" alt="Choosing the GIF length" width="320">

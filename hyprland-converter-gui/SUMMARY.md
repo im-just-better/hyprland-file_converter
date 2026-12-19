@@ -31,10 +31,10 @@ It ships as a self-contained AppImage.
    - Only valid target formats for the input kind
    - Safe output naming (`_converted` suffix, never overwrites existing files,
      also not when two wheels convert at the same time)
-   - GIF length chooser for video → GIF
-   - **UPSCALE** segment for pictures and videos: a 2× / 4× chooser with the
-     resulting sizes, progress with the time left, and a button that lets the
-     job go on in the background (notification with progress and *Cancel*)
+   - GIF length menu for video → GIF: the ring itself becomes the six lengths
+   - **UPSCALE** segment for pictures and videos: the ring becomes a 2× (left) and
+     a 4× (right) half with the resulting sizes, progress with the time left,
+     and a button that lets the job go on in the background (notification with progress and *Cancel*)
    - Live ffmpeg progress in the center
    - `Esc` closes the wheel and cancels a running conversion at once, also what
      ffmpeg or yt-dlp started; no output file is left, not even for pictures

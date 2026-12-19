@@ -212,9 +212,12 @@ struct WheelApp {
     labels: Vec<String>,
     status: Status,
     options: ConvertOptions,
-    /// A chooser takes the center, and the ring rests.
-    chooser: Option<Chooser>,
-    /// How large the picture or video is, which the upscale chooser shows.
+    /// An option menu replaces the formats on the ring.
+    menu: Option<Menu>,
+    /// When the menu opened or was left. Clicks right after it are ignored: the
+    /// options appear under the mouse, which may be in the middle of a double click.
+    menu_changed: Option<Instant>,
+    /// How large the picture or video is, which the upscale menu shows.
     size: Size,
     /// The window was closed with the button that lets the job go on.
     background: bool,
@@ -223,10 +226,48 @@ struct WheelApp {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Chooser {
+enum Menu {
     GifLength,
     Upscale,
 }
+
+impl Menu {
+    fn title(self) -> &'static str {
+        match self {
+            Self::GifLength => "GIF length",
+            Self::Upscale => "Upscale to",
+        }
+    }
+
+    /// The two upscale options are large, the six lengths are like the formats.
+    fn font_size(self) -> f32 {
+        match self {
+            Self::GifLength => 19.0,
+            Self::Upscale => 24.0,
+        }
+    }
+}
+
+/// One option of a menu on the ring.
+struct Choice {
+    text: String,
+    caption: Option<String>,
+    /// An option that is dimmed cannot be picked.
+    enabled: bool,
+}
+
+impl Choice {
+    fn segment(&self) -> Segment<'_> {
+        Segment {
+            text: &self.text,
+            caption: self.caption.as_deref(),
+            enabled: self.enabled,
+        }
+    }
+}
+
+/// How long clicks are ignored after the menu changed.
+const MENU_SETTLE: Duration = Duration::from_millis(300);
 
 /// The size of the source, which takes a moment to find out for a video.
 enum Size {
@@ -260,7 +301,8 @@ impl WheelApp {
             kind,
             status: Status::Idle,
             options: ConvertOptions::default(),
-            chooser: None,
+            menu: None,
+            menu_changed: None,
             size: Size::Unknown,
             background: false,
             last_was_upscale: false,
@@ -268,7 +310,7 @@ impl WheelApp {
     }
 
     fn start_conversion(&mut self, ctx: &egui::Context, ext: &'static str) {
-        self.chooser = None;
+        self.menu = None;
         self.last_was_upscale = false;
         let input = self.input.clone();
         let options = self.options;
@@ -282,7 +324,7 @@ impl WheelApp {
     }
 
     fn start_upscale(&mut self, ctx: &egui::Context, scale: Scale) {
-        self.chooser = None;
+        self.menu = None;
         self.last_was_upscale = true;
         let input = self.input.clone();
         self.status = Status::launch(ctx, "upscale", Some(scale), move |job| {
@@ -295,7 +337,7 @@ impl WheelApp {
         });
     }
 
-    /// Finds out how large the source is, for the sizes that the chooser shows.
+    /// Finds out how large the source is, for the sizes that the menu shows.
     fn ask_size(&mut self, ctx: &egui::Context) {
         if !matches!(self.size, Size::Unknown) {
             return;
@@ -326,13 +368,25 @@ impl WheelApp {
         }
     }
 
-    /// The pills of the chooser that is open.
-    fn choices(&self, center: egui::Pos2) -> Vec<Choice> {
-        match self.chooser {
-            Some(Chooser::GifLength) => gif_choices(center),
-            Some(Chooser::Upscale) => upscale_choices(center, &self.input, self.known_size()),
-            None => Vec::new(),
+    /// The options of a menu.
+    fn choices(&self, menu: Menu) -> Vec<Choice> {
+        match menu {
+            Menu::GifLength => gif_choices(),
+            Menu::Upscale => upscale_choices(&self.input, self.known_size()),
         }
+    }
+
+    fn open_menu(&mut self, ctx: &egui::Context, menu: Menu) {
+        self.menu = Some(menu);
+        self.menu_changed = Some(Instant::now());
+        // The new ring is hovered at the pointer, which has not moved.
+        ctx.request_repaint();
+    }
+
+    fn leave_menu(&mut self, ctx: &egui::Context) {
+        self.menu = None;
+        self.menu_changed = Some(Instant::now());
+        ctx.request_repaint();
     }
 
     fn paint(&mut self, ctx: &egui::Context) {
@@ -340,20 +394,41 @@ impl WheelApp {
         let painter = ctx.layer_painter(egui::LayerId::background());
         let (pointer, clicked) =
             ctx.input(|input| (input.pointer.hover_pos(), input.pointer.primary_clicked()));
-        // The ring rests while a chooser is open or a job runs.
-        let interactive = self.status.is_ready() && self.chooser.is_none();
+        // Not remembered: a click that is ignored is gone.
+        let clicked = clicked
+            && self
+                .menu_changed
+                .is_none_or(|at| at.elapsed() >= MENU_SETTLE);
+        // The ring rests while a job runs.
+        let interactive = self.status.is_ready();
+        let choices = self.menu.map(|menu| self.choices(menu));
+        let count = choices.as_ref().map_or(self.labels.len(), Vec::len);
         let hovered = pointer
             .filter(|_| interactive)
-            .and_then(|pos| segment_at(pos, center, self.labels.len()));
+            .and_then(|pos| segment_at(pos, center, count))
+            .filter(|index| {
+                choices
+                    .as_ref()
+                    .is_none_or(|choices| choices[*index].enabled)
+            });
 
         paint_backing(&painter, center);
-        paint_segments(
-            &painter,
-            center,
-            self.labels.iter().map(String::as_str),
-            hovered,
-            19.0,
-        );
+        match (&choices, self.menu) {
+            (Some(choices), Some(menu)) => paint_segments(
+                &painter,
+                center,
+                choices.iter().map(Choice::segment),
+                hovered,
+                menu.font_size(),
+            ),
+            _ => paint_segments(
+                &painter,
+                center,
+                self.labels.iter().map(|text| Segment::plain(text)),
+                hovered,
+                19.0,
+            ),
+        }
         paint_center(&painter, center);
         if self.can_go_on_in_background() {
             // Room for the button: the name alone, higher up.
@@ -363,22 +438,28 @@ impl WheelApp {
             label(&painter, center, -10.0, 11.0, MUTED, &self.details);
         }
 
-        if let Some(chooser) = self.chooser {
-            let choices = self.choices(center);
-            let at = pointer.and_then(|pos| choice_at(&choices, pos));
-            let (title, hint) = match chooser {
-                Chooser::GifLength => (("GIF length", 11.0), ("Esc to go back", 99.0)),
-                Chooser::Upscale => (("Upscale to", 11.0), ("Esc to go back", 99.0)),
-            };
-            paint_choices(&painter, center, title, &choices, at, hint);
-            if clicked && let Some(index) = at {
-                match chooser {
-                    Chooser::GifLength => {
-                        self.options.gif_seconds = GIF_LENGTHS[index];
-                        self.start_conversion(ctx, "gif");
-                    }
-                    Chooser::Upscale => self.start_upscale(ctx, UPSCALES[index]),
+        let on_center = pointer.is_some_and(|pos| center.distance(pos) < CENTER_RADIUS);
+        if let Some(menu) = self.menu {
+            center_label(&painter, center, 24.0, 13.0, FAINT, menu.title());
+            center_label(
+                &painter,
+                center,
+                52.0,
+                10.5,
+                FAINT,
+                "Click here or Esc to go back",
+            );
+            if !clicked {
+                return;
+            }
+            match (menu, hovered) {
+                (Menu::GifLength, Some(index)) => {
+                    self.options.gif_seconds = GIF_LENGTHS[index];
+                    self.start_conversion(ctx, "gif");
                 }
+                (Menu::Upscale, Some(index)) => self.start_upscale(ctx, UPSCALES[index]),
+                (_, None) if on_center => self.leave_menu(ctx),
+                _ => {}
             }
             return;
         }
@@ -400,19 +481,15 @@ impl WheelApp {
         if let Some(index) = hovered {
             if let Some(ext) = self.formats.get(index).copied() {
                 if needs_gif_length(self.kind, ext) {
-                    self.chooser = Some(Chooser::GifLength);
-                    ctx.request_repaint();
+                    self.open_menu(ctx, Menu::GifLength);
                 } else {
                     self.start_conversion(ctx, ext);
                 }
             } else {
                 self.ask_size(ctx);
-                self.chooser = Some(Chooser::Upscale);
-                ctx.request_repaint();
+                self.open_menu(ctx, Menu::Upscale);
             }
-        } else if !self.status.is_running()
-            && pointer.is_some_and(|pos| center.distance(pos) < CENTER_RADIUS)
-        {
+        } else if !self.status.is_running() && on_center {
             close(ctx);
         }
     }
@@ -493,8 +570,10 @@ impl App for WheelApp {
         self.status.poll();
         self.poll_size();
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            // Back out of a chooser before closing.
-            if self.chooser.take().is_none() {
+            // Back out of a menu before closing.
+            if self.menu.is_some() {
+                self.leave_menu(ctx);
+            } else {
                 close(ctx);
                 return;
             }
@@ -572,46 +651,28 @@ fn wheel_formats(input: &Path, kind: Kind) -> Vec<&'static str> {
         .collect()
 }
 
-/// The six GIF lengths as pills.
-fn gif_choices(center: egui::Pos2) -> Vec<Choice> {
-    gif_choice_rects(center)
-        .into_iter()
-        .map(|(seconds, rect)| Choice {
-            rect,
-            text: format!("{seconds}s"),
+/// The six GIF lengths.
+fn gif_choices() -> Vec<Choice> {
+    GIF_LENGTHS
+        .iter()
+        .map(|&seconds| Choice {
+            text: if seconds >= 60 {
+                format!("{} min", seconds / 60)
+            } else {
+                format!("{seconds} s")
+            },
             caption: None,
             enabled: true,
         })
         .collect()
 }
 
-/// The pill under the pointer that may be picked.
-fn choice_at(choices: &[Choice], pointer: egui::Pos2) -> Option<usize> {
-    choices
-        .iter()
-        .position(|choice| choice.enabled && choice.rect.contains(pointer))
-}
-
-/// Where the two upscale pills are: side by side in the middle of the disc.
-fn upscale_choice_rects(center: egui::Pos2) -> [egui::Rect; 2] {
-    const WIDTH: f32 = 84.0;
-    const HEIGHT: f32 = 32.0;
-    const GAP: f32 = 12.0;
-    let left = -(2.0 * WIDTH + GAP) / 2.0;
-    std::array::from_fn(|index| {
-        let x = left + index as f32 * (WIDTH + GAP);
-        egui::Rect::from_min_size(center + egui::vec2(x, 26.0), egui::vec2(WIDTH, HEIGHT))
-    })
-}
-
-/// The pills for 2× and 4×, each with the size that it makes, once known, or
-/// dimmed and marked when the result would be too large.
-fn upscale_choices(center: egui::Pos2, input: &Path, size: Option<(u32, u32)>) -> Vec<Choice> {
-    let rects = upscale_choice_rects(center);
+/// 2× and 4×, each with the size that it makes, once known, or dimmed and
+/// marked when the result would be too large.
+fn upscale_choices(input: &Path, size: Option<(u32, u32)>) -> Vec<Choice> {
     UPSCALES
         .iter()
-        .zip(rects)
-        .map(|(scale, rect)| {
+        .map(|scale| {
             let verdict = size.map(|size| upscale_limit(input, size, *scale));
             let too_large = matches!(verdict, Some(Err(_)));
             let factor = scale.factor() as u32;
@@ -621,7 +682,6 @@ fn upscale_choices(center: egui::Pos2, input: &Path, size: Option<(u32, u32)>) -
                 None => None,
             };
             Choice {
-                rect,
                 text: scale_text(*scale),
                 caption,
                 enabled: !too_large,
@@ -659,30 +719,6 @@ fn paint_background_pill(painter: &egui::Painter, center: egui::Pos2, hovered: b
 /// GIF length matters only when clipping a video; image→GIF is a still image.
 fn needs_gif_length(kind: Kind, ext: &str) -> bool {
     kind == Kind::Video && ext.eq_ignore_ascii_case("gif")
-}
-
-/// Positions the six GIF-length pills in two rows inside the center disc.
-fn gif_choice_rects(center: egui::Pos2) -> [(u32, egui::Rect); GIF_LENGTHS.len()] {
-    const COLUMNS: usize = 3;
-    const WIDTH: f32 = 58.0;
-    const HEIGHT: f32 = 24.0;
-    const GAP_X: f32 = 7.0;
-    const GAP_Y: f32 = 6.0;
-    let total_width = COLUMNS as f32 * WIDTH + (COLUMNS as f32 - 1.0) * GAP_X;
-    let start_x = center.x - total_width / 2.0;
-    let start_y = center.y + 27.0;
-    std::array::from_fn(|index| {
-        let column = index % COLUMNS;
-        let row = index / COLUMNS;
-        let min = egui::pos2(
-            start_x + column as f32 * (WIDTH + GAP_X),
-            start_y + row as f32 * (HEIGHT + GAP_Y),
-        );
-        (
-            GIF_LENGTHS[index],
-            egui::Rect::from_min_size(min, egui::vec2(WIDTH, HEIGHT)),
-        )
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -808,7 +844,9 @@ impl LinkWheelApp {
         let hovered = pointer
             .filter(|_| self.status.is_ready())
             .and_then(|pos| segment_at(pos, center, LINK_ACTIONS.len()));
-        let labels = LINK_ACTIONS.iter().map(|action| action.label());
+        let labels = LINK_ACTIONS
+            .iter()
+            .map(|action| Segment::plain(action.label()));
         paint_segments(&painter, center, labels, hovered, 17.0);
         if clicked && let Some(index) = hovered {
             self.start_download(ctx, LINK_ACTIONS[index]);
@@ -920,39 +958,6 @@ mod tests {
         assert!(needs_gif_length(Kind::Video, "GIF"));
         assert!(!needs_gif_length(Kind::Image, "gif"));
         assert!(!needs_gif_length(Kind::Video, "mp4"));
-    }
-
-    #[test]
-    fn gif_length_pills_fit_inside_the_center_disc() {
-        let center = egui::pos2(280.0, 280.0);
-        let choices = gif_choice_rects(center);
-        assert_eq!(
-            choices
-                .iter()
-                .map(|(seconds, _)| *seconds)
-                .collect::<Vec<_>>(),
-            vec![3, 5, 10, 15, 30, 60]
-        );
-        for (_, pill) in choices {
-            for corner in [
-                pill.left_top(),
-                pill.right_top(),
-                pill.left_bottom(),
-                pill.right_bottom(),
-            ] {
-                assert!(corner.distance(center) < CENTER_RADIUS);
-            }
-        }
-    }
-
-    #[test]
-    fn gif_length_hit_testing_matches_pills() {
-        let center = egui::pos2(280.0, 280.0);
-        let choices = gif_choices(center);
-        for (index, choice) in choices.iter().enumerate() {
-            assert_eq!(choice_at(&choices, choice.rect.center()), Some(index));
-        }
-        assert_eq!(choice_at(&choices, center), None);
     }
 
     #[test]
@@ -1094,10 +1099,17 @@ mod tests {
     }
 
     #[test]
-    fn upscale_choices_show_sizes_and_dim_what_is_too_large() {
-        let center = egui::pos2(280.0, 280.0);
+    fn the_menus_have_their_options() {
+        let gif = gif_choices();
+        let texts: Vec<_> = gif.iter().map(|choice| choice.text.as_str()).collect();
+        assert_eq!(texts, ["3 s", "5 s", "10 s", "15 s", "30 s", "1 min"]);
+        assert!(
+            gif.iter()
+                .all(|choice| choice.enabled && choice.caption.is_none())
+        );
+
         let picture = Path::new("a.jpg");
-        let waiting = upscale_choices(center, picture, None);
+        let waiting = upscale_choices(picture, None);
         assert_eq!(waiting.len(), 2);
         assert!(
             waiting
@@ -1107,17 +1119,14 @@ mod tests {
         assert_eq!(waiting[0].text, "2×");
         assert_eq!(waiting[1].text, "4×");
 
-        let known = upscale_choices(center, picture, Some((1920, 1080)));
+        let known = upscale_choices(picture, Some((1920, 1080)));
         assert_eq!(known[0].caption.as_deref(), Some("3840 × 2160"));
         assert_eq!(known[1].caption.as_deref(), Some("7680 × 4320"));
 
         // 4x of this is over 65535 pixels for a JPEG, 2x is not.
-        let large = upscale_choices(center, picture, Some((20000, 100)));
+        let large = upscale_choices(picture, Some((20000, 100)));
         assert!(large[0].enabled && !large[1].enabled);
         assert_eq!(large[1].caption.as_deref(), Some("too large"));
-        // A pill that cannot be picked cannot be clicked either.
-        assert_eq!(choice_at(&large, large[1].rect.center()), None);
-        assert_eq!(choice_at(&large, large[0].rect.center()), Some(0));
     }
 
     /// The width that a text takes at a size.
@@ -1131,10 +1140,9 @@ mod tests {
     }
 
     #[test]
-    fn the_upscale_texts_fit_inside_the_center_disc() {
+    fn the_texts_of_the_center_disc_fit_inside_it() {
         let ctx = egui::Context::default();
         let center = egui::pos2(280.0, 280.0);
-        let mut checked = 0;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let inside = |at: egui::Pos2, text: &str, size: f32| {
                 let half = text_width(ctx, text, size) / 2.0;
@@ -1147,25 +1155,14 @@ mod tests {
                     assert!(corner.distance(center) < CENTER_RADIUS - 6.0, "{text}");
                 }
             };
-            // The chooser: pills, their captions and the lines around them.
-            let choices = upscale_choices(center, Path::new("a.mp4"), Some((7680, 4320)));
-            for choice in &choices {
-                for corner in [
-                    choice.rect.left_top(),
-                    choice.rect.right_top(),
-                    choice.rect.left_bottom(),
-                    choice.rect.right_bottom(),
-                ] {
-                    assert!(corner.distance(center) < CENTER_RADIUS);
-                }
-                inside(choice.rect.center(), &choice.text, 12.5);
-                let at = choice.rect.center_bottom() + egui::vec2(0.0, 13.0);
-                inside(at, "15360 × 8640", 10.5);
-                inside(at, "too large", 10.5);
-                checked += 3;
-            }
-            inside(center + egui::vec2(0.0, 11.0), "Upscale to", 13.0);
-            inside(center + egui::vec2(0.0, 99.0), "Esc to go back", 10.5);
+            // The menus.
+            inside(center + egui::vec2(0.0, 24.0), "Upscale to", 13.0);
+            inside(center + egui::vec2(0.0, 24.0), "GIF length", 13.0);
+            inside(
+                center + egui::vec2(0.0, 52.0),
+                "Click here or Esc to go back",
+                10.5,
+            );
             // The running view.
             inside(
                 center + egui::vec2(0.0, 23.0),
@@ -1193,9 +1190,184 @@ mod tests {
             let bar = center.y + UPSCALING_BAR_Y + 21.0 + 6.0;
             assert!(pill.top() > bar && pill.top() > center.y + UPSCALING_HINT_Y + 6.0);
             assert!(center.y + UPSCALING_BAR_Y > center.y + UPSCALING_TITLE_Y + 10.0);
-            assert!(choices[0].rect.right() < choices[1].rect.left());
         });
-        assert_eq!(checked, 6);
+    }
+
+    // ------------------------------------------------------------------
+    // The option menus on the ring, driven like the window does
+    // ------------------------------------------------------------------
+
+    const CENTER: egui::Pos2 = egui::pos2(WHEEL_SIZE / 2.0, WHEEL_SIZE / 2.0);
+
+    /// Runs one frame with these events and tells whether it asked to close.
+    fn frame(app: &mut WheelApp, ctx: &egui::Context, events: Vec<egui::Event>) -> bool {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::splat(WHEEL_SIZE),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| app.update(ctx));
+        output
+            .viewport_output
+            .values()
+            .flat_map(|viewport| &viewport.commands)
+            .any(|command| matches!(command, egui::ViewportCommand::Close))
+    }
+
+    fn click(app: &mut WheelApp, ctx: &egui::Context, pos: egui::Pos2) -> bool {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(
+            app,
+            ctx,
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+        )
+    }
+
+    fn escape(app: &mut WheelApp, ctx: &egui::Context) -> bool {
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Escape,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(app, ctx, vec![key(true), key(false)])
+    }
+
+    /// The middle of a segment of a ring with `count` segments.
+    fn spot(index: usize, count: usize) -> egui::Pos2 {
+        let (start, end) = segment_angles(index, count, 0.0);
+        CENTER + egui::Vec2::angled((start + end) * 0.5) * ((INNER_RADIUS + OUTER_RADIUS) * 0.5)
+    }
+
+    fn settle() {
+        std::thread::sleep(MENU_SETTLE + Duration::from_millis(40));
+    }
+
+    /// A wheel for a file in `dir`, with fonts ready.
+    fn open_wheel(dir: &Path, name: &str, kind: Kind) -> (WheelApp, egui::Context) {
+        let path = dir.join(name);
+        fs::write(&path, b"not really a file").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = WheelApp::new(path, kind);
+        frame(&mut app, &ctx, Vec::new());
+        (app, ctx)
+    }
+
+    /// The UPSCALE segment is last: the sixth of six for a picture.
+    fn open_upscale(app: &mut WheelApp, ctx: &egui::Context) {
+        assert!(!click(app, ctx, spot(5, 6)));
+        assert_eq!(app.menu, Some(Menu::Upscale));
+    }
+
+    #[test]
+    fn a_double_click_on_a_menu_opening_does_nothing_more() {
+        let dir = temp_dir("double-open");
+        let (mut app, ctx) = open_wheel(&dir, "photo.jpg", Kind::Image);
+        open_upscale(&mut app, &ctx);
+        // The second click lands on 2x, which is where the mouse is now.
+        let before = app.menu_changed;
+        assert!(!click(&mut app, &ctx, spot(5, 6)));
+        assert_eq!(app.menu, Some(Menu::Upscale));
+        assert!(app.status.is_ready());
+        assert_eq!(app.menu_changed, before);
+        // Later it is a real click, and nothing was remembered from the first.
+        settle();
+        assert!(!click(&mut app, &ctx, spot(5, 6)));
+        assert!(matches!(
+            app.status,
+            Status::Running {
+                upscale: Some(Scale::Two),
+                ..
+            }
+        ));
+        app.on_exit();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_double_click_in_the_center_goes_back_but_does_not_close() {
+        let dir = temp_dir("double-back");
+        let (mut app, ctx) = open_wheel(&dir, "photo.jpg", Kind::Image);
+        open_upscale(&mut app, &ctx);
+        settle();
+        assert!(!click(&mut app, &ctx, CENTER));
+        assert_eq!(app.menu, None);
+        // The second click of the double click.
+        assert!(!click(&mut app, &ctx, CENTER));
+        assert_eq!(app.menu, None);
+        settle();
+        assert!(click(&mut app, &ctx, CENTER));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_goes_back_from_a_menu_and_then_closes() {
+        let dir = temp_dir("escape");
+        let (mut app, ctx) = open_wheel(&dir, "clip.mp4", Kind::Video);
+        // GIF is the third format of a video, and UPSCALE the sixth.
+        assert!(!click(&mut app, &ctx, spot(2, 6)));
+        assert_eq!(app.menu, Some(Menu::GifLength));
+        assert!(!escape(&mut app, &ctx));
+        assert_eq!(app.menu, None);
+        assert!(escape(&mut app, &ctx));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_menu_option_starts_the_job_with_that_choice() {
+        let dir = temp_dir("pick");
+        let (mut app, ctx) = open_wheel(&dir, "photo.jpg", Kind::Image);
+        open_upscale(&mut app, &ctx);
+        settle();
+        // 2x is the left half, 4x the right one.
+        assert!(!click(&mut app, &ctx, CENTER + egui::vec2(200.0, 0.0)));
+        assert!(matches!(
+            app.status,
+            Status::Running {
+                upscale: Some(Scale::Four),
+                ..
+            }
+        ));
+        assert_eq!(app.menu, None);
+        app.on_exit();
+
+        let (mut app, ctx) = open_wheel(&dir, "clip.mp4", Kind::Video);
+        assert!(!click(&mut app, &ctx, spot(2, 6)));
+        settle();
+        assert!(!click(&mut app, &ctx, spot(3, 6)));
+        assert_eq!(app.options.gif_seconds, 15);
+        assert!(matches!(
+            app.status,
+            Status::Running {
+                label: "gif",
+                upscale: None,
+                ..
+            }
+        ));
+        assert_eq!(app.menu, None);
+        app.on_exit();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_option_that_is_too_large_cannot_be_clicked() {
+        let dir = temp_dir("too-large");
+        let (mut app, ctx) = open_wheel(&dir, "photo.jpg", Kind::Image);
+        app.size = Size::Known(Some((20000, 100)));
+        open_upscale(&mut app, &ctx);
+        settle();
+        assert!(!click(&mut app, &ctx, CENTER + egui::vec2(200.0, 0.0)));
+        assert_eq!(app.menu, Some(Menu::Upscale));
+        assert!(app.status.is_ready());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1363,7 +1535,8 @@ mod tests {
             let _ = fs::write(&path, vec![0; 458_138]);
             WheelApp::new(path, kind)
         };
-        let upscale_pill = |app: &WheelApp, scale: usize| app.choices(center)[scale].rect.center();
+        // The middle of the left and the right half.
+        let half = |right: bool| at(if right { 200.0 } else { -200.0 }, 0.0);
 
         // The ring, with the new segment last, and hovered.
         let mut image = file("photo.jpg", Kind::Image);
@@ -1380,26 +1553,25 @@ mod tests {
         let on_upscale = center + egui::Vec2::angled(angle) * 200.0;
         render(&mut video, Some(on_upscale), &dir.join("ring-video-7.png"));
 
-        // The chooser, waiting for the size, with sizes, and with a 4x that is too large.
+        // The upscale menu, waiting for the size, with sizes, and with a 4x that is too large.
         let mut photo = file("photo.jpg", Kind::Image);
-        photo.chooser = Some(Chooser::Upscale);
-        render(&mut photo, None, &dir.join("chooser-waiting.png"));
+        photo.menu = Some(Menu::Upscale);
+        render(&mut photo, None, &dir.join("menu-waiting.png"));
         photo.size = Size::Known(Some((1920, 1080)));
-        let hover = upscale_pill(&photo, 0);
-        render(&mut photo, Some(hover), &dir.join("chooser-sizes.png"));
-        let hover = upscale_pill(&photo, 1);
-        render(&mut photo, Some(hover), &dir.join("chooser-sizes-4x.png"));
+        render(&mut photo, half(false), &dir.join("menu-sizes-2x.png"));
+        render(&mut photo, half(true), &dir.join("menu-sizes-4x.png"));
         photo.size = Size::Known(Some((20000, 100)));
-        let hover = upscale_pill(&photo, 1);
-        render(&mut photo, Some(hover), &dir.join("chooser-too-large.png"));
-        let mut clip = file("clip.mp4", Kind::Video);
-        clip.chooser = Some(Chooser::Upscale);
-        clip.size = Size::Known(Some((3840, 2160)));
-        let hover = upscale_pill(&clip, 0);
-        render(&mut clip, Some(hover), &dir.join("chooser-video-8k.png"));
+        render(&mut photo, half(true), &dir.join("menu-too-large.png"));
+        render(&mut photo, half(false), &dir.join("menu-too-large-2x.png"));
         let mut gif = file("clip.mp4", Kind::Video);
-        gif.chooser = Some(Chooser::GifLength);
-        render(&mut gif, at(0.0, 40.0), &dir.join("chooser-gif.png"));
+        gif.menu = Some(Menu::GifLength);
+        // The fourth length, hovered.
+        render(&mut gif, Some(spot(3, 6)), &dir.join("menu-gif.png"));
+        // As in the documentation.
+        let mut holiday = file("holiday.mp4", Kind::Video);
+        holiday.details = "Video · 83.6 MB".into();
+        holiday.menu = Some(Menu::GifLength);
+        render(&mut holiday, Some(spot(1, 6)), &dir.join("doc-gif.png"));
 
         // Running, with the time left and the button; saved; failed.
         let ctx = egui::Context::default();
