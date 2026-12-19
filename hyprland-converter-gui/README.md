@@ -29,6 +29,9 @@ system tray, and its only UI is the radial wheel.
   the format ring for that file
 - **GIF length chooser**: picking GIF for a video asks for a 3–60 second clip
   before converting
+- **Upscaling**: the last segment for pictures and videos makes them 2× or 4×
+  larger with a neural network on the graphics card (Vulkan), and the job can go
+  on in the background with a desktop notification
 - **Live progress**: the wheel center shows a progress bar for conversions and
   downloads; **Esc** cancels a conversion and removes the unfinished file
 - **Clean light theme**: a white backdrop with layered grey surfaces, smoothly
@@ -42,7 +45,7 @@ system tray, and its only UI is the radial wheel.
   optional installer, and keeps the wheels opening instantly
 - Accepts a file path on the command line, so it also works as a file manager custom
   action (`%F`)
-- Ships as a single 6 MB **AppImage**
+- Ships as a single **AppImage** of about 18 MB, with the upscaling engine inside
 
 ## Supported desktops
 
@@ -97,6 +100,7 @@ center; short ones switch straight to the saved file name.
 <p align="center">
   <img src="assets/wheel-gif.png" alt="Choosing the GIF length" width="320">
   <img src="assets/wheel-progress.png" alt="A running conversion" width="320">
+  <img src="assets/wheel-upscale.png" alt="Choosing how much larger" width="320">
 </p>
 
 Under the hood the gesture asks the focused file manager to copy its selection,

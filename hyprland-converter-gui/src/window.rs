@@ -175,8 +175,13 @@ pub fn run<A: App>(
         });
     }
 
-    // Cancelling a conversion may take a moment; do not leave a frozen window.
+    // Cancelling a conversion may take a moment, and a job that goes on in the
+    // background takes as long as it takes: the window must be gone by then,
+    // not only hidden, so it is destroyed. winit does not send that right away:
+    // on X11 hiding it first does, on Wayland the end of the event loop.
     painter.window.set_visible(false);
+    drop(painter);
+    drop(event_loop);
     app.on_exit();
     result
 }

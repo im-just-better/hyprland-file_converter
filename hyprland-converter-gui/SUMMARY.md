@@ -32,6 +32,9 @@ It ships as a self-contained AppImage.
    - Safe output naming (`_converted` suffix, never overwrites existing files,
      also not when two wheels convert at the same time)
    - GIF length chooser for video → GIF
+   - **UPSCALE** segment for pictures and videos: a 2× / 4× chooser with the
+     resulting sizes, progress with the time left, and a button that lets the
+     job go on in the background (notification with progress and *Cancel*)
    - Live ffmpeg progress in the center
    - `Esc` closes the wheel and cancels a running conversion at once, also what
      ffmpeg or yt-dlp started; no output file is left, not even for pictures
@@ -71,6 +74,9 @@ It ships as a self-contained AppImage.
 - `gif`, `color_quant`, `rayon`: GIF encoding on all cores
 - `ksni` 0.3: KDE/freedesktop StatusNotifier tray icon (blocking API,
   `async-io` runtime)
+- `libloading`: loads the upscaling engine, ncnn, at run time
+- `ncnn` (bundled in the AppImage, loaded when first needed, Vulkan): runs the
+  upscaling networks; the two models are embedded in the program
 - `anyhow`: error reporting
 - `gltf`, `serde_json`: glTF/GLB loading and writing
 - `ffmpeg` (system binary): audio and video conversion
@@ -95,7 +101,46 @@ It ships as a self-contained AppImage.
 | `window.rs`, `raster.rs` | the window, and drawing it on the CPU |
 | `picker.rs` | the *Convert a file…* dialog |
 | `convert.rs`, `gif.rs`, `mesh.rs`, `obj.rs`, `ply.rs`, `stl.rs`, `youtube.rs` | conversions and downloads |
-| `job.rs` | running ffmpeg and yt-dlp: progress, errors, cancelling |
+| `job.rs` | running ffmpeg and yt-dlp: progress, errors, cancelling, several programs at once |
+| `ncnn.rs` | the thin wrapper around the ncnn library: graphics instance, network, one run |
+| `upscale.rs` | tiles, borders, number formats, recovery from a lost graphics card, changed areas |
+| `upscale_image.rs` | upscaling picture files and GIF animations |
+| `upscale_video.rs` | upscaling video: decoder, workers, encoder |
+| `notify.rs` | desktop notifications, also for a job without a window |
+
+### Upscaling
+
+- **Engine.** Two small SRVGGNetCompact networks (CC-BY-4.0, in
+  `assets/models/`, see its README): `2xNomosUni_compact_multijpg` for 2× and
+  `4xLSDIRCompactC3` for 4×. They are a few megabytes each and fast enough for
+  video; other models of the same families were compared while developing, and
+  larger ones are slower. ncnn runs them on any Vulkan
+  card; it is loaded with `dlopen` (`ncnn.rs`), so the program starts and converts
+  without it, and the AppImage carries it in `usr/lib`.
+- **Tiles.** A picture is cut into near-equal tiles of at most 1920 × 1088 pixels
+  (512 × 512 on an integrated card or the processor), also limited so that the
+  tiles in flight use at most half of the graphics memory. Each tile gets `PAD` = 14 pixels of real neighbours, or
+  `EDGE` = 6 where it only repeats the edge of the picture, which is cut off again.
+  A tile that fails is tried in quarters down to 64 pixels.
+- **One run at a time.** Two runs on the card at once made the graphics driver
+  fail now and then; the second thread only prepares the next tile. It costs
+  10 to 15% of the speed.
+- **A lost card** (suspend, driver reset): when even the smallest tile fails, the
+  network and the graphics instance are destroyed and loaded again after a pause
+  of 1, 3 and 10 seconds, at most three times without a tile that worked. After
+  that a picture is done on the processor, and a video fails with an error.
+- **Color.** 8 and 16 bit samples; alpha is made larger as a gray picture after
+  the hidden color of transparent pixels was spread to its neighbours; GIFs keep
+  the palette of the original frames and dither each frame as soon as it is made.
+- **Video.** ffmpeg decodes to PPM (colors converted to RGB with the right
+  matrix, at a steady rate), two workers enlarge the frames, a writer puts them
+  in order and a second ffmpeg encodes, copying sound, subtitles and chapters
+  from the source. Only the rectangle of a frame that differs from the one before
+  is made again. Nothing goes through a file, the queues are short, and the
+  memory stays flat.
+- **Background.** The window is destroyed, the process waits for the job and
+  updates one notification (at most every 2 seconds) that has a *Cancel*
+  action; SIGTERM or SIGHUP cancel the job so its file is removed.
 
 ### Desktop backends
 
@@ -252,7 +297,10 @@ The AppImage build script caches `appimagetool` in `.appimage-tools/`.
 
 ## Tests
 
-`cargo test` covers file type detection, image conversion (every pixel type to
+`cargo test` covers upscaling (sizes, formats, 16 bits, transparency, GIFs, seams
+between tiles, a lost card, video with sound, subtitles, HDR and rotation,
+cancelling), the notifications against a private bus with a fake service, the
+texts and buttons of the wheel, and file type detection, image conversion (every pixel type to
 every format, transparency, camera rotation), unusual videos and songs, 3D round-trips (OBJ → OBJ/STL/PLY/GLB), video → GIF, video → audio,
 URI-list parsing, wheel format/output naming, YouTube URL normalization,
 yt-dlp progress parsing, link action definitions, wheel hit-testing, Alt gesture

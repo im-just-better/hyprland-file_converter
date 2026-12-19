@@ -12,20 +12,20 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 
-type Rgb = [u8; 3];
+pub type Rgb = [u8; 3];
 
 /// Pixels to choose the colors from. More take longer without looking better.
 const SAMPLES: usize = 300_000;
 /// Colors are looked up by the upper bits of each channel.
 const BITS: u32 = 6;
 /// The index for transparent pixels, next to 255 colors.
-const TRANSPARENT: u8 = 255;
+pub const TRANSPARENT: u8 = 255;
 /// Pixels with less alpha are transparent, the others solid. Soft shadows would
 /// turn into dark blobs if the faintest pixel counted.
-const HALF: u8 = 128;
+pub const HALF: u8 = 128;
 
 /// The colors of a file and the closest one to any other color.
-struct Palette {
+pub struct Palette {
     colors: Vec<Rgb>,
     nearest: Vec<u8>,
 }
@@ -33,7 +33,7 @@ struct Palette {
 impl Palette {
     /// Chooses 255 colors. `pixel` returns one of `count` pixels, or `None` for
     /// a transparent one.
-    fn choose(count: usize, pixel: impl Fn(usize) -> Option<Rgb>) -> Self {
+    pub fn choose(count: usize, pixel: impl Fn(usize) -> Option<Rgb>) -> Self {
         // Multiplying by the golden ratio scatters the samples evenly.
         let scattered = |n: usize| {
             let hash = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -67,13 +67,13 @@ impl Palette {
         Self { colors, nearest }
     }
 
-    fn index(&self, color: Rgb) -> u8 {
+    pub fn index(&self, color: Rgb) -> u8 {
         let [r, g, b] = color.map(|value| usize::from(value >> (8 - BITS)));
         self.nearest[r << (2 * BITS) | g << BITS | b]
     }
 
     /// As stored in the file, with room for the transparent index.
-    fn bytes(&self) -> Vec<u8> {
+    pub fn bytes(&self) -> Vec<u8> {
         let mut bytes = self.colors.as_flattened().to_vec();
         bytes.resize(256 * 3, 0);
         bytes
@@ -195,7 +195,7 @@ pub fn write_clip(
 
 /// Picks the colors of a frame. A fixed pattern hides the steps between them,
 /// and keeps still areas still.
-fn dither(frame: &[u8], width: usize, palette: &Palette) -> Vec<u8> {
+pub fn dither(frame: &[u8], width: usize, palette: &Palette) -> Vec<u8> {
     let pattern: [[i16; 8]; 8] = std::array::from_fn(|y| {
         std::array::from_fn(|x| {
             // The 8 × 8 Bayer matrix, reduced to -4..4.
@@ -223,7 +223,7 @@ fn dither(frame: &[u8], width: usize, palette: &Palette) -> Vec<u8> {
 }
 
 /// The smallest frame that turns one picture into the next.
-fn changes(previous: Option<&[u8]>, picture: &[u8], width: usize) -> Frame<'static> {
+pub fn changes(previous: Option<&[u8]>, picture: &[u8], width: usize) -> Frame<'static> {
     let Some(previous) = previous else {
         return Frame {
             width: width as u16,

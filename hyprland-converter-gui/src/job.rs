@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::process::CommandExt;
-use std::process::{ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -17,9 +17,10 @@ use nix::unistd::Pid;
 pub struct Job {
     thousandths: AtomicU32,
     cancelled: AtomicBool,
-    /// The running program, which leads its own process group. Set only while
-    /// the program has not been reaped, so the pid cannot belong to another.
-    child: Mutex<Option<Pid>>,
+    /// The running programs, which lead their own process groups. A pid is
+    /// here only while its program has not been reaped, so it cannot belong to
+    /// another.
+    children: Mutex<Vec<Pid>>,
 }
 
 impl Job {
@@ -36,8 +37,8 @@ impl Job {
     /// Stops the running program and everything it started at once.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(pid) = *self.child.lock().unwrap() {
-            let _ = killpg(pid, Signal::SIGKILL);
+        for pid in self.children.lock().unwrap().iter() {
+            let _ = killpg(*pid, Signal::SIGKILL);
         }
     }
 
@@ -77,20 +78,43 @@ impl Job {
         command: &mut Command,
         read: impl FnOnce(BufReader<ChildStdout>) -> T,
     ) -> io::Result<Result<T, String>> {
+        let mut running = self.spawn(command, Stdio::null(), Stdio::piped())?;
+        let value = match running.take_stdout() {
+            Some(stdout) => Some(read(BufReader::with_capacity(1 << 16, stdout))),
+            None => {
+                running.kill();
+                None
+            }
+        };
+        if self.is_cancelled() {
+            running.kill();
+        }
+        let result = running.finish()?;
+        let value = value.ok_or(ErrorKind::BrokenPipe)?;
+        Ok(result.map(|()| value))
+    }
+
+    /// Starts a program that leads its own process group, with its error output
+    /// read on a thread of its own so that a full pipe cannot block it. Several
+    /// can run at once, and `cancel` stops them all.
+    pub fn spawn(
+        &self,
+        command: &mut Command,
+        stdin: Stdio,
+        stdout: Stdio,
+    ) -> io::Result<Running<'_>> {
         let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdin(stdin)
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .process_group(0)
             .spawn()?;
         let pid = Pid::from_raw(child.id() as i32);
-        *self.child.lock().unwrap() = Some(pid);
+        self.children.lock().unwrap().push(pid);
         // `cancel` may have run before the pid was stored.
         if self.is_cancelled() {
             let _ = killpg(pid, Signal::SIGKILL);
         }
-
-        // Read both pipes at once, or a full one would block the program.
         let stderr = child.stderr.take();
         let errors = std::thread::spawn(move || {
             let mut text = Vec::new();
@@ -99,41 +123,105 @@ impl Job {
             }
             String::from_utf8_lossy(&text).into_owned()
         });
-        let value = match child.stdout.take() {
-            Some(stdout) => Some(read(BufReader::with_capacity(1 << 16, stdout))),
-            None => {
-                let _ = killpg(pid, Signal::SIGKILL);
-                None
-            }
-        };
-        if self.is_cancelled() {
-            let _ = killpg(pid, Signal::SIGKILL);
-        }
-
-        let status = self.reap(pid, &mut child);
-        let errors = errors.join().unwrap_or_default();
-        let value = value.ok_or(ErrorKind::BrokenPipe)?;
-        Ok(if status?.success() {
-            Ok(value)
-        } else {
-            Err(errors)
+        Ok(Running {
+            job: self,
+            child,
+            pid,
+            errors,
         })
     }
 
     /// Waits for the program to exit, forgets its pid, and only then collects
     /// it: a pid that was collected could be reused and `cancel` would kill a
     /// stranger. The lock is never held while waiting.
-    fn reap(&self, pid: Pid, child: &mut std::process::Child) -> io::Result<ExitStatus> {
+    fn reap(&self, pid: Pid, child: &mut Child) -> io::Result<ExitStatus> {
         let exited = loop {
             match waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
                 Err(Errno::EINTR) => {}
                 other => break other,
             }
         };
-        *self.child.lock().unwrap() = None;
+        self.children.lock().unwrap().retain(|other| *other != pid);
         let status = child.wait()?;
         exited.map_err(io::Error::from)?;
         Ok(status)
+    }
+}
+
+/// A program started by `Job::spawn`.
+pub struct Running<'a> {
+    job: &'a Job,
+    child: Child,
+    pid: Pid,
+    errors: std::thread::JoinHandle<String>,
+}
+
+impl Running<'_> {
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Stops the program and what it started, unless it was collected already.
+    /// Can be called from any thread.
+    pub fn kill(&self) {
+        let children = self.job.children.lock().unwrap();
+        if children.contains(&self.pid) {
+            let _ = killpg(self.pid, Signal::SIGKILL);
+        }
+    }
+
+    /// Waits for the exit. The inner error is what the program wrote to stderr.
+    pub fn finish(mut self) -> io::Result<Result<(), String>> {
+        let status = self.job.reap(self.pid, &mut self.child);
+        let errors = self.errors.join().unwrap_or_default();
+        Ok(if status?.success() {
+            Ok(())
+        } else {
+            Err(errors)
+        })
+    }
+}
+
+/// The write end of the pipe that the signal handler uses. -1 before.
+static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn on_termination(_: i32) {
+    use std::os::fd::BorrowedFd;
+    let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // Writing is one of the few things that a signal handler may do.
+        // SAFETY: the pipe is never closed.
+        let _ = nix::unistd::write(unsafe { BorrowedFd::borrow_raw(fd) }, b"x");
+    }
+}
+
+/// Cancels `job` when the program is told to end, at logout or by `kill`, so
+/// that the programs it started are stopped and the unfinished file is removed
+/// by the usual cleanup, instead of being left behind half written. The program
+/// then ends by itself, as the job does. Call it only once.
+pub fn cancel_on_termination(job: std::sync::Arc<Job>) {
+    use nix::sys::signal::{SigHandler, signal};
+    let Ok((read, write)) = nix::unistd::pipe() else {
+        return;
+    };
+    SIGNAL_PIPE.store(
+        std::os::fd::IntoRawFd::into_raw_fd(write),
+        Ordering::Relaxed,
+    );
+    std::thread::spawn(move || {
+        let mut read = std::fs::File::from(read);
+        let mut byte = [0];
+        if read.read(&mut byte).is_ok_and(|count| count == 1) {
+            job.cancel();
+        }
+    });
+    for terminating in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT] {
+        // SAFETY: the handler only writes to a pipe.
+        let _ = unsafe { signal(terminating, SigHandler::Handler(on_termination)) };
     }
 }
 
@@ -203,5 +291,38 @@ mod tests {
             gone
         });
         assert!(gone, "the background program survived");
+    }
+
+    #[test]
+    fn cancelling_stops_every_program_that_runs() {
+        let job = std::sync::Arc::new(Job::default());
+        let started = std::time::Instant::now();
+        let canceller = job.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            canceller.cancel();
+        });
+        let mut first = job.spawn(&mut shell("exec sleep 20"), Stdio::null(), Stdio::null());
+        let second = job.spawn(&mut shell("exec sleep 20"), Stdio::piped(), Stdio::null());
+        let (first, second) = (first.as_mut().unwrap(), second.unwrap());
+        assert!(second.finish().unwrap().is_err());
+        // The second one is collected; the first is still there to collect.
+        assert!(started.elapsed().as_secs() < 5);
+        first.kill();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_termination_signal_cancels_the_job() {
+        let job = std::sync::Arc::new(Job::default());
+        cancel_on_termination(job.clone());
+        // Only this process gets the signal.
+        nix::sys::signal::raise(Signal::SIGHUP).unwrap();
+        let start = std::time::Instant::now();
+        while !job.is_cancelled() && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(job.is_cancelled());
+        // The test program goes on living, where the default would end it.
     }
 }

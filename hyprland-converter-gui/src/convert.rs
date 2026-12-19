@@ -2,12 +2,13 @@
 //! are converted in-process, audio and video through `ffmpeg`.
 
 use crate::job::Job;
-use crate::{gif, mesh};
+use crate::upscale::Scale;
+use crate::{gif, mesh, upscale_image, upscale_video};
 use anyhow::{Context, Result, anyhow, bail};
 use image::codecs::{png::PngEncoder, tiff::TiffEncoder, webp::WebPEncoder};
 use image::{
-    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb, RgbImage,
-    Rgba,
+    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits, Rgb,
+    RgbImage, Rgba,
 };
 use jpeg_encoder::SamplingFactor;
 use std::ffi::OsString;
@@ -106,8 +107,10 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 /// A path next to the input that did not exist. It is created empty, so that
-/// nobody else picks the same name.
-pub fn reserve_output(input: &Path, ext: &str) -> Result<PathBuf> {
+/// nobody else picks the same name. The names are `photo.jpg` (only when the
+/// extension changes), `photo_converted.jpg` and `photo_converted-1.jpg`; with a
+/// `suffix` such as `_upscaled-2x` they start at `photo_upscaled-2x.jpg`.
+pub fn reserve_output(input: &Path, ext: &str, suffix: Option<&str>) -> Result<PathBuf> {
     let dir = input
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -125,12 +128,10 @@ pub fn reserve_output(input: &Path, ext: &str) -> Result<PathBuf> {
         dir.join(name)
     };
 
-    let first = (!same).then(|| named(""));
-    let numbered = (1..).map(|counter| named(&format!("_converted-{counter}")));
-    let candidates = first
-        .into_iter()
-        .chain([named("_converted")])
-        .chain(numbered);
+    let first = (!same && suffix.is_none()).then(|| named(""));
+    let suffix = suffix.unwrap_or("_converted");
+    let numbered = (1..).map(|counter| named(&format!("{suffix}-{counter}")));
+    let candidates = first.into_iter().chain([named(suffix)]).chain(numbered);
     for candidate in candidates {
         match OpenOptions::new()
             .write(true)
@@ -167,6 +168,76 @@ impl Drop for RemoveOnDrop<'_> {
 /// ffmpeg reports progress and can be stopped midway; images and 3D models are
 /// quick, and their result is deleted afterwards.
 pub fn convert_file(input: &Path, output: &Path, options: ConvertOptions, job: &Job) -> Result<()> {
+    with_output(input, output, job, |input, output| {
+        let target = extension_of(output);
+        match Kind::from_path(input) {
+            Kind::Image => convert_image(input, output, &target),
+            Kind::Model => convert_model(input, output, &target),
+            Kind::Audio => convert_audio(input, output, &target, job),
+            Kind::Video if target == "gif" => convert_video_to_gif(input, output, options, job),
+            Kind::Video if AUDIO_FORMATS.contains(&target.as_str()) => {
+                extract_audio(input, output, &target, job)
+            }
+            Kind::Video => convert_video(input, output, &target, job),
+            Kind::Other => bail!("Unsupported file type"),
+        }
+    })
+}
+
+/// Makes a picture or a video `scale` times larger, in the format of the extension of
+/// `output`, which is handled like for `convert_file`.
+pub fn upscale_file(input: &Path, output: &Path, scale: Scale, job: &Job) -> Result<()> {
+    with_output(input, output, job, |input, output| {
+        match Kind::from_path(input) {
+            Kind::Image => upscale_image::upscale_picture(input, output, scale, job),
+            Kind::Video => upscale_video::upscale_video(input, output, scale, job),
+            _ => bail!("Unsupported file type"),
+        }
+    })
+}
+
+/// The extension of the file that upscaling `input` makes: a picture keeps its
+/// own, MKV and WebM videos become MKV and the others MP4. Empty for what
+/// cannot be upscaled.
+pub fn upscaled_extension(input: &Path) -> String {
+    match Kind::from_path(input) {
+        Kind::Image => extension_of(input),
+        Kind::Video => upscale_video::container_extension(input).into(),
+        _ => String::new(),
+    }
+}
+
+/// The size of a picture or video as it is shown, with its rotation applied, for
+/// the wheel to offer sizes. Reads the header only. `None` when it cannot.
+pub fn upscale_probe(input: &Path) -> Option<(u32, u32)> {
+    match Kind::from_path(input) {
+        Kind::Image => upscale_image::picture_size(input),
+        Kind::Video => upscale_video::probe(input)
+            .ok()
+            .map(|info| (info.width, info.height)),
+        _ => None,
+    }
+}
+
+/// Why a picture or video of this `size` cannot be made `scale` times larger, in
+/// words for the user; `Ok` if it can.
+pub fn upscale_limit(input: &Path, size: (u32, u32), scale: Scale) -> Result<(), String> {
+    let result = match Kind::from_path(input) {
+        Kind::Image => upscale_image::check_dimensions(&upscaled_extension(input), size, scale),
+        Kind::Video => upscale_video::check_dimensions(size, scale),
+        _ => Ok(()),
+    };
+    result.map_err(|err| err.to_string())
+}
+
+/// Runs `work` on absolute paths, and removes `output` unless it succeeded
+/// without being cancelled.
+fn with_output(
+    input: &Path,
+    output: &Path,
+    job: &Job,
+    work: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     // A relative `Show: ep.mp4` would be taken for a protocol by ffmpeg, and
     // `-dash.mp4` for an option by ffprobe.
     let absolute = |path: &Path| {
@@ -176,18 +247,7 @@ pub fn convert_file(input: &Path, output: &Path, options: ConvertOptions, job: &
     let (input, output) = (input.as_path(), output.as_path());
     let mut cleanup = RemoveOnDrop(Some(output));
 
-    let target = extension_of(output);
-    let result = match Kind::from_path(input) {
-        Kind::Image => convert_image(input, output, &target),
-        Kind::Model => convert_model(input, output, &target),
-        Kind::Audio => convert_audio(input, output, &target, job),
-        Kind::Video if target == "gif" => convert_video_to_gif(input, output, options, job),
-        Kind::Video if AUDIO_FORMATS.contains(&target.as_str()) => {
-            extract_audio(input, output, &target, job)
-        }
-        Kind::Video => convert_video(input, output, &target, job),
-        Kind::Other => bail!("Unsupported file type"),
-    };
+    let result = work(input, output);
     if result.is_ok() && job.is_cancelled() {
         bail!("Cancelled");
     }
@@ -204,7 +264,23 @@ fn convert_model(input: &Path, output: &Path, target: &str) -> Result<()> {
 }
 
 fn convert_image(input: &Path, output: &Path, target: &str) -> Result<()> {
-    let format = match target {
+    let format = image_format(target)?;
+    let Source {
+        image,
+        profile,
+        format: detected,
+    } = read_image(input).with_context(|| format!("Could not read image {}", input.display()))?;
+    let encoding = Encoding {
+        jpeg_quality: 75,
+        webp_quality: 85.0,
+        lossy_webp: detected == Some(ImageFormat::Jpeg),
+    };
+    write_image(image, profile, format, encoding, output)
+}
+
+/// The format that a file name asks for.
+pub(crate) fn image_format(target: &str) -> Result<ImageFormat> {
+    Ok(match target {
         "png" => ImageFormat::Png,
         "jpg" | "jpeg" => ImageFormat::Jpeg,
         "bmp" => ImageFormat::Bmp,
@@ -212,19 +288,34 @@ fn convert_image(input: &Path, output: &Path, target: &str) -> Result<()> {
         "webp" => ImageFormat::WebP,
         "tiff" | "tif" => ImageFormat::Tiff,
         other => bail!("Unsupported image output format: {other}"),
-    };
-    let Source {
-        image,
-        profile,
-        format: detected,
-    } = read_image(input).with_context(|| format!("Could not read image {}", input.display()))?;
+    })
+}
 
+/// How the lossy formats are written.
+#[derive(Clone, Copy)]
+pub(crate) struct Encoding {
+    pub jpeg_quality: u8,
+    pub webp_quality: f32,
+    /// WebP is lossless unless the picture came from a lossy file.
+    pub lossy_webp: bool,
+}
+
+/// Writes a picture in `format`, with the color profile where the format can
+/// have one.
+pub(crate) fn write_image(
+    image: DynamicImage,
+    profile: Option<Vec<u8>>,
+    format: ImageFormat,
+    encoding: Encoding,
+    output: &Path,
+) -> Result<()> {
     // Give every encoder pixels it accepts.
     let alpha = image.color().has_alpha();
     let image = match format {
         ImageFormat::Jpeg => {
             let profile = fitting_profile(profile, true);
-            return write_jpeg(&flatten_on_white(image), profile.as_deref(), output);
+            let image = flatten_on_white(image);
+            return write_jpeg(&image, profile.as_deref(), encoding.jpeg_quality, output);
         }
         ImageFormat::Gif => return gif::write_still(&image.into_rgba8(), create(output)?),
         ImageFormat::Bmp | ImageFormat::WebP if alpha => image.into_rgba8().into(),
@@ -234,8 +325,8 @@ fn convert_image(input: &Path, output: &Path, target: &str) -> Result<()> {
         _ => image,
     };
     let profile = fitting_profile(profile, image.color().has_color());
-    if format == ImageFormat::WebP && detected == Some(ImageFormat::Jpeg) {
-        return write_lossy_webp(&image, profile.as_deref(), output);
+    if format == ImageFormat::WebP && encoding.lossy_webp {
+        return write_lossy_webp(&image, profile.as_deref(), encoding.webp_quality, output);
     }
 
     // Some encoders write single bytes, which is much faster in memory.
@@ -284,7 +375,12 @@ fn write_with_profile(
 }
 
 /// Photos are lossy already, and lossless WebP would be several times larger.
-fn write_lossy_webp(image: &DynamicImage, profile: Option<&[u8]>, output: &Path) -> Result<()> {
+fn write_lossy_webp(
+    image: &DynamicImage,
+    profile: Option<&[u8]>,
+    quality: f32,
+    output: &Path,
+) -> Result<()> {
     let (width, height) = (image.width(), image.height());
     if width > MAX_WEBP_SIDE || height > MAX_WEBP_SIDE {
         bail!("The picture is too large for a WebP.");
@@ -296,7 +392,7 @@ fn write_lossy_webp(image: &DynamicImage, profile: Option<&[u8]>, output: &Path)
         webp::Encoder::from_rgb(pixels, width, height)
     };
     let mut config = webp::WebPConfig::new().map_err(|()| anyhow!("Could not start libwebp"))?;
-    config.quality = 85.0;
+    config.quality = quality;
     config.thread_level = 1;
     // Method 1 is three times as fast as 4 for the same quality, and the file
     // is about 10% larger.
@@ -311,7 +407,7 @@ fn write_lossy_webp(image: &DynamicImage, profile: Option<&[u8]>, output: &Path)
 }
 
 /// The most that a WebP can be wide or high.
-const MAX_WEBP_SIDE: u32 = 16383;
+pub(crate) const MAX_WEBP_SIDE: u32 = 16383;
 
 /// libwebp's simple files cannot carry a profile. Wraps the picture in the
 /// extended format, which has a chunk for it. `None` when the file is not the
@@ -339,24 +435,28 @@ fn embed_webp_profile(webp: &[u8], profile: &[u8], (width, height): (u32, u32)) 
     Some(file)
 }
 
-fn create(output: &Path) -> Result<BufWriter<File>> {
+pub(crate) fn create(output: &Path) -> Result<BufWriter<File>> {
     File::create(output)
         .map(BufWriter::new)
         .with_context(|| format!("Could not create {}", output.display()))
 }
 
 /// A decoded picture with what the pixels do not say.
-struct Source {
-    image: DynamicImage,
+pub(crate) struct Source {
+    pub image: DynamicImage,
     /// The ICC color profile that came with the file.
-    profile: Option<Vec<u8>>,
-    format: Option<ImageFormat>,
+    pub profile: Option<Vec<u8>>,
+    pub format: Option<ImageFormat>,
 }
 
 /// Detects the format from the contents, because downloaded images often have
 /// the wrong extension, and applies the rotation that cameras store as metadata.
-fn read_image(input: &Path) -> Result<Source> {
-    let reader = ImageReader::open(input)?.with_guessed_format()?;
+pub(crate) fn read_image(input: &Path) -> Result<Source> {
+    let mut reader = ImageReader::open(input)?.with_guessed_format()?;
+    // The default of 512 MB is too little for big pictures with 16 bits.
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(4 << 30);
+    reader.limits(limits);
     let format = reader.format();
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation()?;
@@ -388,11 +488,11 @@ fn flatten_on_white(image: DynamicImage) -> RgbImage {
     })
 }
 
-fn write_jpeg(image: &RgbImage, profile: Option<&[u8]>, output: &Path) -> Result<()> {
+fn write_jpeg(image: &RgbImage, profile: Option<&[u8]>, quality: u8, output: &Path) -> Result<()> {
     let side = |value| u16::try_from(value).context("The picture is too large for a JPEG.");
     let (width, height) = (side(image.width())?, side(image.height())?);
     let mut bytes = Vec::new();
-    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 75);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, quality);
     // Keep the full color resolution.
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
     if let Some(profile) = profile {
@@ -750,7 +850,7 @@ fn read_ppm(stream: &mut impl BufRead) -> Option<((u32, u32), Vec<u8>)> {
 }
 
 /// ffmpeg reading `input`. The input options apply before decoding.
-fn ffmpeg(input_options: &[&str], input: &Path) -> Command {
+pub(crate) fn ffmpeg(input_options: &[&str], input: &Path) -> Command {
     let mut command = Command::new("ffmpeg");
     command
         .args(["-y", "-hide_banner", "-loglevel", "error"])
@@ -813,7 +913,7 @@ fn finished<T>(result: std::io::Result<Result<T, String>>) -> Result<T> {
 }
 
 /// The first line names the cause; later ones only describe the consequences.
-fn ffmpeg_error(errors: &str) -> String {
+pub(crate) fn ffmpeg_error(errors: &str) -> String {
     if errors.contains("matches no streams") {
         return "The video has no sound.".into();
     }
@@ -1077,29 +1177,35 @@ mod tests {
         fs::write(&input, b"x").unwrap();
 
         assert_eq!(
-            reserve_output(&input, "jpg").unwrap(),
+            reserve_output(&input, "jpg", None).unwrap(),
             dir.join("photo.jpg")
         );
         assert_eq!(fs::metadata(dir.join("photo.jpg")).unwrap().len(), 0);
         assert_eq!(
-            reserve_output(&input, "jpg").unwrap(),
+            reserve_output(&input, "jpg", None).unwrap(),
             dir.join("photo_converted.jpg")
         );
         // A dangling link is not free.
         std::os::unix::fs::symlink("nowhere", dir.join("photo_converted-1.jpg")).unwrap();
         assert_eq!(
-            reserve_output(&input, "jpg").unwrap(),
+            reserve_output(&input, "jpg", None).unwrap(),
             dir.join("photo_converted-2.jpg")
         );
         // The same extension never gets the plain name.
         assert_eq!(
-            reserve_output(&input, "png").unwrap(),
+            reserve_output(&input, "png", None).unwrap(),
             dir.join("photo_converted.png")
         );
 
+        // Upscaled files always have the suffix, and count on from it.
+        let next = |ext| reserve_output(&input, ext, Some("_upscaled-2x")).unwrap();
+        assert_eq!(next("png"), dir.join("photo_upscaled-2x.png"));
+        assert_eq!(next("png"), dir.join("photo_upscaled-2x-1.png"));
+        assert_eq!(next("jpg"), dir.join("photo_upscaled-2x.jpg"));
+
         let odd = dir.join(OsString::from_vec(b"caf\xe9.png".to_vec()));
         fs::write(&odd, b"x").unwrap();
-        let reserved = reserve_output(&odd, "jpg").unwrap();
+        let reserved = reserve_output(&odd, "jpg", None).unwrap();
         assert_eq!(reserved.file_name().unwrap().as_bytes(), b"caf\xe9.jpg");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1602,5 +1708,30 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upscaled_names_and_limits_follow_the_kind_of_file() {
+        let extension = |name: &str| upscaled_extension(Path::new(name));
+        assert_eq!(extension("a.JPG"), "jpg");
+        assert_eq!(extension("a.tif"), "tif");
+        assert_eq!(extension("a.webm"), "mkv");
+        assert_eq!(extension("a.MKV"), "mkv");
+        assert_eq!(extension("a.avi"), "mp4");
+        assert_eq!(extension("a.mov"), "mp4");
+        assert_eq!(extension("a.mp3"), "");
+        let limit = |name: &str, size, scale| upscale_limit(Path::new(name), size, scale);
+        assert_eq!(limit("a.png", (4000, 3000), Scale::Four), Ok(()));
+        assert_eq!(
+            limit("a.jpg", (20000, 10), Scale::Four),
+            Err("The result would be too large for a JPEG.".into())
+        );
+        assert_eq!(limit("a.jpg", (20000, 10), Scale::Two), Ok(()));
+        assert_eq!(
+            limit("a.mp4", (2049, 100), Scale::Four),
+            Err("The result would be larger than 8K.".into())
+        );
+        assert_eq!(limit("a.mp4", (2048, 100), Scale::Four), Ok(()));
+        assert_eq!(limit("a.txt", (1, 1), Scale::Four), Ok(()));
     }
 }

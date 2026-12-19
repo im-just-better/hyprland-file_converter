@@ -56,6 +56,8 @@ does nothing; the tray icon is already there.
    Press **Esc** to go back to the ring.
 6. Press **Esc** during a conversion to cancel it. No file is left behind, also
    for pictures and 3D models, which finish first and are then removed.
+7. Pictures and videos have one more segment, **UPSCALE**, which makes them
+   larger; see [Upscaling](#upscaling).
 
 <img src="assets/wheel-gif.png" alt="Choosing the GIF length" width="300">
 <img src="assets/wheel-progress.png" alt="A running conversion" width="300">
@@ -71,6 +73,47 @@ that was put back is gone.
 If no supported file is selected (or the focused window is not a file manager),
 nothing happens. The wheel converts with sensible defaults (next to the input
 file, never overwriting it).
+
+## Upscaling
+
+<img src="assets/wheel-upscale.png" alt="Choosing how much larger" width="300">
+
+**UPSCALE** is the last segment of the ring for pictures and videos. It asks
+for **2×** or **4×**, with the size that each would make under it (for example
+3840 × 2160). A result that would be too large (more than 8192 pixels on the
+long side of a video, 400 million pixels or the limit of the format for a
+picture) is dimmed and marked *too large*. **Esc** goes back to the ring.
+
+A neural network invents the missing detail, which looks much better than just
+stretching the picture. The result is saved next to the original as
+`photo_upscaled-2x.jpg` (then `photo_upscaled-2x-1.jpg`, and so on); the
+original is never touched.
+
+- **Pictures** keep their format (PNG, JPG, WebP, BMP, GIF, TIFF), color
+  profile, transparency, gray and 16 bits per color. JPEG and lossy WebP
+  files are written at quality 92. An animated GIF is made larger frame by
+  frame, with its timing and loops. Animated PNG and WebP are refused, because
+  only their first frame would be left.
+- **Videos** become MP4 (MKV and WebM become MKV), with the sound, the subtitles
+  and the chapters of the original. They are encoded again (H.264, or HEVC
+  above 4096 pixels and for 10-bit video, which stays 10-bit with its HDR
+  tags). Variable frame rates and pictures that are stored sideways are
+  handled; only the part of a frame that changed is made again.
+- **Speed.** The graphics card does the work. On an RTX 3060, 2× makes about
+  30 frames per second of a 640 × 360 video, 8 of 1280 × 720 and 3.6 of
+  1920 × 1080, so a ten-minute 1080p clip at 30 frames per second takes about an hour and a
+  half; a picture of 12 megapixels takes two to three seconds. 4× is slower. Without a Vulkan card
+  the processor does it, which is slow (about eight seconds for a 1080p
+  picture). If the card stops working in the middle, as after suspend, the
+  work starts again on a new connection to it, up to three times.
+- **Progress and time.** The center shows the percentage, and once a few
+  seconds are done, the time left ("12% · 4 min left").
+- **In the background.** Click *Keep going in the background* and the wheel
+  closes, while the job goes on. A desktop notification shows the progress
+  with a *Cancel* button, and in the end says *Saved clip_upscaled-2x.mp4* or
+  why it failed. Closing the wheel in any other way, including **Esc**, cancels
+  the job. Logging out also cancels it and removes the unfinished file.
+  Without a notification service the job just finishes quietly.
 
 ## Desktop support
 
@@ -209,7 +252,7 @@ hyprland-converter --daemon            # background tray daemon (autostart)
 ## Supported file types
 
 ### Images
-- JPG/JPEG, PNG, BMP, GIF, WebP, TIFF
+- JPG/JPEG, PNG, BMP, GIF, WebP, TIFF (all of them can be upscaled)
 - **JPEG to WebP** is lossy (quality 85); lossless would be several times larger.
   Other sources become lossless WebP.
 - **Color profiles** (ICC) are kept in PNG, TIFF, WebP and JPEG, so photos from

@@ -175,7 +175,15 @@ where
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    match Command::new(exe).args(args).env(CHILD_VAR, "1").spawn() {
+    // A group of its own: a wheel may go on working in the background, and must
+    // not end with a signal that goes to the daemon's group, nor does it matter
+    // when the daemon quits.
+    let child = Command::new(exe)
+        .args(args)
+        .env(CHILD_VAR, "1")
+        .process_group(0)
+        .spawn();
+    match child {
         Ok(mut child) => {
             // Reap the child so the daemon does not collect zombies.
             std::thread::spawn(move || {

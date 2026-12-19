@@ -6,7 +6,6 @@
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 mod capture;
 mod clipboard;
@@ -19,6 +18,8 @@ mod input;
 mod job;
 mod kwin;
 mod mesh;
+mod ncnn;
+mod notify;
 mod obj;
 mod picker;
 mod ply;
@@ -26,6 +27,9 @@ mod raster;
 mod ring;
 mod stl;
 mod tray;
+mod upscale;
+mod upscale_image;
+mod upscale_video;
 mod wayland;
 mod wheel;
 mod window;
@@ -104,44 +108,11 @@ fn check_file(path: &Path) -> Result<(), String> {
 
 const HELP: &str = "Hyprland Converter\n\nUsage:\n  hyprland-converter [FILE]          Open the wheel for FILE\n  hyprland-converter --wheel [FILE]  Open the radial format wheel\n  hyprland-converter --trigger       Capture the selected file and open the wheel\n  hyprland-converter --links         Open the YouTube link downloader wheel\n  hyprland-converter --pick          Choose a file, then open the wheel\n  hyprland-converter --daemon        Run in the background with a tray icon\n\nWithout arguments the app starts in the background and adds a tray icon.";
 
-/// File manager actions have no terminal, so the error also goes to the
-/// desktop. Gives up after a second when no notification service answers.
-fn notify(title: &str, body: &str) {
-    let (title, body) = (title.to_owned(), body.to_owned());
-    let (done, finished) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = send_notification(&title, &body);
-        let _ = done.send(());
-    });
-    let _ = finished.recv_timeout(Duration::from_secs(1));
-}
-
-fn send_notification(title: &str, body: &str) -> zbus::Result<()> {
-    let connection = zbus::blocking::Connection::session()?;
-    connection.call_method(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        Some("org.freedesktop.Notifications"),
-        "Notify",
-        &(
-            "hyprland-converter",
-            0u32,
-            "hyprland-converter",
-            title,
-            body,
-            Vec::<&str>::new(),
-            std::collections::HashMap::<&str, zbus::zvariant::Value>::new(),
-            -1i32,
-        ),
-    )?;
-    Ok(())
-}
-
 /// Tells the user on stderr, and on the desktop when no terminal sees it.
 fn report(title: &str, message: &str) {
     eprintln!("hyprland-converter: {message}");
     if !std::io::stderr().is_terminal() {
-        notify(title, message);
+        notify::notify(title, message);
     }
 }
 

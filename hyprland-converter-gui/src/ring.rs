@@ -112,6 +112,20 @@ pub fn paint_progress(
     elapsed: f32,
     waiting: &str,
 ) {
+    paint_progress_with(painter, center, y, fraction, elapsed, waiting, None);
+}
+
+/// Like [`paint_progress`], with something after the percentage, such as the
+/// time that is left.
+pub fn paint_progress_with(
+    painter: &Painter,
+    center: Pos2,
+    y: f32,
+    fraction: f32,
+    elapsed: f32,
+    waiting: &str,
+    detail: Option<&str>,
+) {
     let bar = progress_bar(center, y);
     let radius = Rounding::same(4.0);
     painter.rect_filled(bar, radius, BORDER);
@@ -119,7 +133,10 @@ pub fn paint_progress(
         (
             bar.left(),
             bar.width() * fraction.clamp(0.02, 1.0),
-            format!("{:.0}%", fraction * 100.0),
+            match detail {
+                Some(detail) => format!("{:.0}% · {detail}", fraction * 100.0),
+                None => format!("{:.0}%", fraction * 100.0),
+            },
         )
     } else {
         let width = bar.width() * 0.30;
@@ -135,6 +152,49 @@ pub fn paint_progress(
         egui::Rect::from_min_size(egui::pos2(left, bar.top()), egui::vec2(width, bar.height()));
     painter.rect_filled(fill, radius, ACCENT);
     label(painter, center, y + 21.0, 10.5, FAINT, caption);
+}
+
+/// A choice in the middle of the wheel: a pill, and maybe a line under it.
+pub struct Choice {
+    pub rect: egui::Rect,
+    pub text: String,
+    pub caption: Option<String>,
+    /// A pill that is dimmed cannot be picked.
+    pub enabled: bool,
+}
+
+/// Paints a title and the choices that replace the ring's text while one of
+/// them is to be picked, and a hint at the bottom.
+pub fn paint_choices(
+    painter: &Painter,
+    center: Pos2,
+    (title, title_y): (&str, f32),
+    choices: &[Choice],
+    hovered: Option<usize>,
+    (hint, hint_y): (&str, f32),
+) {
+    label(painter, center, title_y, 13.0, MUTED, title);
+    for (index, choice) in choices.iter().enumerate() {
+        let (fill, color) = match (choice.enabled, hovered == Some(index)) {
+            (false, _) => (Color32::from_rgb(222, 222, 226), FAINT),
+            (true, true) => (SEGMENT_HOVER, Color32::WHITE),
+            (true, false) => (SEGMENT, LABEL),
+        };
+        painter.rect_filled(choice.rect, Rounding::same(10.0), fill);
+        label(
+            painter,
+            choice.rect.center(),
+            0.0,
+            12.5,
+            color,
+            &choice.text,
+        );
+        if let Some(caption) = &choice.caption {
+            let at = choice.rect.center_bottom() + egui::vec2(0.0, 13.0);
+            label(painter, at, 0.0, 10.5, FAINT, caption);
+        }
+    }
+    label(painter, center, hint_y, 10.5, FAINT, hint);
 }
 
 pub fn paint_full_bar(painter: &Painter, center: Pos2, y: f32) {
@@ -331,7 +391,7 @@ fn push_corner(
 
 /// Angular bounds of a ring segment, with the first segment centered at the
 /// top of the wheel and `gap` radians left open on either side.
-fn segment_angles(index: usize, count: usize, gap: f32) -> (f32, f32) {
+pub fn segment_angles(index: usize, count: usize, gap: f32) -> (f32, f32) {
     let span = std::f32::consts::TAU / count as f32;
     let base = -std::f32::consts::FRAC_PI_2 - span * 0.5 + index as f32 * span;
     (base + gap, base + span - gap)

@@ -1075,6 +1075,7 @@ dependencies = [
  "image",
  "jpeg-encoder",
  "ksni",
+ "libloading",
  "nix 0.29.0",
  "rayon",
  "serde_json",
