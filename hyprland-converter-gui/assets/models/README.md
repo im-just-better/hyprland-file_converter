@@ -7,6 +7,8 @@ things were changed. The PyTorch weights were stored as 16-bit floats for
 files (`shrink` to `correct`) are new: the networks make everything about one
 level darker, so the result is shrunk again, compared with the source, and the
 smoothed difference is added. Flat colors come out exactly as they went in.
+These layers have `31=1` (no 16-bit arithmetic): the card would calculate
+coordinates in 16 bits too, which drew stripes far from the top left.
 
 | File | Model | SHA-256 of the original `.pth` |
 |---|---|---|

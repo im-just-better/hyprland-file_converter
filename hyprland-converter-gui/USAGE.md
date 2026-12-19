@@ -105,9 +105,9 @@ original is never touched.
   tags). Variable frame rates and pictures that are stored sideways are
   handled; only the part of a frame that changed is made again.
 - **Speed.** The graphics card does the work. On an RTX 3060, 2× makes about
-  30 frames per second of a 640 × 360 video, 8 of 1280 × 720 and 3.6 of
-  1920 × 1080, so a ten-minute 1080p clip at 30 frames per second takes about an hour and a
-  half; a picture of 12 megapixels takes two to three seconds. 4× is slower. Without a Vulkan card
+  43 frames per second of a 640 × 360 video, 10 of 1280 × 720 and 4.5 of
+  1920 × 1080, so a ten-minute 1080p clip at 30 frames per second takes a bit
+  over an hour; a picture of 12 megapixels takes about two seconds. 4× is slower. Without a Vulkan card
   the processor does it, which is slow (about eight seconds for a 1080p
   picture). If the card stops working in the middle, as after suspend, the
   work starts again on a new connection to it, up to three times.

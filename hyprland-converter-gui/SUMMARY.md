@@ -125,8 +125,15 @@ It ships as a self-contained AppImage.
 - **One run at a time.** Two runs on the card at once made the graphics driver
   fail now and then; the second thread only prepares the next tile. It costs
   10 to 15% of the speed.
-- **`fp16_arithmetic` stays off.** It makes the 4× network draw stripes on an
-  RTX 3060, and is not any faster.
+- **Matrix cores.** On an NVIDIA card with cooperative matrices Winograd is off,
+  so that ncnn multiplies on those cores, and `fp16_arithmetic` is on. Other cards
+  keep Winograd, which is twice as fast there, and 32-bit arithmetic, as nothing
+  else was tested. The layers after the last convolution have `31=1` in the
+  `.param` files, which keeps 32 bits: coordinates in 16 bits drew stripes.
+- **Reused memory.** The input is written straight into memory of ncnn, which a pool
+  keeps for the next frame. New pages cost 10 ms per 1080p frame at 2×, 35 ms at 4×.
+- **What is left.** The card is busy for about 90% of a video's time, nearly all of
+  it in the convolutions. `bench_upscale` in `upscale_video.rs` measures whole files.
 - **A lost card** (suspend, driver reset): when even the smallest tile fails, the
   network and the graphics instance are destroyed and loaded again after a pause
   of 1, 3 and 10 seconds, at most three times without a tile that worked. After

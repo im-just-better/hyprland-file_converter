@@ -479,20 +479,21 @@ impl Upscaler {
 
     fn run_tile<T: Sample>(&self, frame: &Frame<'_, T>, tile: Rect) -> Result<Vec<T>> {
         let borders = Borders::of(tile, (frame.width, frame.height));
-        let input = planes(frame, tile, borders);
         let (width, height) = borders.grow(tile);
         // Kept until the result is used: it lives in memory of the network.
         let net = self.net.read().unwrap_or_else(|err| err.into_inner());
         let net = net.as_ref().context("The upscaler is not loaded.")?;
+        // Filled before the slot is taken, so the other worker can run meanwhile.
+        let mut input = net.input(width, height)?;
+        planes(frame, tile, borders, &mut input);
         #[cfg(test)]
         if self.broken.load(Ordering::SeqCst) != 0 && net.gpu().is_some() {
             bail!("The upscaler failed (-4).");
         }
         let output = {
             let _slot = self.slots.take();
-            net.run(&input, width, height)?
+            net.run(&input)?
         };
-        drop(input);
         self.strikes.store(0, Ordering::SeqCst);
         Ok(interleave(
             &output,
@@ -645,8 +646,13 @@ fn fit_tile(most: (usize, usize), workers: u64, memory: u64) -> (usize, usize) {
 /// The tile and its borders as three planes of numbers from 0 to 1. Beyond the
 /// edge of the frame the outermost pixels are repeated, which does not leave
 /// the dark rims that zeros would.
-fn planes<T: Sample>(frame: &Frame<'_, T>, tile: Rect, borders: Borders) -> Vec<f32> {
-    let (width, height) = borders.grow(tile);
+fn planes<T: Sample>(
+    frame: &Frame<'_, T>,
+    tile: Rect,
+    borders: Borders,
+    input: &mut crate::ncnn::Input,
+) {
+    let (width, _) = borders.grow(tile);
     let column_offsets: Vec<usize> = (0..width)
         .map(|x| {
             (tile.x + x)
@@ -655,23 +661,26 @@ fn planes<T: Sample>(frame: &Frame<'_, T>, tile: Rect, borders: Borders) -> Vec<
                 * frame.step
         })
         .collect();
-    let mut planes = vec![0.0; 3 * width * height];
-    planes
-        .par_chunks_mut(width)
+    // The mat is not cleared: every element of every row is written here.
+    input
+        .planes()
+        .into_par_iter()
         .enumerate()
-        .for_each(|(row, line)| {
-            let (plane, y) = (row / height, row % height);
-            let y = (tile.y + y)
-                .saturating_sub(borders.top)
-                .min(frame.height - 1);
-            let source = &frame.samples[y * frame.width * frame.step..];
-            // Gray is the same in all three planes.
-            let channel = plane.min(frame.channels - 1);
-            for (value, offset) in line.iter_mut().zip(&column_offsets) {
-                *value = source[offset + channel].to_unit();
-            }
+        .for_each(|(plane, data)| {
+            data.par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(row, line)| {
+                    let y = (tile.y + row)
+                        .saturating_sub(borders.top)
+                        .min(frame.height - 1);
+                    let source = &frame.samples[y * frame.width * frame.step..];
+                    // Gray is the same in all three planes.
+                    let channel = plane.min(frame.channels - 1);
+                    for (value, offset) in line.iter_mut().zip(&column_offsets) {
+                        *value = source[offset + channel].to_unit();
+                    }
+                });
         });
-    planes
 }
 
 /// Cuts the border off the result and writes what is left as whole numbers, a
@@ -919,5 +928,102 @@ mod tests {
         let whole = make(&second, Rect::whole(width, height));
         let worst = canvas.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b)).max();
         assert!(worst.unwrap() <= 2, "{worst:?}");
+    }
+
+    #[test]
+    fn the_layers_after_the_last_convolution_do_not_use_16_bits() {
+        for text in [
+            include_str!("../assets/models/upscale-2x.param"),
+            include_str!("../assets/models/upscale-4x.param"),
+        ] {
+            let layers: Vec<&str> = text.lines().filter(|l| l.contains(' ')).collect();
+            let last = layers
+                .iter()
+                .rposition(|l| l.starts_with("Convolution "))
+                .unwrap();
+            let after = &layers[last + 1..];
+            assert_eq!(after.len(), 9);
+            for line in after {
+                let masked = line.split(' ').any(|word| word == "31=1");
+                assert_eq!(masked, !line.starts_with("Split "), "{line}");
+            }
+        }
+    }
+
+    /// Far from the top left the card must agree with the processor. Stripes
+    /// appeared there when the last layers calculated coordinates in 16 bits.
+    #[test]
+    fn matrix_cores_agree_with_the_processor_far_from_the_origin() {
+        let Some(_turn) = super::testing::take_turn() else {
+            return;
+        };
+        let Ok(engine) = crate::ncnn::Engine::start() else {
+            return;
+        };
+        if !engine.gpu().is_some_and(|gpu| gpu.matrix_cores) {
+            return;
+        }
+        let (width, height) = (1920, 1080);
+        let mut state = 7_u32;
+        let mut samples = Vec::with_capacity(width * height * 3);
+        for y in 0..height {
+            for x in 0..width {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = i32::from((state >> 28) as u8);
+                // Smooth gradients, with hard edges every 97 pixels.
+                let edge = if (x / 97 + y / 97) % 2 == 0 { 0 } else { 60 };
+                for (channel, span) in [(0, width), (1, height), (2, width + height)] {
+                    let position = [x, y, x + y][channel];
+                    let value = (position * 150 / span) as i32 + edge + noise + 20;
+                    samples.push(value.clamp(0, 255) as u8);
+                }
+            }
+        }
+        let frame = Frame {
+            samples: &samples,
+            width,
+            height,
+            step: 3,
+            channels: 3,
+        };
+        let hooks = Hooks {
+            progress: &|_| {},
+            cancelled: &|| false,
+        };
+        let region = Rect {
+            x: width - 64,
+            y: height - 64,
+            width: 64,
+            height: 64,
+        };
+        for scale in [Scale::Four, Scale::Two] {
+            let factor = scale.factor();
+            let card = Upscaler::new(scale).unwrap();
+            assert!(card.on_gpu());
+            let whole = card
+                .upscale_rect(&frame, Rect::whole(width, height), hooks)
+                .unwrap();
+            drop(card);
+            let cpu = Upscaler::on_cpu(scale).unwrap();
+            let expected = cpu.upscale_rect(&frame, region, hooks).unwrap();
+            let (mut sum, mut worst) = (0_u64, 0_u8);
+            for y in 0..region.height * factor {
+                let start = ((region.y * factor + y) * width * factor + region.x * factor) * 3;
+                let row = &whole[start..start + region.width * factor * 3];
+                let other = &expected[y * region.width * factor * 3..][..row.len()];
+                for (a, b) in row.iter().zip(other) {
+                    let diff = a.abs_diff(*b);
+                    sum += u64::from(diff);
+                    worst = worst.max(diff);
+                }
+            }
+            let count = (region.width * region.height * factor * factor * 3) as f64;
+            let mean = sum as f64 / count;
+            eprintln!("{scale:?}: mean {mean:.3}, max {worst}");
+            assert!(
+                mean < 0.5 && worst < 6,
+                "{scale:?}: mean {mean}, max {worst}"
+            );
+        }
     }
 }

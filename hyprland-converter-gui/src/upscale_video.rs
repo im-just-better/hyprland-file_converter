@@ -1071,6 +1071,38 @@ mod tests {
         assert_eq!(rate(Some((0, 0)), Some((15, 1))), "15");
     }
 
+    /// `BENCH="photo.jpg:2 clip.mp4:4" cargo test --release bench_upscale -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_upscale() {
+        let dir = temp_dir("bench");
+        for pair in std::env::var("BENCH").unwrap_or_default().split(' ') {
+            let Some((input, factor)) = pair.rsplit_once(':') else {
+                continue;
+            };
+            let scale = if factor == "4" {
+                Scale::Four
+            } else {
+                Scale::Two
+            };
+            let output = dir.join(format!(
+                "out.{}",
+                crate::convert::upscaled_extension(Path::new(input))
+            ));
+            let start = std::time::Instant::now();
+            let result =
+                crate::convert::upscale_file(Path::new(input), &output, scale, &Job::default());
+            println!(
+                "{input} {}x {:8.0} ms {}",
+                scale.factor(),
+                start.elapsed().as_secs_f64() * 1000.0,
+                result.map_or_else(|err| format!("{err:#}"), |()| String::new())
+            );
+            let _ = std::fs::remove_file(&output);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use crate::upscale::testing::{engine, take_turn};
     use std::path::PathBuf;
 

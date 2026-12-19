@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow, bail};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The network wants the whole picture to have this many planes.
 const PLANES: usize = 3;
@@ -41,6 +41,10 @@ struct Functions {
     option_set_threads: unsafe extern "C" fn(Ptr, c_int),
     option_set_vulkan: unsafe extern "C" fn(Ptr, c_int),
     option_set_fp16_arithmetic: unsafe extern "C" fn(Ptr, c_int),
+    option_set_winograd: unsafe extern "C" fn(Ptr, c_int),
+    option_set_blob_allocator: unsafe extern "C" fn(Ptr, Ptr),
+    allocator_create_pool: unsafe extern "C" fn() -> Ptr,
+    allocator_destroy: unsafe extern "C" fn(Ptr),
     extractor_create: unsafe extern "C" fn(Ptr) -> Ptr,
     extractor_destroy: unsafe extern "C" fn(Ptr),
     extractor_input: unsafe extern "C" fn(Ptr, *const c_char, Ptr) -> c_int,
@@ -64,6 +68,9 @@ struct Functions {
     gpu_device: Option<unsafe extern "C" fn(c_int) -> *const c_void>,
     heap_budget: Option<unsafe extern "C" fn(*const c_void) -> u32>,
     physical_cpu_count: Option<unsafe extern "C" fn() -> c_int>,
+    vendor_id: Option<unsafe extern "C" fn(*const c_void) -> u32>,
+    cooperative_matrix: Option<unsafe extern "C" fn(*const c_void) -> bool>,
+    pool_size_drop_threshold: Option<unsafe extern "C" fn(Ptr, usize)>,
 }
 
 impl Functions {
@@ -98,6 +105,10 @@ impl Functions {
                 option_set_threads: need!("ncnn_option_set_num_threads"),
                 option_set_vulkan: need!("ncnn_option_set_use_vulkan_compute"),
                 option_set_fp16_arithmetic: need!("ncnn_option_set_use_fp16_arithmetic"),
+                option_set_winograd: need!("ncnn_option_set_use_winograd_convolution"),
+                option_set_blob_allocator: need!("ncnn_option_set_blob_allocator"),
+                allocator_create_pool: need!("ncnn_allocator_create_pool_allocator"),
+                allocator_destroy: need!("ncnn_allocator_destroy"),
                 extractor_create: need!("ncnn_extractor_create"),
                 extractor_destroy: need!("ncnn_extractor_destroy"),
                 extractor_input: need!("ncnn_extractor_input"),
@@ -120,6 +131,11 @@ impl Functions {
                 gpu_device: optional!("_ZN4ncnn14get_gpu_deviceEi"),
                 heap_budget: optional!("_ZNK4ncnn12VulkanDevice15get_heap_budgetEv"),
                 physical_cpu_count: optional!("_ZN4ncnn22get_physical_cpu_countEv"),
+                vendor_id: optional!("_ZNK4ncnn7GpuInfo9vendor_idEv"),
+                cooperative_matrix: optional!("_ZNK4ncnn7GpuInfo26support_cooperative_matrixEv"),
+                pool_size_drop_threshold: optional!(
+                    "_ZN4ncnn13PoolAllocator23set_size_drop_thresholdEm"
+                ),
             })
         }
     }
@@ -186,6 +202,8 @@ pub struct Gpu {
     pub kind: GpuKind,
     /// How much graphics memory may be used, in bytes.
     pub memory: u64,
+    /// An NVIDIA card with cooperative matrices (tensor cores).
+    pub matrix_cores: bool,
 }
 
 /// The graphics instance of ncnn is shared by everything in the process and has
@@ -278,7 +296,8 @@ fn default_gpu(functions: &Functions) -> Option<Gpu> {
         if count <= 0 || !(0..count).contains(&index) {
             return None;
         }
-        let kind = functions.gpu_type?(functions.gpu_info?(index));
+        let info = functions.gpu_info?(index);
+        let kind = functions.gpu_type?(info);
         // 0 is discrete, 1 integrated, 2 virtual and 3 a processor.
         if kind == 3 {
             return None;
@@ -289,6 +308,11 @@ fn default_gpu(functions: &Functions) -> Option<Gpu> {
         } else {
             functions.heap_budget?(device)
         };
+        // Missing symbols only mean that the fast path is not used.
+        let matrix_cores = match (functions.vendor_id, functions.cooperative_matrix) {
+            (Some(vendor), Some(matrix)) => vendor(info) == 0x10de && matrix(info),
+            _ => false,
+        };
         Some(Gpu {
             index,
             kind: if kind == 0 {
@@ -297,6 +321,7 @@ fn default_gpu(functions: &Functions) -> Option<Gpu> {
                 GpuKind::Other
             },
             memory: u64::from(megabytes) << 20,
+            matrix_cores,
         })
     }
 }
@@ -307,6 +332,9 @@ pub struct Net {
     raw: Ptr,
     scale: usize,
     gpu: Option<Gpu>,
+    /// Memory for the mats, only on the graphics card. After `raw`, which has
+    /// to be destroyed first, and it outlives every mat that came from it.
+    pool: Option<Arc<Pool>>,
     /// After `raw`, which has to be destroyed first.
     _engine: Engine,
 }
@@ -351,13 +379,24 @@ impl Net {
             } else {
                 engine.cpu_threads()
             };
+            let pool = gpu.and_then(|_| Pool::new(functions)).map(Arc::new);
             let option = (functions.option_create)();
             if !option.is_null() {
                 (functions.option_set_threads)(option, threads as c_int);
                 (functions.option_set_vulkan)(option, c_int::from(gpu.is_some()));
-                // Calculating in 16 bits makes the 4x network draw stripes on
-                // the RTX 3060, and is not any faster.
-                (functions.option_set_fp16_arithmetic)(option, 0);
+                // Without Winograd ncnn multiplies on the matrix cores, about
+                // 25% faster there, but twice as slow on cards without them.
+                // 16-bit arithmetic made stripes only because the layers after
+                // the last convolution calculated coordinates in 16 bits; the
+                // .param files exclude those layers.
+                let fast = gpu.is_some_and(|gpu| gpu.matrix_cores);
+                if fast {
+                    (functions.option_set_winograd)(option, 0);
+                }
+                (functions.option_set_fp16_arithmetic)(option, c_int::from(fast));
+                if let Some(pool) = &pool {
+                    (functions.option_set_blob_allocator)(option, pool.raw);
+                }
                 (functions.net_set_option)(raw, option);
                 (functions.option_destroy)(option);
             }
@@ -375,6 +414,7 @@ impl Net {
                 raw,
                 scale: scale.factor(),
                 gpu,
+                pool,
                 _engine: engine,
             })
         }
@@ -385,38 +425,41 @@ impl Net {
         self.gpu
     }
 
-    /// Makes `input`, three planes one after another with the values 0 to 1,
-    /// `scale` times larger. Several threads may call it at once.
-    pub fn run(&self, input: &[f32], width: usize, height: usize) -> Result<Output> {
-        let plane = width * height;
-        if width == 0 || height == 0 || input.len() != PLANES * plane {
+    /// A mat for a picture of this size, to be filled before `run`.
+    pub fn input(&self, width: usize, height: usize) -> Result<Input> {
+        let (w, h) = (c_int::try_from(width), c_int::try_from(height));
+        let (Ok(w), Ok(h), true) = (w, h, width > 0 && height > 0) else {
             bail!("The upscaler was given a picture of the wrong size.");
-        }
+        };
         let functions = self.functions;
-        // SAFETY: the mat has room for the planes it is filled with, and the
-        // extractor and the input are destroyed on every path.
-        unsafe {
-            let mat = (functions.mat_create_3d)(
-                width as c_int,
-                height as c_int,
-                PLANES as c_int,
-                std::ptr::null_mut(),
-            );
-            if mat.is_null() {
-                bail!("The upscaler ran out of memory.");
-            }
-            for (index, source) in input.chunks_exact(plane).enumerate() {
-                // The planes of a mat are padded, so each has its own address.
-                let target = (functions.mat_channel_data)(mat, index as c_int).cast::<f32>();
-                std::ptr::copy_nonoverlapping(source.as_ptr(), target, plane);
-            }
+        let allocator = self.pool.as_ref().map_or(std::ptr::null_mut(), |p| p.raw);
+        // SAFETY: the allocator is alive, as the mat holds the pool.
+        let mat = unsafe { (functions.mat_create_3d)(w, h, PLANES as c_int, allocator) };
+        if mat.is_null() {
+            bail!("The upscaler ran out of memory.");
+        }
+        Ok(Input {
+            functions,
+            mat,
+            width,
+            height,
+            _pool: self.pool.clone(),
+        })
+    }
 
+    /// Makes `input` `scale` times larger. Several threads may call it at once.
+    pub fn run(&self, input: &Input) -> Result<Output> {
+        let functions = self.functions;
+        let (width, height) = (input.width, input.height);
+        // SAFETY: the extractor is destroyed on every path, and the input
+        // outlives it.
+        unsafe {
             let extractor = (functions.extractor_create)(self.raw);
             let mut result: Ptr = std::ptr::null_mut();
             let code = if extractor.is_null() {
                 -1
             } else {
-                match (functions.extractor_input)(extractor, c"data".as_ptr(), mat) {
+                match (functions.extractor_input)(extractor, c"data".as_ptr(), input.mat) {
                     0 => (functions.extractor_extract)(extractor, c"output".as_ptr(), &mut result),
                     code => code,
                 }
@@ -424,12 +467,12 @@ impl Net {
             if !extractor.is_null() {
                 (functions.extractor_destroy)(extractor);
             }
-            (functions.mat_destroy)(mat);
             let output = Output {
                 functions,
                 mat: result,
                 width: width * self.scale,
                 height: height * self.scale,
+                _pool: self.pool.clone(),
             };
             if code != 0 || output.mat.is_null() {
                 bail!("The upscaler failed ({code}).");
@@ -437,6 +480,81 @@ impl Net {
             output.check()?;
             Ok(output)
         }
+    }
+}
+
+/// Memory that ncnn keeps for the next mats, which saves the cost of fresh
+/// pages on every frame.
+struct Pool {
+    functions: &'static Functions,
+    raw: Ptr,
+}
+
+// SAFETY: the pool allocator of ncnn locks its lists.
+unsafe impl Send for Pool {}
+unsafe impl Sync for Pool {}
+
+impl Pool {
+    /// `None` when ncnn cannot make one.
+    fn new(functions: &'static Functions) -> Option<Self> {
+        // SAFETY: the struct that is returned starts with its `this` pointer,
+        // which is what the C++ method wants.
+        unsafe {
+            let raw = (functions.allocator_create_pool)();
+            if raw.is_null() {
+                return None;
+            }
+            if let Some(set) = functions.pool_size_drop_threshold {
+                // Few unused buffers are kept.
+                set(*raw.cast::<Ptr>(), 4);
+            }
+            Some(Self { functions, raw })
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // SAFETY: every mat and the net that use it hold this pool.
+        unsafe { (self.functions.allocator_destroy)(self.raw) };
+    }
+}
+
+/// The picture to make larger: three planes that are filled by the caller.
+pub struct Input {
+    functions: &'static Functions,
+    mat: Ptr,
+    width: usize,
+    height: usize,
+    /// Keeps the memory of the mat valid until it is destroyed.
+    _pool: Option<Arc<Pool>>,
+}
+
+// SAFETY: the memory is owned by this value.
+unsafe impl Send for Input {}
+
+impl Input {
+    /// The three planes, each `width * height` floats, row after row. The mat
+    /// is not cleared, so every element has to be written before `run`.
+    pub fn planes(&mut self) -> [&mut [f32]; PLANES] {
+        let len = self.width * self.height;
+        std::array::from_fn(|index| {
+            // SAFETY: the mat was made as 3D with this size and 4-byte
+            // elements, so each channel has at least `len` floats. The planes
+            // are padded, so they do not overlap, and `&mut self` stops other
+            // access.
+            unsafe {
+                let data = (self.functions.mat_channel_data)(self.mat, index as c_int);
+                std::slice::from_raw_parts_mut(data.cast::<f32>(), len)
+            }
+        })
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        // SAFETY: the mat is owned by this value.
+        unsafe { (self.functions.mat_destroy)(self.mat) };
     }
 }
 
@@ -454,6 +572,7 @@ pub struct Output {
     mat: Ptr,
     pub width: usize,
     pub height: usize,
+    _pool: Option<Arc<Pool>>,
 }
 
 // SAFETY: the memory is owned by this value and only read.
