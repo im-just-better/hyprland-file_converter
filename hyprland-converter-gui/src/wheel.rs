@@ -179,11 +179,14 @@ impl Status {
                 other => break other,
             }
         };
+        // A window that was closed does not show what went wrong on the way.
+        let noted = job.noted();
+        let body = noted.as_deref();
         match outcome {
-            Ok(Ok(path)) => notifier.finish(&format!("Saved {}", file_name(&path))),
+            Ok(Ok(path)) => notifier.finish(&format!("Saved {}", file_name(&path)), body),
             Ok(Err(_)) if job.is_cancelled() => notifier.close(),
-            Ok(Err(message)) => notifier.finish(&format!("Upscaling failed: {message}")),
-            Err(_) => notifier.finish("Upscaling failed: stopped unexpectedly."),
+            Ok(Err(message)) => notifier.finish(&format!("Upscaling failed: {message}"), body),
+            Err(_) => notifier.finish("Upscaling failed: stopped unexpectedly.", body),
         }
     }
 
@@ -527,7 +530,8 @@ impl WheelApp {
             } => {
                 let title = format!("Upscaling {}…", scale_text(*scale));
                 text(UPSCALING_TITLE_Y, 13.0, ACCENT, &title);
-                let elapsed = started.elapsed().as_secs_f32();
+                // From the latest start, when the work had to begin again.
+                let elapsed = job.elapsed_since(*started);
                 let fraction = job.fraction();
                 let left = time_left(elapsed, fraction);
                 // Something the user should know: shown while nothing else is,
@@ -1209,19 +1213,43 @@ mod tests {
                 assert!(corner.distance(center) < CENTER_RADIUS);
             }
             // What the user is told while it runs, in place of the hint to cancel.
+            let mut too_wide = Vec::new();
             for note in [
                 "First time: testing your graphics card…",
-                "The graphics card failed: this is slow",
+                "The graphics card failed: using the processor",
                 "No graphics card found: this is slow",
+                "Your processor is faster than the card",
                 "Old AMD card: needs the amdgpu driver",
                 "AMD driver failed the test: update it",
                 "For your NVIDIA card install nvidia-utils",
+                "For your NVIDIA card install nvidia-470xx-utils",
+                "For your NVIDIA card install nvidia-580xx-utils",
+                "No NVIDIA driver: install nvidia-580xx-dkms",
+                "No NVIDIA driver: install nvidia-470xx-dkms",
+                "For your NVIDIA card install libnvidia-gl-580",
+                "For your NVIDIA card install nvidia-vulkan-icd",
+                "For your AMD card install mesa-vulkan-drivers",
+                "Your NVIDIA card is too old for Vulkan",
+                "NVIDIA driver updated: restart your PC",
+                "No access to Intel card: join group render",
+                "No access to AMD card: join group render",
+                "No driver for your NVIDIA card",
+                "Install vulkan-icd-loader",
+                "The Vulkan loader is missing",
+                "NVIDIA driver crashed: trying again",
+                "NVIDIA driver crashed: using the processor",
+                "Graphics driver crashed: using the processor",
+                "NVIDIA card failed: using the AMD one",
+                "NVIDIA card failed: using another one",
             ] {
                 let room = center_room(UPSCALING_HINT_Y, 10.5);
-                assert!(text_width(ctx, note, 10.5) <= room, "{note}");
                 let caption = center_room(UPSCALING_BAR_Y + 21.0, 10.5);
-                assert!(text_width(ctx, note, 10.5) <= caption, "{note}");
+                let width = text_width(ctx, note, 10.5);
+                if width > room.min(caption) {
+                    too_wide.push(format!("{note} ({width} of {})", room.min(caption)));
+                }
             }
+            assert!(too_wide.is_empty(), "{too_wide:#?}");
             // Pills and lines do not run into each other.
             let bar = center.y + UPSCALING_BAR_Y + 21.0 + 6.0;
             assert!(pill.top() > bar && pill.top() > center.y + UPSCALING_HINT_Y + 6.0);

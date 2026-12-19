@@ -731,7 +731,7 @@ impl Stop<'_> {
 
 /// Everything the threads share.
 struct Shared<'a, T> {
-    up: &'a Upscaler,
+    up: &'a Upscaler<'a>,
     stop: Stop<'a>,
     size: (usize, usize),
     pool: Arc<Pool<T>>,
@@ -1557,10 +1557,12 @@ mod tests {
         upscale(&up, &input, &output).unwrap();
         assert_eq!(count_frames(&output), 20);
         assert!(up.reloads() >= 1);
-        // For good: the error says so, after three tries.
+        // For good: after three tries the processor does the rest of the video.
         up.broken.store(2, std::sync::atomic::Ordering::SeqCst);
-        let err = upscale(&up, &input, &dir.join("again.mp4")).unwrap_err();
-        assert_eq!(err.to_string(), "The graphics card stopped working.");
+        let again = dir.join("again.mp4");
+        upscale(&up, &input, &again).unwrap();
+        assert!(!up.on_gpu());
+        assert_eq!(count_frames(&again), 20);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

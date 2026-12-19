@@ -105,6 +105,7 @@ It ships as a self-contained AppImage.
 | `ncnn.rs` | the thin wrapper around the ncnn library: graphics instance, network, one run |
 | `tuning.rs` | finds the fastest settings that are right on this graphics card |
 | `graphics.rs` | cards and drivers of the system, hints, `--graphics` |
+| `worker.rs` | the process that upscaling runs in, and what to do when it crashes |
 | `upscale.rs` | tiles, borders, number formats, recovery from a lost graphics card, changed areas |
 | `upscale_image.rs` | upscaling picture files and GIF animations |
 | `upscale_video.rs` | upscaling video: decoder, workers, encoder |
@@ -120,13 +121,23 @@ It ships as a self-contained AppImage.
   card; it is loaded with `dlopen` (`ncnn.rs`), so the program starts and converts
   without it, and the AppImage carries it in `usr/lib`.
 - **Tiles.** A picture is cut into near-equal tiles of at most 1920 × 1088 pixels
-  (512 × 512 on an integrated card or the processor), also limited so that the
+  (512 × 512 on the processor), also limited so that the
   tiles in flight use at most half of the graphics memory. Each tile gets `PAD` = 14 pixels of real neighbours, or
   `EDGE` = 6 where it only repeats the edge of the picture, which is cut off again.
-  A tile that fails is tried in quarters down to 64 pixels.
+  A tile that fails is tried in quarters down to 64 pixels, and when the quarters
+  work (too little memory) the tiles after it are smaller at once.
 - **One run at a time.** Two runs on the card at once made the graphics driver
   fail now and then; the second thread only prepares the next tile. It costs
-  10 to 15% of the speed.
+  10 to 15% of the speed. A lock on `$XDG_RUNTIME_DIR/hyprland-converter.card`
+  makes other wheels take turns too.
+- **A process of its own** (`worker.rs`). A driver that crashes takes its process
+  with it, so upscaling runs in `--upscale-worker`, which reports its progress, the
+  notes and what it is doing on the card, a line each. A crash in a test skips that
+  setting, the first crash at work tries the card once more, and the next one, or one
+  while the driver starts, goes to the processor, where no driver is loaded at all.
+  A watchdog ends a worker whose driver does not answer (30 s to start, 120 s to load,
+  60 s for a run). The worker and its ffmpegs share a process group and die with the
+  wheel, whatever ends it. `--graphics` works the same way.
 - **Settings per card** (`tuning.rs`). Which way of calculating is fast and right
   depends on the card and driver, so each one that the card claims to support is tried
   on it at the first use: `safe` (Winograd, 32 bits), `half` (Winograd, 16 bits) and
@@ -134,29 +145,40 @@ It ships as a self-contained AppImage.
   and newer). The result is compared with the processor's, far from the origin where
   errors of coordinates show. The fastest right one is kept in
   `~/.cache/hyprland-converter/graphics.json` until the driver, ncnn or the test
-  changes. Nothing right means the processor. A setting that the program died in
-  twice (a driver crash) is skipped; the mark `trying` in the file tells.
+  changes. Nothing right means the next card, if there is one, and then the processor. A
+  card that needs more than 1000 ns a pixel is compared with the processor, which is
+  taken when it is 1.3 times faster. A small first run makes the test picture fit slow
+  cards. A setting that crashed the driver in the test, or twice at work, is skipped.
 - **`31=1`.** The layers after the last convolution have it in the `.param` files,
   which keeps them at 32 bits: coordinates in 16 bits drew stripes.
 - **Time limit.** The measured speed also limits the tile, so that one run takes
   at most 0.4 s: amdgpu resets a card that is busy for too long.
 - **Drivers** (`ncnn.rs`, `graphics.rs`). Of several drivers for one AMD card RADV is
-  taken, then AMDVLK, then AMDGPU-PRO. Software drivers are never used. The cards in
-  `/sys/class/drm` are compared with those that Vulkan shows, which tells what is
-  missing: the wheel and the notification name the package to install.
-  `--graphics` prints all of it.
+  taken, then AMDVLK, then AMDGPU-PRO. Software drivers are never used. The cards in `/sys/bus/pci/devices` are compared
+  with those that Vulkan shows, which tells what is missing: the wheel and the
+  notification name the package to install, or say that the user may not open the
+  card (group `render`). `--graphics` prints all of it.
+- **NVIDIA series.** Nothing depends on the number of the driver: it is part of the
+  key of the test, so every version is tested afresh. The number only matters for
+  the hints: Kepler needs 470, Maxwell to Volta 580, Turing and newer the current
+  one, and a loaded module of another version than the libraries needs a restart.
 - **Testing without the card.** Mesa's `amdgpu_noop_drm_shim` (`-Dtools=drm-shim`,
   `AMDGPU_GPU_ID=navi31`) lets the real RADV run without an AMD card. It compiles the
-  shaders but calculates nothing. llvmpipe calculates, with
-  `HYPRLAND_CONVERTER_SOFTWARE_CARD=1` in a debug build.
+  shaders but calculates nothing. Intel's is `intel_noop_drm_shim` (`INTEL_STUB_GPU_PLATFORM=dg2`). llvmpipe
+  calculates, with `HYPRLAND_CONVERTER_SOFTWARE_CARD=1` in a debug build.
+- **Breaking it on purpose** (debug builds). `--upscale 2|4 <file>` does what the
+  wheel does, and `HYPRLAND_CONVERTER_BREAK` is one of `start`, `test-half`,
+  `test-matrix`, `run:N`, `once:run:N` (with a new file in
+  `HYPRLAND_CONVERTER_BREAK_ONCE`), `lost:N` and `hang` (with
+  `HYPRLAND_CONVERTER_WATCHDOG=4`). Set `XDG_CACHE_HOME` too, or your real card is
+  marked as crashing.
 - **Reused memory.** The input is written straight into memory of ncnn, which a pool
   keeps for the next frame. New pages cost 10 ms per 1080p frame at 2×, 35 ms at 4×.
 - **What is left.** The card is busy for about 90% of a video's time, nearly all of
   it in the convolutions. `bench_upscale` in `upscale_video.rs` measures whole files.
 - **A lost card** (suspend, driver reset): when even the smallest tile fails, the
   network and the graphics instance are destroyed and loaded again after a pause
-  of 1, 3 and 10 seconds, at most three times without a tile that worked. After
-  that a picture is done on the processor, and a video fails with an error.
+  of 1, 3 and 10 seconds, at most three times without a tile that worked. After that the processor does the rest, from the same frame on.
 - **Color.** 8 and 16 bit samples; alpha is made larger as a gray picture after
   the hidden color of transparent pixels was spread to its neighbours; GIFs keep
   the palette of the original frames and dither each frame as soon as it is made.
@@ -282,7 +304,7 @@ the [usage guide](USAGE.md) for everything else.
 
 `cargo test` covers upscaling (sizes, formats, 16 bits, transparency, GIFs, seams
 between tiles, a lost card, video with sound, subtitles, HDR and rotation,
-cancelling), the notifications against a private bus with a fake service, the
+cancelling), crashes of the worker (with a script in its place), the notifications against a private bus with a fake service, the
 texts and buttons of the wheel, and file type detection, image conversion (every pixel type to
 every format, transparency, camera rotation), unusual videos and songs, 3D round-trips (OBJ → OBJ/STL/PLY/GLB), video → GIF, video → audio,
 URI-list parsing, wheel format/output naming, YouTube URL normalization,

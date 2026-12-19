@@ -186,14 +186,25 @@ pub fn convert_file(input: &Path, output: &Path, options: ConvertOptions, job: &
 
 /// Makes a picture or a video `scale` times larger, in the format of the extension of
 /// `output`, which is handled like for `convert_file`.
+/// The work runs in a process of its own, so that a crash in a graphics driver
+/// does not end this one (`worker`); the tests run it here.
 pub fn upscale_file(input: &Path, output: &Path, scale: Scale, job: &Job) -> Result<()> {
     with_output(input, output, job, |input, output| {
-        match Kind::from_path(input) {
-            Kind::Image => upscale_image::upscale_picture(input, output, scale, job),
-            Kind::Video => upscale_video::upscale_video(input, output, scale, job),
-            _ => bail!("Unsupported file type"),
+        if cfg!(test) {
+            upscale_in_process(input, output, scale, job)
+        } else {
+            crate::worker::upscale(input, output, scale, job)
         }
     })
+}
+
+/// What the worker does: upscales in this process.
+pub fn upscale_in_process(input: &Path, output: &Path, scale: Scale, job: &Job) -> Result<()> {
+    match Kind::from_path(input) {
+        Kind::Image => upscale_image::upscale_picture(input, output, scale, job),
+        Kind::Video => upscale_video::upscale_video(input, output, scale, job),
+        _ => bail!("Unsupported file type"),
+    }
 }
 
 /// The extension of the file that upscaling `input` makes: a picture keeps its
@@ -232,7 +243,7 @@ pub fn upscale_limit(input: &Path, size: (u32, u32), scale: Scale) -> Result<(),
 
 /// Runs `work` on absolute paths, and removes `output` unless it succeeded
 /// without being cancelled.
-fn with_output(
+pub(crate) fn with_output(
     input: &Path,
     output: &Path,
     job: &Job,

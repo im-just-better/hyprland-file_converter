@@ -35,6 +35,7 @@ mod upscale_video;
 mod wayland;
 mod wheel;
 mod window;
+mod worker;
 mod youtube;
 
 #[derive(Debug, PartialEq)]
@@ -53,6 +54,14 @@ enum Mode {
     HoldMount,
     /// Prints the graphics card, its driver and how upscaling runs on it.
     Graphics,
+    /// Hidden: upscales one file for the program that started it, so that a
+    /// driver that crashes ends only this process. See `worker`.
+    UpscaleWorker(Vec<OsString>),
+    /// Hidden: what `--graphics` runs in, for the same reason.
+    GraphicsWorker,
+    /// Hidden, in builds for development: upscales a file the way the wheel does.
+    #[cfg(debug_assertions)]
+    Upscale(upscale::Scale, PathBuf),
     Help,
 }
 
@@ -74,6 +83,14 @@ fn parse_mode(args: &[OsString]) -> Result<Mode, CliError> {
         Some("--daemon") => Ok(Mode::Daemon),
         Some("--hold-mount") => Ok(Mode::HoldMount),
         Some("--graphics") => Ok(Mode::Graphics),
+        Some("--upscale-worker") => Ok(Mode::UpscaleWorker(args[1..].to_vec())),
+        Some("--graphics-worker") => Ok(Mode::GraphicsWorker),
+        #[cfg(debug_assertions)]
+        Some("--upscale") => match (args.get(1).and_then(|arg| arg.to_str()), args.get(2)) {
+            (Some("2"), Some(file)) => Ok(Mode::Upscale(upscale::Scale::Two, file.into())),
+            (Some("4"), Some(file)) => Ok(Mode::Upscale(upscale::Scale::Four, file.into())),
+            _ => Err(CliError::UnknownOption("--upscale".into())),
+        },
         Some("--help") | Some("-h") => Ok(Mode::Help),
         Some(arg) if arg.starts_with('-') => Err(CliError::UnknownOption(arg.to_owned())),
         _ if args.is_empty() => Ok(Mode::Daemon),
@@ -148,9 +165,13 @@ fn run_mode(mode: Mode) -> anyhow::Result<()> {
             // Ctrl+C in the middle of a test must not look like a driver crash.
             let job = std::sync::Arc::new(job::Job::default());
             job::cancel_on_termination(&job);
-            println!("{}", graphics::report(&job));
+            println!("{}", worker::graphics(&job));
             Ok(())
         }
+        Mode::UpscaleWorker(args) => worker::leave(worker::run_upscale(&args)),
+        Mode::GraphicsWorker => worker::leave(worker::run_graphics()),
+        #[cfg(debug_assertions)]
+        Mode::Upscale(scale, file) => worker::try_upscale(scale, &file),
         Mode::Help => {
             println!("{HELP}");
             Ok(())
@@ -183,10 +204,18 @@ fn main() -> anyhow::Result<()> {
         }
         Err(CliError::BadFile(file, reason)) => reject_file(&file, &reason),
     };
-    if !matches!(
+    let windowless = matches!(
         mode,
-        Mode::Daemon | Mode::HoldMount | Mode::Graphics | Mode::Help
-    ) {
+        Mode::Daemon
+            | Mode::HoldMount
+            | Mode::Graphics
+            | Mode::UpscaleWorker(_)
+            | Mode::GraphicsWorker
+            | Mode::Help
+    );
+    #[cfg(debug_assertions)]
+    let windowless = windowless || matches!(mode, Mode::Upscale(..));
+    if !windowless {
         // Xlib reads thousands of accent combinations at startup, which takes as
         // long as everything else. Links are the only text typed into a wheel.
         // SAFETY: no other threads exist yet.
@@ -225,6 +254,34 @@ mod tests {
             parse_mode(&flags(&["--foo"])),
             Err(CliError::UnknownOption("--foo".into()))
         );
+    }
+
+    #[test]
+    fn the_hidden_modes_take_what_follows_as_it_is() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = OsString::from_vec(b"in-\xff.png".to_vec());
+        let mut line = flags(&["--upscale-worker", "auto", "2"]);
+        line.push(odd.clone());
+        line.push("/out.png".into());
+        assert_eq!(
+            parse_mode(&line),
+            Ok(Mode::UpscaleWorker(line[1..].to_vec()))
+        );
+        assert_eq!(
+            parse_mode(&flags(&["--graphics-worker"])),
+            Ok(Mode::GraphicsWorker)
+        );
+        // Not offered to the user.
+        assert!(!HELP.contains("worker"));
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                parse_mode(&flags(&["--upscale", "4", "a.png"])),
+                Ok(Mode::Upscale(upscale::Scale::Four, "a.png".into()))
+            );
+            assert!(parse_mode(&flags(&["--upscale", "3", "a.png"])).is_err());
+            assert!(parse_mode(&flags(&["--upscale", "2"])).is_err());
+        }
     }
 
     #[test]

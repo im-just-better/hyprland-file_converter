@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Changes when the test or the file changes, so that old results are not used.
-const TEST: u32 = 1;
+const TEST: u32 = 2;
 /// Settings that were being tried when the process died this many times (the
 /// driver crashed) are not tried again.
 const CRASHES_ALLOWED: u32 = 2;
@@ -28,6 +28,16 @@ const FASTER: f64 = 0.95;
 /// A first run that takes longer than this is not repeated.
 const WARM_UP_LIMIT: Duration = Duration::from_millis(400);
 const PICTURE_HEIGHT: usize = 256;
+/// One run of the test may take this long at most, as for real work.
+const TEST_RUN_LIMIT: f64 = 0.4;
+/// The probe that comes first: it warms the card up and tells how fast it is.
+const PROBE: (usize, usize) = (256, 96);
+/// The widest the test picture is made smaller for a slow card.
+const NARROWEST: usize = 512;
+/// A card slower than this (nanoseconds per pixel) is compared with the
+/// processor, and the processor is taken when it is this many times faster.
+const SLOW_CARD: f64 = 1000.0;
+const PROCESSOR_FASTER: f64 = 1.3;
 /// The processor enlarges only this much of the picture's bottom right corner.
 const CROP: usize = 96;
 /// Result pixels (times the scale) at the left and top of the crop that are not
@@ -36,6 +46,15 @@ const SKIP: usize = 20;
 const MEAN_LIMIT: f64 = 1.0 / 255.0;
 const MAX_LIMIT: f64 = 24.0 / 255.0;
 
+/// Why the processor was chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Nothing that the card does is right.
+    Wrong,
+    /// The card is slower than the processor.
+    Slow,
+}
+
 /// What to use on the card, and how fast it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Choice {
@@ -43,13 +62,29 @@ pub struct Choice {
     pub settings: Option<Settings>,
     /// Per input pixel, 0 if unknown.
     pub nanoseconds: f64,
+    /// For the processor: the reason.
+    pub why: Why,
 }
 
 impl Choice {
     const PROCESSOR: Self = Self {
         settings: None,
         nanoseconds: 0.0,
+        why: Why::Wrong,
     };
+
+    pub fn on_card(settings: Settings, nanoseconds: f64) -> Self {
+        Self {
+            settings: Some(settings),
+            nanoseconds,
+            why: Why::Wrong,
+        }
+    }
+
+    /// The card would be right but the processor is faster.
+    pub fn slow(&self) -> bool {
+        self.settings.is_none() && self.why == Why::Slow
+    }
 }
 
 /// What one try of one setting came to.
@@ -78,14 +113,23 @@ pub fn choose(
     if let Some(choice) = remembered(&MEMO) {
         return Ok(choice);
     }
-    let mut tester = Tester::new(scale, tile);
+    let mut tester = Tester::new(scale, tile, gpu.clone());
+    let _scope = crate::worker::tuning_scope();
     let (choice, certain) = resolve(
         &Store::standard(),
         &key,
         (gpu.half, gpu.matrix),
         cancelled,
         testing,
-        &mut |settings| tester.measure(settings, cancelled),
+        &mut |settings| {
+            // The parent learns which setting a crash happened in.
+            crate::worker::testing(settings.name(), &key);
+            crate::worker::break_at(&format!("test-{}", settings.name()));
+            let measured = tester.measure(settings, cancelled);
+            crate::worker::tested();
+            measured
+        },
+        &mut || tester_processor(scale),
     )?;
     if certain {
         MEMO.lock()
@@ -96,8 +140,26 @@ pub fn choose(
     Ok(choice)
 }
 
-/// Everything that makes an earlier result invalid when it differs.
-fn key(scale: Scale, gpu: &Gpu) -> String {
+/// The nanoseconds per pixel of the processor on a small picture, best of two.
+fn tester_processor(scale: Scale) -> Result<f64> {
+    let net = Net::load(scale, None)?;
+    let (width, height) = (PICTURE_HEIGHT, PICTURE_HEIGHT);
+    let mut input = net.input(width, height)?;
+    for (plane, data) in input.planes().into_iter().zip(picture(width, height)) {
+        plane.copy_from_slice(&data);
+    }
+    let mut best = Duration::MAX;
+    for _ in 0..2 {
+        let start = Instant::now();
+        net.run(&input)?;
+        best = best.min(start.elapsed());
+    }
+    Ok(best.as_secs_f64() * 1e9 / (width * height) as f64)
+}
+
+/// Everything that makes an earlier result invalid when it differs. Also how
+/// the parent of a worker names the card that crashed.
+pub fn key(scale: Scale, gpu: &Gpu) -> String {
     format!(
         "{:04x}:{:04x}|{}|{}|{}|ncnn {}|{}x|test {TEST}",
         gpu.vendor,
@@ -119,6 +181,7 @@ fn resolve(
     cancelled: &(dyn Fn() -> bool + Sync),
     testing: &dyn Fn(),
     run: &mut dyn FnMut(Settings) -> Result<Measured>,
+    processor: &mut dyn FnMut() -> Result<f64>,
 ) -> Result<(Choice, bool)> {
     if let Some(choice) = store.entry(key).choice {
         return Ok((choice, true));
@@ -170,13 +233,24 @@ fn resolve(
     }
 
     let (choice, certain) = match pick(&results) {
-        Some((settings, nanoseconds)) => (
-            Choice {
-                settings: Some(settings),
-                nanoseconds,
-            },
-            true,
-        ),
+        Some((settings, nanoseconds)) => {
+            let choice = Choice::on_card(settings, nanoseconds);
+            if nanoseconds > SLOW_CARD
+                && !cancelled()
+                && faster_on_processor(nanoseconds, processor)
+            {
+                (
+                    Choice {
+                        settings: None,
+                        nanoseconds: 0.0,
+                        why: Why::Slow,
+                    },
+                    true,
+                )
+            } else {
+                (choice, true)
+            }
+        }
         // Errors say nothing about the pixels: try again another time.
         None => (Choice::PROCESSOR, !errors),
     };
@@ -185,6 +259,12 @@ fn resolve(
         store.save(key, &entry);
     }
     Ok((choice, certain))
+}
+
+/// Whether the processor is clearly faster than a card that needs
+/// `nanoseconds` a pixel. A processor that cannot be timed changes nothing.
+fn faster_on_processor(nanoseconds: f64, processor: &mut dyn FnMut() -> Result<f64>) -> bool {
+    processor().is_ok_and(|cpu| cpu > 0.0 && cpu * PROCESSOR_FASTER <= nanoseconds)
 }
 
 /// The fastest of the correct ones. Later ones are less safe, and must be at
@@ -204,6 +284,45 @@ fn pick(results: &[(Settings, Measured)]) -> Option<(Settings, f64)> {
 // The file
 // ---------------------------------------------------------------------------
 
+/// Records that the program died while `name` was in use on the card `key`
+/// (a driver crash). When it is `certain` that this setting did it (it was
+/// being tested), it is skipped at once; else it takes two. A choice that has
+/// crashed too often is dropped, so that the next start tests again without it.
+pub fn crashed(key: &str, name: &str, certain: bool) {
+    crashed_in(&Store::standard(), key, name, certain);
+}
+
+fn crashed_in(store: &Store, key: &str, name: &str, certain: bool) {
+    // The same lock as for testing, so that two wheels do not overwrite each other.
+    let _lock = store.lock(&|| false);
+    let mut entry = store.entry(key);
+    let count = entry.crashes.entry(name.to_string()).or_default();
+    *count += if certain { CRASHES_ALLOWED } else { 1 };
+    let count = *count;
+    // The test is over, so the leftover mark must not count again.
+    entry.trying = None;
+    let chosen = entry
+        .choice
+        .and_then(|choice| choice.settings)
+        .map(Settings::name);
+    if count >= CRASHES_ALLOWED && chosen == Some(name) {
+        entry.choice = None;
+    }
+    store.save(key, &entry);
+}
+
+/// The names of the settings that crashed the driver of `key` so often that
+/// they are skipped.
+pub fn skipped(key: &str) -> Vec<String> {
+    Store::standard()
+        .entry(key)
+        .crashes
+        .into_iter()
+        .filter(|(_, count)| *count >= CRASHES_ALLOWED)
+        .map(|(name, _)| name)
+        .collect()
+}
+
 /// What is known of one card, in the file.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Entry {
@@ -220,11 +339,16 @@ impl Entry {
             .filter(|ns| ns.is_finite() && *ns >= 0.0)
             .unwrap_or(0.0);
         let choice = match value["choice"].as_str() {
-            Some("processor") => Some(Choice::PROCESSOR),
-            Some(name) => Settings::from_name(name).map(|settings| Choice {
-                settings: Some(settings),
-                nanoseconds,
+            Some("processor") => Some(Choice {
+                why: match value["why"].as_str() {
+                    Some("slow") => Why::Slow,
+                    _ => Why::Wrong,
+                },
+                ..Choice::PROCESSOR
             }),
+            Some(name) => {
+                Settings::from_name(name).map(|settings| Choice::on_card(settings, nanoseconds))
+            }
             None => None,
         };
         let crashes = value["crashes"]
@@ -248,6 +372,14 @@ impl Entry {
         if let Some(choice) = self.choice {
             let name = choice.settings.map_or("processor", Settings::name);
             map.insert("choice".into(), json!(name));
+            if choice.settings.is_none() {
+                let why = if choice.why == Why::Slow {
+                    "slow"
+                } else {
+                    "wrong"
+                };
+                map.insert("why".into(), json!(why));
+            }
             let rounded = (choice.nanoseconds * 10.0).round() / 10.0;
             map.insert("nanoseconds".into(), json!(rounded));
         }
@@ -375,20 +507,66 @@ fn cache_file(
 /// Runs the test picture on the card and compares it with the processor.
 struct Tester {
     scale: Scale,
-    size: (usize, usize),
+    gpu: Gpu,
+    /// The most that the card is given at once, which the test picture follows.
+    tile: (usize, usize),
+    /// Chosen by the first probe, and the same for every setting, so that the
+    /// processor's result can be reused.
+    size: Option<(usize, usize)>,
     picture: Option<[Vec<f32>; 3]>,
     /// What the processor made of the bottom right corner of the picture.
     reference: Option<[Vec<f32>; 3]>,
 }
 
+/// The size of the test picture for a card that needs `nanoseconds` a pixel
+/// (as the probe showed), for a `tile` that it is to work on. Normally as wide
+/// as the tile and 256 high; where one run would take longer than the limit
+/// first lower (not below the corner that is compared), then narrower (not
+/// below 512, nor wider than the tile).
+fn test_size(tile: (usize, usize), nanoseconds: f64) -> (usize, usize) {
+    let width = tile.0.max(CROP);
+    let height = tile.1.clamp(CROP, PICTURE_HEIGHT);
+    if !nanoseconds.is_finite() || nanoseconds <= 0.0 {
+        return (width, height);
+    }
+    let room = (TEST_RUN_LIMIT * 1e9 / nanoseconds) as usize;
+    if width * height <= room {
+        return (width, height);
+    }
+    let lower = (room / width).clamp(CROP, height);
+    if width * lower <= room {
+        return (width, lower);
+    }
+    let narrower = (room / lower).clamp(NARROWEST.min(width), width);
+    (narrower, lower)
+}
+
 impl Tester {
-    fn new(scale: Scale, tile: (usize, usize)) -> Self {
+    fn new(scale: Scale, tile: (usize, usize), gpu: Gpu) -> Self {
         Self {
             scale,
-            size: (tile.0.max(CROP), tile.1.clamp(CROP, PICTURE_HEIGHT)),
+            gpu,
+            tile,
+            size: None,
             picture: None,
             reference: None,
         }
+    }
+
+    /// A run on a small picture, which warms the card up. Its time decides how
+    /// large the test picture can be.
+    fn probe(net: &Net, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<f64> {
+        let (width, height) = PROBE;
+        let mut input = net.input(width, height)?;
+        for (plane, data) in input.planes().into_iter().zip(picture(width, height)) {
+            plane.copy_from_slice(&data);
+        }
+        if cancelled() {
+            bail!("Cancelled");
+        }
+        let start = Instant::now();
+        net.run(&input)?;
+        Ok(start.elapsed().as_secs_f64() * 1e9 / (width * height) as f64)
     }
 
     fn measure(
@@ -396,10 +574,14 @@ impl Tester {
         settings: Settings,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Measured> {
-        let (width, height) = self.size;
         let scale = self.scale;
+        let net = Net::load(scale, Some((self.gpu.clone(), settings)))?;
+        let probed = Self::probe(&net, cancelled)?;
+        let size = *self
+            .size
+            .get_or_insert_with(|| test_size(self.tile, probed));
+        let (width, height) = size;
         let picture = self.picture.get_or_insert_with(|| picture(width, height));
-        let net = Net::load(scale, Some(settings))?;
         let mut input = net.input(width, height)?;
         for (plane, data) in input.planes().into_iter().zip(picture.iter()) {
             plane.copy_from_slice(data);
@@ -421,7 +603,7 @@ impl Tester {
             Some(reference) => reference,
             None => self
                 .reference
-                .insert(processor_result(scale, picture, self.size)?),
+                .insert(processor_result(scale, picture, size)?),
         };
         let correct = agrees(
             planes,
@@ -549,13 +731,21 @@ mod tests {
         results: &[(&str, Result<Measured>)],
     ) -> (Result<(Choice, bool)>, Vec<&'static str>) {
         let ran = RefCell::new(Vec::new());
-        let outcome = resolve(store, key, caps, &|| false, &|| {}, &mut |settings| {
-            ran.borrow_mut().push(settings.name());
-            match results.iter().find(|(name, _)| *name == settings.name()) {
-                Some((_, Ok(measured))) => Ok(*measured),
-                _ => bail!("fails"),
-            }
-        });
+        let outcome = resolve(
+            store,
+            key,
+            caps,
+            &|| false,
+            &|| {},
+            &mut |settings| {
+                ran.borrow_mut().push(settings.name());
+                match results.iter().find(|(name, _)| *name == settings.name()) {
+                    Some((_, Ok(measured))) => Ok(*measured),
+                    _ => bail!("fails"),
+                }
+            },
+            &mut || bail!("no processor"),
+        );
         (outcome, ran.into_inner())
     }
 
@@ -672,6 +862,7 @@ mod tests {
                     calls.set(calls.get() + 1);
                     right(100.0)
                 },
+                &mut || bail!("no processor"),
             )
             .unwrap()
         };
@@ -775,15 +966,22 @@ mod tests {
                 stop.store(true, Ordering::SeqCst);
                 right(100.0)
             },
+            &mut || bail!("no processor"),
         );
         assert_eq!(outcome.unwrap_err().to_string(), "Cancelled");
         let entry = store.entry("k");
         assert_eq!((entry.choice, entry.trying), (None, None));
 
         // Cancelled before anything started.
-        let outcome = resolve(&store, "k", (true, true), &|| true, &|| {}, &mut |_| {
-            panic!("must not run")
-        });
+        let outcome = resolve(
+            &store,
+            "k",
+            (true, true),
+            &|| true,
+            &|| {},
+            &mut |_| panic!("must not run"),
+            &mut || panic!("must not run"),
+        );
         assert!(outcome.is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -806,6 +1004,7 @@ mod tests {
             &|| asked.fetch_add(1, Ordering::SeqCst) >= 3,
             &|| {},
             &mut |_| panic!("must not run"),
+            &mut || panic!("must not run"),
         );
         assert!(outcome.is_err());
         assert!(asked.load(Ordering::SeqCst) >= 4);
@@ -845,10 +1044,7 @@ mod tests {
     #[test]
     fn entries_survive_a_round_trip() {
         let entry = Entry {
-            choice: Some(Choice {
-                settings: Some(Settings::HALF),
-                nanoseconds: 131.2,
-            }),
+            choice: Some(Choice::on_card(Settings::HALF, 131.2)),
             trying: Some("matrix".into()),
             crashes: BTreeMap::from([("matrix".to_string(), 1)]),
         };
@@ -949,6 +1145,144 @@ mod tests {
         let mut inside = card;
         inside[at(SKIP * scale, SKIP * scale)] += 0.5;
         assert!(!test(&inside));
+    }
+
+    #[test]
+    fn a_crash_is_recorded_and_a_certain_one_skips_the_setting_at_once() {
+        let (dir, store) = temp_store("crashed");
+        // The stored choice crashed in real work: once is not enough.
+        let chosen = Entry {
+            choice: Some(Choice::on_card(Settings::HALF, 50.0)),
+            ..Entry::default()
+        };
+        store.save("k", &chosen);
+        crashed_in(&store, "k", "half", false);
+        let entry = store.entry("k");
+        assert_eq!(entry.crashes["half"], 1);
+        assert!(entry.choice.is_some());
+        // The second one drops the choice, so that the next start tests again.
+        crashed_in(&store, "k", "half", false);
+        let entry = store.entry("k");
+        assert_eq!(entry.crashes["half"], 2);
+        assert_eq!(entry.choice, None);
+        let (outcome, ran) = run(
+            &store,
+            "k",
+            (true, true),
+            &[("safe", right(100.0)), ("matrix", right(80.0))],
+        );
+        assert_eq!(ran, ["safe", "matrix"]);
+        assert_eq!(picked(&outcome), (Some("matrix"), true));
+
+        // While testing it is certain, and the leftover mark goes, so that it
+        // does not count again when the test starts next time.
+        let testing = Entry {
+            trying: Some("matrix".into()),
+            ..Entry::default()
+        };
+        store.save("t", &testing);
+        crashed_in(&store, "t", "matrix", true);
+        let entry = store.entry("t");
+        assert_eq!((entry.crashes["matrix"], entry.trying), (2, None));
+        let (outcome, ran) = run(
+            &store,
+            "t",
+            (true, true),
+            &[
+                ("safe", right(100.0)),
+                ("half", right(90.0)),
+                ("matrix", right(1.0)),
+            ],
+        );
+        assert_eq!(ran, ["safe", "half"]);
+        assert_eq!(picked(&outcome), (Some("half"), true));
+        assert_eq!(store.entry("t").crashes["matrix"], 2);
+
+        // Another setting's crash leaves the choice alone, and files are kept.
+        let other = Entry {
+            choice: Some(Choice::on_card(Settings::SAFE, 10.0)),
+            ..Entry::default()
+        };
+        store.save("o", &other);
+        crashed_in(&store, "o", "matrix", true);
+        assert!(store.entry("o").choice.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slow_card_loses_to_a_processor_that_is_clearly_faster() {
+        let (dir, store) = temp_store("slow");
+        let go = |key: &str, card: f64, cpu: Option<f64>| {
+            let asked = Cell::new(0);
+            let outcome = resolve(
+                &store,
+                key,
+                (false, false),
+                &|| false,
+                &|| {},
+                &mut |_| right(card),
+                &mut || {
+                    asked.set(asked.get() + 1);
+                    cpu.ok_or_else(|| anyhow::anyhow!("fails"))
+                },
+            )
+            .unwrap();
+            (outcome.0, asked.get())
+        };
+        // A card that is not slow is not compared at all.
+        let (choice, asked) = go("fast", 900.0, Some(10.0));
+        assert_eq!((choice.settings, asked), (Some(Settings::SAFE), 0));
+        // Slow, and the processor needs 1.3 times less: the processor, for good.
+        let (choice, asked) = go("slow", 2600.0, Some(2000.0));
+        assert_eq!((choice.settings, choice.why, asked), (None, Why::Slow, 1));
+        assert!(choice.slow());
+        assert_eq!(store.entry("slow").choice, Some(choice));
+        // Not clearly faster, or not measurable: the card.
+        assert!(go("close", 2600.0, Some(2100.0)).0.settings.is_some());
+        assert!(go("unknown", 2600.0, None).0.settings.is_some());
+        // The file says why, and the reason survives a round trip.
+        let text = fs::read_to_string(dir.join("graphics.json")).unwrap();
+        let file: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["slow"]["choice"], "processor");
+        assert_eq!(file["slow"]["why"], "slow");
+        assert_eq!(store.entry("slow").choice.unwrap().why, Why::Slow);
+        // Nothing right is a processor of the other kind.
+        let (outcome, _) = run(&store, "wrong", (false, false), &[("safe", wrong(1.0))]);
+        let (choice, _) = outcome.unwrap();
+        assert_eq!((choice.settings, choice.why), (None, Why::Wrong));
+        assert!(!choice.slow());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_test_picture_is_made_smaller_for_a_slow_card() {
+        let tile = (1920, 1088);
+        let time = |size: (usize, usize), ns: f64| (size.0 * size.1) as f64 * ns * 1e-9;
+        // Fast enough, or not known: the full width and 256 high.
+        assert_eq!(test_size(tile, 130.0), (1920, 256));
+        assert_eq!(test_size(tile, 0.0), (1920, 256));
+        assert_eq!(test_size(tile, f64::NAN), (1920, 256));
+        // Slower: lower first, and in time.
+        let lower = test_size(tile, 1000.0);
+        assert_eq!(lower.0, 1920);
+        assert!(lower.1 < 256 && lower.1 >= CROP, "{lower:?}");
+        assert!(time(lower, 1000.0) <= TEST_RUN_LIMIT);
+        // Even slower: not below 96 high, and then narrower, not below 512.
+        let narrow = test_size(tile, 5000.0);
+        assert_eq!(narrow.1, CROP);
+        assert!(narrow.0 < 1920 && narrow.0 >= NARROWEST, "{narrow:?}");
+        assert!(time(narrow, 5000.0) <= TEST_RUN_LIMIT);
+        assert_eq!(test_size(tile, 1e9), (NARROWEST, CROP));
+        // A smaller tile is never made wider, nor is the height raised.
+        assert_eq!(test_size((300, 100), 1e9), (300, CROP));
+        assert_eq!(test_size((300, 1000), 1.0), (300, 256));
+        assert_eq!(test_size((64, 64), 1.0), (CROP, CROP));
+    }
+
+    #[test]
+    fn the_test_was_changed() {
+        // Results of the old, larger test are not used.
+        assert_eq!(TEST, 2);
     }
 
     /// The real thing, on whatever card there is: it must pick something and

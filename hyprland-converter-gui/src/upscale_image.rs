@@ -6,9 +6,7 @@ use crate::convert::{
 };
 use crate::gif::{HALF, Palette, Rgb, TRANSPARENT, changes, dither};
 use crate::job::Job;
-use crate::upscale::{
-    Frame, Hooks, PAD, Rect, Sample, Scale, UpscaleFailed, Upscaler, changed_rect, paste,
-};
+use crate::upscale::{Frame, Hooks, PAD, Rect, Sample, Scale, Upscaler, changed_rect, paste};
 use anyhow::{Context, Result, anyhow, bail};
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageBuffer, ImageDecoder, ImageReader, RgbaImage};
@@ -30,39 +28,15 @@ pub fn upscale_picture(input: &Path, output: &Path, scale: Scale, job: &Job) -> 
     // Everything that can be known without the network comes first, as loading
     // it takes a moment.
     let lossy_webp = prepare(input, &extension_of(output), scale)?;
-    upscale_or_retry(
+    // A card that fails is no end for the picture: the upscaler goes on the
+    // processor by itself.
+    upscale_with(
         &Upscaler::for_job(scale, job)?,
         input,
         output,
         lossy_webp,
         job,
     )
-}
-
-/// A card that fails, say because the driver lost it, is not the end for a
-/// picture: the processor does it, slowly.
-fn upscale_or_retry(
-    up: &Upscaler,
-    input: &Path,
-    output: &Path,
-    lossy_webp: bool,
-    job: &Job,
-) -> Result<()> {
-    let result = upscale_with(up, input, output, lossy_webp, job);
-    let failed = result
-        .as_ref()
-        .is_err_and(|err| err.downcast_ref::<UpscaleFailed>().is_some());
-    if failed && up.on_gpu() && !job.is_cancelled() {
-        job.note(Some("The graphics card failed: this is slow".into()));
-        return upscale_with(
-            &Upscaler::on_cpu(up.scale())?,
-            input,
-            output,
-            lossy_webp,
-            job,
-        );
-    }
-    result
 }
 
 /// Refuses what cannot be upscaled. True for a lossy WebP.
@@ -1117,9 +1091,11 @@ mod tests {
 
     #[test]
     fn a_card_that_is_lost_comes_back_and_one_that_stays_lost_makes_the_processor_do_it() {
-        let Some((_turn, mut up)) = engine(Scale::Two) else {
+        let Some(_turn) = crate::upscale::testing::take_turn() else {
             return;
         };
+        let note = Job::default();
+        let mut up = Upscaler::for_job(Scale::Two, &note).unwrap();
         if !up.on_gpu() {
             return;
         }
@@ -1128,27 +1104,32 @@ mod tests {
         let (input, output) = (dir.join("in.png"), dir.join("out.png"));
         noisy(40, 30, 8).save(&input).unwrap();
         let steady = dir.join("steady.png");
-        upscale_or_retry(&up, &input, &steady, false, &Job::default()).unwrap();
+        upscale_with(&up, &input, &steady, false, &Job::default()).unwrap();
 
         // Lost once: the network is loaded again and the picture is the same.
         up.broken.store(1, std::sync::atomic::Ordering::SeqCst);
-        upscale_or_retry(&up, &input, &output, false, &Job::default()).unwrap();
+        upscale_with(&up, &input, &output, false, &Job::default()).unwrap();
         assert_eq!(up.reloads(), 1);
         assert!(up.on_gpu());
         let (steady, found) = (image::open(&steady).unwrap(), image::open(&output).unwrap());
         assert_eq!(max_difference(&steady, &found), 0);
 
-        // Lost for good: three new tries, and then the processor.
+        // Lost for good: three new tries, and then the processor, in place.
         up.broken.store(2, std::sync::atomic::Ordering::SeqCst);
-        // The smallest tile fails at once, so this does not try quarters for long.
+        let job = Job::default();
         let start = std::time::Instant::now();
-        upscale_or_retry(&up, &input, &output, false, &Job::default()).unwrap();
+        upscale_with(&up, &input, &output, false, &job).unwrap();
         assert!(start.elapsed().as_secs() < 20);
         assert_eq!(image::open(&output).unwrap().dimensions(), (80, 60));
+        assert!(!up.on_gpu());
+        assert_eq!(
+            note.noted().as_deref(),
+            Some("The graphics card failed: using the processor")
+        );
         // A cancelled job is not tried again.
         let job = Job::default();
         job.cancel();
-        let err = upscale_or_retry(&up, &input, &output, false, &job).unwrap_err();
+        let err = upscale_with(&up, &input, &output, false, &job).unwrap_err();
         assert_eq!(err.to_string(), "Cancelled");
         let _ = std::fs::remove_dir_all(&dir);
     }

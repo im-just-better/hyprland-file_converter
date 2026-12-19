@@ -151,13 +151,23 @@ impl Notifier {
         }
     }
 
-    /// Replaces the progress by the result, which stays like any message.
-    pub fn finish(&mut self, text: &str) {
+    /// Replaces the progress by the result, which stays like any message. The
+    /// body says what the user should know of how it went, such as a result
+    /// that the processor made because the card failed.
+    pub fn finish(&mut self, text: &str, body: Option<&str>) {
         let Some(connection) = &self.connection else {
             return;
         };
         let replaces = self.id.load(Ordering::SeqCst);
-        let _ = call_notify(connection, replaces, text, "", &[], HashMap::new(), -1);
+        let _ = call_notify(
+            connection,
+            replaces,
+            text,
+            body.unwrap_or_default(),
+            &[],
+            HashMap::new(),
+            -1,
+        );
     }
 
     /// Takes the notification away, as after a cancel.
@@ -369,7 +379,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         notifier.progress("Upscaling clip.mp4", 5, None);
         notifier.progress("Upscaling clip.mp4", 5, None);
-        notifier.finish("Saved clip_upscaled-2x.mp4");
+        notifier.finish("Saved clip_upscaled-2x.mp4", None);
 
         let found = calls(&log);
         let notify = |replaces, summary: &str, body: &str, actions: &[&str], value| Call::Notify {
@@ -445,7 +455,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         notifier.progress("Upscaling clip.mp4", 70, None);
         assert_eq!(count(), before + 1);
-        notifier.finish("Saved clip_upscaled-2x.mp4");
+        notifier.finish("Saved clip_upscaled-2x.mp4", None);
         assert_eq!(count(), before + 2);
 
         notifier.close();
@@ -483,6 +493,35 @@ mod tests {
     }
 
     #[test]
+    fn the_result_can_say_how_it_went() {
+        let Some((bus, _service, log)) = service() else {
+            return;
+        };
+        let mut notifier = Notifier::connect(
+            Some(bus.connect()),
+            "Upscaling clip.mp4",
+            0,
+            Arc::new(Job::default()),
+        );
+        notifier.finish(
+            "Saved clip_upscaled-2x.mp4",
+            Some("The graphics card failed: using the processor"),
+        );
+        notifier.finish("Upscaling failed: x", None);
+        let bodies: Vec<String> = calls(&log)
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Notify { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            ["0%", "The graphics card failed: using the processor", ""]
+        );
+    }
+
+    #[test]
     fn without_a_service_nothing_happens() {
         let Some(bus) = PrivateBus::start() else {
             return;
@@ -495,7 +534,7 @@ mod tests {
             Arc::new(Job::default()),
         );
         notifier.progress("Upscaling clip.mp4", 50, None);
-        notifier.finish("Saved x");
+        notifier.finish("Saved x", None);
         notifier.close();
         assert!(notifier.connection.is_none());
     }

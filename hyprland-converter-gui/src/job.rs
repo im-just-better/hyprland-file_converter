@@ -5,11 +5,31 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Once, Weak};
+use std::time::Instant;
 
 use nix::errno::Errno;
-use nix::sys::signal::{Signal, killpg};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::sys::wait::{Id, WaitPidFlag, waitid};
 use nix::unistd::Pid;
+
+/// Set only in the upscaling worker. Its programs then stay in the worker's own
+/// process group, so that the parent, which leads that group, can stop them all.
+static IN_GROUP: AtomicBool = AtomicBool::new(false);
+
+/// Makes programs started from now on share the process group of this process,
+/// and makes `cancel` signal them one by one.
+pub fn stay_in_group() {
+    IN_GROUP.store(true, Ordering::SeqCst);
+}
+
+/// Stops `pid`, and its group when it leads one.
+fn stop(pid: Pid) {
+    if IN_GROUP.load(Ordering::SeqCst) {
+        let _ = kill(pid, Signal::SIGKILL);
+    } else {
+        let _ = killpg(pid, Signal::SIGKILL);
+    }
+}
 
 /// Shared between the wheel and the worker: progress one way, cancellation the
 /// other.
@@ -24,6 +44,8 @@ pub struct Job {
     /// A line for the user about something that is not right, such as a slow
     /// graphics card.
     note: Mutex<Option<String>>,
+    /// When the present try began, after `restart`.
+    attempt: Mutex<Option<Instant>>,
 }
 
 impl Job {
@@ -49,11 +71,28 @@ impl Job {
         self.thousandths.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
+    /// Starts the progress again from 0, for work that is done again from the
+    /// beginning.
+    pub fn restart(&self) {
+        *self.attempt.lock().unwrap_or_else(|err| err.into_inner()) = Some(Instant::now());
+        self.thousandths.store(0, Ordering::Relaxed);
+    }
+
+    /// Seconds since `started`, or since the latest `restart` if that was later:
+    /// what the time left is estimated from.
+    pub fn elapsed_since(&self, started: Instant) -> f32 {
+        let attempt = *self.attempt.lock().unwrap_or_else(|err| err.into_inner());
+        attempt
+            .map_or(started, |at| at.max(started))
+            .elapsed()
+            .as_secs_f32()
+    }
+
     /// Stops the running program and everything it started at once.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         for pid in self.children.lock().unwrap().iter() {
-            let _ = killpg(*pid, Signal::SIGKILL);
+            stop(*pid);
         }
     }
 
@@ -118,17 +157,26 @@ impl Job {
         stdin: Stdio,
         stdout: Stdio,
     ) -> io::Result<Running<'_>> {
-        let mut child = command
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()?;
+        self.spawn_in(command, stdin, stdout, !IN_GROUP.load(Ordering::SeqCst))
+    }
+
+    fn spawn_in(
+        &self,
+        command: &mut Command,
+        stdin: Stdio,
+        stdout: Stdio,
+        own_group: bool,
+    ) -> io::Result<Running<'_>> {
+        command.stdin(stdin).stdout(stdout).stderr(Stdio::piped());
+        if own_group {
+            command.process_group(0);
+        }
+        let mut child = command.spawn()?;
         let pid = Pid::from_raw(child.id() as i32);
         self.children.lock().unwrap().push(pid);
         // `cancel` may have run before the pid was stored.
         if self.is_cancelled() {
-            let _ = killpg(pid, Signal::SIGKILL);
+            stop(pid);
         }
         let stderr = child.stderr.take();
         let errors = std::thread::spawn(move || {
@@ -148,14 +196,18 @@ impl Job {
 
     /// Waits for the program to exit, forgets its pid, and only then collects
     /// it: a pid that was collected could be reused and `cancel` would kill a
-    /// stranger. The lock is never held while waiting.
-    fn reap(&self, pid: Pid, child: &mut Child) -> io::Result<ExitStatus> {
+    /// stranger. The lock is never held while waiting. With `sweep` whatever is
+    /// left of its group is killed first, while the pid is still ours.
+    fn reap(&self, pid: Pid, child: &mut Child, sweep: bool) -> io::Result<ExitStatus> {
         let exited = loop {
             match waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
                 Err(Errno::EINTR) => {}
                 other => break other,
             }
         };
+        if sweep && !IN_GROUP.load(Ordering::SeqCst) {
+            let _ = killpg(pid, Signal::SIGKILL);
+        }
         self.children.lock().unwrap().retain(|other| *other != pid);
         let status = child.wait()?;
         exited.map_err(io::Error::from)?;
@@ -185,19 +237,27 @@ impl Running<'_> {
     pub fn kill(&self) {
         let children = self.job.children.lock().unwrap();
         if children.contains(&self.pid) {
-            let _ = killpg(self.pid, Signal::SIGKILL);
+            stop(self.pid);
         }
     }
 
     /// Waits for the exit. The inner error is what the program wrote to stderr.
-    pub fn finish(mut self) -> io::Result<Result<(), String>> {
-        let status = self.job.reap(self.pid, &mut self.child);
-        let errors = self.errors.join().unwrap_or_default();
-        Ok(if status?.success() {
+    pub fn finish(self) -> io::Result<Result<(), String>> {
+        let (status, errors) = self.finish_status(false)?;
+        Ok(if status.success() {
             Ok(())
         } else {
             Err(errors)
         })
+    }
+
+    /// Like `finish`, but gives the exit status (a signal says that the program
+    /// crashed) and the error output. With `sweep` everything that the program
+    /// left running in its group is killed once it has exited.
+    pub fn finish_status(mut self, sweep: bool) -> io::Result<(ExitStatus, String)> {
+        let status = self.job.reap(self.pid, &mut self.child, sweep);
+        let errors = self.errors.join().unwrap_or_default();
+        Ok((status?, errors))
     }
 }
 
@@ -401,6 +461,89 @@ mod tests {
         assert!(started.elapsed().as_secs() < 5);
         first.kill();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn progress_can_start_again_and_the_time_counts_from_the_latest_start() {
+        let job = Job::default();
+        job.report(0.6);
+        job.report(0.2);
+        assert_eq!(job.fraction(), 0.6);
+        let long_ago = Instant::now() - std::time::Duration::from_secs(100);
+        assert!(job.elapsed_since(long_ago) >= 100.0);
+        job.restart();
+        assert_eq!(job.fraction(), 0.0);
+        assert!(job.elapsed_since(long_ago) < 50.0);
+        job.report(0.3);
+        assert_eq!(job.fraction(), 0.3);
+        // A start later than the restart is the one that counts.
+        assert!(job.elapsed_since(Instant::now() + std::time::Duration::from_secs(5)) == 0.0);
+    }
+
+    #[test]
+    fn the_exit_status_tells_a_crash_and_a_sweep_kills_what_is_left() {
+        use std::os::unix::process::ExitStatusExt;
+        let job = Job::default();
+        let running = job
+            .spawn(&mut shell("kill -KILL $$"), Stdio::null(), Stdio::null())
+            .unwrap();
+        let (status, _) = running.finish_status(false).unwrap();
+        assert_eq!(status.signal(), Some(9));
+
+        // The program is gone, but left a program of its own behind.
+        let pid_file = std::env::temp_dir().join(format!("job-sweep-{}", std::process::id()));
+        let script = format!("sleep 20 & echo $! > {}; exit 3", pid_file.display());
+        let running = job
+            .spawn(&mut shell(&script), Stdio::null(), Stdio::null())
+            .unwrap();
+        let (status, _) = running.finish_status(true).unwrap();
+        assert_eq!(status.code(), Some(3));
+        let left = Pid::from_raw(
+            std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        );
+        let _ = std::fs::remove_file(&pid_file);
+        let gone = (0..50).any(|_| {
+            let gone = kill(left, None) == Err(Errno::ESRCH);
+            if !gone {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            gone
+        });
+        assert!(gone, "the program that was left behind survived");
+    }
+
+    #[test]
+    fn a_program_can_stay_in_the_group_of_its_parent() {
+        use nix::unistd::getpgid;
+        let job = Job::default();
+        let stays = job
+            .spawn_in(
+                &mut shell("exec sleep 20"),
+                Stdio::null(),
+                Stdio::null(),
+                false,
+            )
+            .unwrap();
+        let leads = job
+            .spawn_in(
+                &mut shell("exec sleep 20"),
+                Stdio::null(),
+                Stdio::null(),
+                true,
+            )
+            .unwrap();
+        let group = |running: &Running<'_>| getpgid(Some(running.pid)).unwrap();
+        assert_eq!(group(&stays), getpgid(None).unwrap());
+        assert_eq!(group(&leads), leads.pid);
+        // Signalled by pid, as `stop` does in a worker: not the test's own group.
+        let _ = kill(stays.pid, Signal::SIGKILL);
+        leads.kill();
+        assert!(stays.finish().unwrap().is_err());
+        assert!(leads.finish().unwrap().is_err());
     }
 
     #[test]

@@ -113,11 +113,14 @@ original is never touched.
   card is tested for the fastest way that gives a correct picture; a driver
   update tests it again. If a driver is missing the wheel names the package,
   such as `vulkan-radeon` (Arch) or `mesa-vulkan-drivers` (Debian, Ubuntu,
-  Fedora) for AMD. `hyprland-converter --graphics` shows your card, its driver
-  and how fast it is. Without a Vulkan card
-  the processor does it, which is slow (about eight seconds for a 1080p
-  picture). If the card stops working in the middle, as after suspend, the
-  work starts again on a new connection to it, up to three times.
+  Fedora) for AMD. For NVIDIA it is the series that your card needs. `hyprland-converter --graphics`
+  shows your card, its driver and how fast it is.
+- **When the card does not work.** The upscale goes on with the processor, and the
+  wheel and the notification say why: no card or driver, a driver that crashes,
+  hangs or gives wrong pictures, no access to the card, or an NVIDIA update that
+  needs a restart. The processor is slow: about eight seconds for a 1080p picture,
+  and for every frame of a 1080p video. A card that only stopped for a moment, as
+  after suspend, is tried again first.
 - **Progress and time.** The center shows the percentage, and once a few
   seconds are done, the time left ("12% · 4 min left").
 - **In the background.** Click *Keep going in the background* and the wheel
