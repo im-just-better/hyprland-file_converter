@@ -191,6 +191,7 @@ hyprland_converter_gui --wheel photo.png   # radial format wheel
 hyprland_converter_gui --trigger           # capture the file manager selection
 hyprland_converter_gui --links             # YouTube link downloader wheel
 hyprland_converter_gui --pick              # choose a file, then open the wheel
+hyprland_converter_gui --graphics          # show and test the graphics card and its driver
 hyprland_converter_gui --daemon            # background tray helper (autostart)
 hyprland_converter_gui --help
 ```

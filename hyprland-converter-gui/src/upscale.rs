@@ -4,7 +4,9 @@
 //! much memory, so a picture is cut into tiles. Each tile comes with a border of
 //! its real neighbours, which is cut off again, so that the seams do not show.
 
-use crate::ncnn::{GpuKind, Net};
+use crate::job::Job;
+use crate::ncnn::{Engine, Gpu, GpuKind, Net, Settings};
+use crate::{graphics, tuning};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,6 +23,10 @@ const EDGE: usize = 6;
 const BYTES_PER_PIXEL: u64 = 1200;
 /// Tiles that fail are cut into quarters, but not below this.
 const SMALLEST_TILE: usize = 64;
+/// One run on the card may take this long at most. A driver that is kept busy
+/// for longer is reset (amdgpu does after 2 s on new kernels), and the desktop
+/// stutters before that.
+const LONGEST_RUN: f64 = 0.4;
 /// Changed areas start and end at multiples of this.
 const ALIGN: usize = 32;
 
@@ -240,6 +246,8 @@ pub struct Upscaler {
     /// Seconds to wait before each new try.
     pauses: [Duration; 3],
     scale: Scale,
+    /// What the card was told to do, `None` on the processor.
+    settings: Option<Settings>,
     /// The most pixels of a tile, without its border.
     tile: (usize, usize),
     /// How many tiles are worked on at once. While one is on the card, the other
@@ -280,23 +288,100 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// How the network is started.
+#[derive(Clone, Copy)]
+enum Start<'a> {
+    /// The card that suits, with the settings that were found by testing; the
+    /// job hears what goes on.
+    Auto(Option<&'a Job>),
+    Processor,
+    #[cfg(test)]
+    Fixed(Settings),
+}
+
+/// The size that tiles are cut to for this card, before the time limit.
+pub fn card_tile(gpu: &Gpu) -> (usize, usize) {
+    match gpu.kind {
+        GpuKind::Discrete => fit_tile((1920, 1088), 2, gpu.memory),
+        _ => fit_tile((512, 512), 2, gpu.memory),
+    }
+}
+
 impl Upscaler {
+    #[cfg(test)]
     pub fn new(scale: Scale) -> Result<Self> {
-        Self::open(scale, true)
+        Self::open(scale, Start::Auto(None))
+    }
+
+    /// Like `new`, and tells `job` what the user should know: that the card is
+    /// being tested, or what is wrong with it.
+    pub fn for_job(scale: Scale, job: &Job) -> Result<Self> {
+        Self::open(scale, Start::Auto(Some(job)))
     }
 
     /// The processor only. It is slow: about 8 s for a 1080p picture.
     pub fn on_cpu(scale: Scale) -> Result<Self> {
-        Self::open(scale, false)
+        Self::open(scale, Start::Processor)
     }
 
-    fn open(scale: Scale, gpu: bool) -> Result<Self> {
-        let net = Net::load(scale, gpu)?;
-        let (tile, workers) = match net.gpu() {
-            Some(gpu) if gpu.kind == GpuKind::Discrete => {
-                (fit_tile((1920, 1088), 2, gpu.memory), 2)
+    /// With settings that the test did not choose.
+    #[cfg(test)]
+    pub fn with_settings(scale: Scale, settings: Settings) -> Result<Self> {
+        Self::open(scale, Start::Fixed(settings))
+    }
+
+    fn open(scale: Scale, start: Start<'_>) -> Result<Self> {
+        let engine = Engine::start()?;
+        let job = match start {
+            Start::Auto(job) => job,
+            _ => None,
+        };
+        let note = |text: Option<&str>| {
+            if let Some(job) = job {
+                job.note(text.map(str::to_string));
             }
-            Some(gpu) => (fit_tile((512, 512), 2, gpu.memory), 2),
+        };
+        let card = engine.gpu().filter(|_| !matches!(start, Start::Processor));
+        let (mut settings, mut nanoseconds) = (None, 0.0);
+        if let Some(gpu) = &card {
+            match start {
+                #[cfg(test)]
+                Start::Fixed(fixed) => settings = Some(fixed),
+                _ => {
+                    let cancelled = || job.is_some_and(Job::is_cancelled);
+                    let testing = || note(Some("First time: testing your graphics card…"));
+                    let choice = tuning::choose(scale, gpu, card_tile(gpu), &cancelled, &testing)?;
+                    note(None);
+                    (settings, nanoseconds) = (choice.settings, choice.nanoseconds);
+                }
+            }
+        }
+        // A card that cannot even load the network leaves the processor.
+        let mut net = None;
+        let mut failed = false;
+        if let Some(chosen) = settings {
+            net = Net::load(scale, Some(chosen)).ok();
+            if net.is_none() {
+                (settings, failed) = (None, true);
+            }
+        }
+        let net = match net {
+            Some(net) => net,
+            None => Net::load(scale, None)?,
+        };
+        let used = card.as_ref().filter(|_| settings.is_some());
+        if failed {
+            note(Some("The graphics card failed: this is slow"));
+        } else if job.is_some() {
+            let hint = graphics::hint_here(&engine.cards(), used);
+            match (hint, used) {
+                (Some(hint), _) => note(Some(&hint)),
+                (None, None) => note(Some("No graphics card found: this is slow")),
+                (None, Some(_)) => {}
+            }
+        }
+        let (tile, workers) = match used {
+            Some(gpu) => (limit_run(card_tile(gpu), nanoseconds), 2),
             None => ((512, 512), 1),
         };
         // One run at a time on the card. Two at once made the graphics driver fail
@@ -310,6 +395,7 @@ impl Upscaler {
             strikes: AtomicUsize::new(0),
             pauses: [1, 3, 10].map(Duration::from_secs),
             scale,
+            settings,
             tile,
             workers,
             slots: Slots {
@@ -319,6 +405,12 @@ impl Upscaler {
             #[cfg(test)]
             broken: Default::default(),
         })
+    }
+
+    /// What the card runs with, `None` on the processor.
+    #[cfg(test)]
+    pub fn settings(&self) -> Option<Settings> {
+        self.settings
     }
 
     /// How many frames can be worked on at once.
@@ -529,7 +621,7 @@ impl Upscaler {
         // The old network goes first, so that the last user of the graphics
         // instance destroys it, and the new one starts a fresh one.
         drop(net.take());
-        *net = Net::load(self.scale, true).ok();
+        *net = Net::load(self.scale, self.settings).ok();
         #[cfg(test)]
         self.broken
             .compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
@@ -622,14 +714,31 @@ fn grid(rect: Rect, most: (usize, usize)) -> Vec<Rect> {
 /// The largest tile that fits in `memory` for `workers` runs at once, using at
 /// most half of it, because the card has other things to do.
 fn fit_tile(most: (usize, usize), workers: u64, memory: u64) -> (usize, usize) {
-    let with_border =
-        |(width, height): (usize, usize)| ((width + 2 * PAD) * (height + 2 * PAD)) as u64;
     if memory == 0 {
         // Unknown.
         return (most.0.min(512), most.1.min(512));
     }
-    let room = memory / 2 / (workers * BYTES_PER_PIXEL);
-    let wanted = with_border(most);
+    shrink_to(most, memory / 2 / (workers * BYTES_PER_PIXEL))
+}
+
+/// A tile that one run of takes at most `LONGEST_RUN`, when the card needs
+/// `nanoseconds` for a pixel. Unknown speed: no limit.
+fn limit_run(tile: (usize, usize), nanoseconds: f64) -> (usize, usize) {
+    if !nanoseconds.is_finite() || nanoseconds <= 0.0 {
+        return tile;
+    }
+    shrink_to(tile, (LONGEST_RUN * 1e9 / nanoseconds) as u64)
+}
+
+/// The pixels that the network is given for a tile: with its borders.
+fn bordered((width, height): (usize, usize)) -> u64 {
+    ((width + 2 * PAD) * (height + 2 * PAD)) as u64
+}
+
+/// `most`, made smaller with the same shape until the tile and its borders are
+/// at most `room` pixels, but not below `SMALLEST_TILE`.
+fn shrink_to(most: (usize, usize), room: u64) -> (usize, usize) {
+    let wanted = bordered(most);
     if wanted <= room {
         return most;
     }
@@ -817,6 +926,24 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_card_gets_tiles_that_one_run_finishes_in_time() {
+        let time = |tile: (usize, usize), ns: f64| bordered(tile) as f64 * ns * 1e-9;
+        // The RTX 3060 (about 130 ns) keeps its tile.
+        assert_eq!(limit_run((1920, 1088), 130.0), (1920, 1088));
+        assert_eq!(limit_run((1920, 1088), 0.0), (1920, 1088));
+        assert_eq!(limit_run((1920, 1088), f64::NAN), (1920, 1088));
+        // A card ten times slower gets about a tenth of the pixels, same shape.
+        let slow = limit_run((1920, 1088), 1300.0);
+        assert!(slow.0 < 1920 && slow.1 < 1088);
+        assert!(time(slow, 1300.0) <= LONGEST_RUN, "{slow:?}");
+        assert!(time(slow, 1300.0) > LONGEST_RUN * 0.8, "{slow:?}");
+        let shape = |tile: (usize, usize)| tile.0 as f64 / tile.1 as f64;
+        assert!((shape(slow) - shape((1920, 1088))).abs() < 0.05);
+        // Never below the smallest.
+        assert_eq!(limit_run((512, 512), 1e12), (SMALLEST_TILE, SMALLEST_TILE));
+    }
+
+    #[test]
     fn borders_are_short_only_at_the_edge_of_the_frame() {
         let frame = (100, 80);
         let tile = |x, y, width, height| Rect {
@@ -950,19 +1077,29 @@ mod tests {
         }
     }
 
-    /// Far from the top left the card must agree with the processor. Stripes
-    /// appeared there when the last layers calculated coordinates in 16 bits.
+    /// Far from the top left the card must agree with the processor, with each
+    /// of the settings that it supports. Stripes appeared there when the last
+    /// layers calculated coordinates in 16 bits.
     #[test]
-    fn matrix_cores_agree_with_the_processor_far_from_the_origin() {
+    fn every_setting_of_the_card_agrees_with_the_processor_far_from_the_origin() {
         let Some(_turn) = super::testing::take_turn() else {
             return;
         };
         let Ok(engine) = crate::ncnn::Engine::start() else {
             return;
         };
-        if !engine.gpu().is_some_and(|gpu| gpu.matrix_cores) {
+        let Some(gpu) = engine.gpu() else {
             return;
+        };
+        let mut supported = vec![Settings::SAFE];
+        supported.extend(gpu.half.then_some(Settings::HALF));
+        supported.extend(gpu.matrix.then_some(Settings::MATRIX));
+        for settings in supported {
+            far_from_the_origin(settings);
         }
+    }
+
+    fn far_from_the_origin(settings: Settings) {
         let (width, height) = (1920, 1080);
         let mut state = 7_u32;
         let mut samples = Vec::with_capacity(width * height * 3);
@@ -998,8 +1135,9 @@ mod tests {
         };
         for scale in [Scale::Four, Scale::Two] {
             let factor = scale.factor();
-            let card = Upscaler::new(scale).unwrap();
+            let card = Upscaler::with_settings(scale, settings).unwrap();
             assert!(card.on_gpu());
+            assert_eq!(card.settings(), Some(settings));
             let whole = card
                 .upscale_rect(&frame, Rect::whole(width, height), hooks)
                 .unwrap();
@@ -1019,10 +1157,10 @@ mod tests {
             }
             let count = (region.width * region.height * factor * factor * 3) as f64;
             let mean = sum as f64 / count;
-            eprintln!("{scale:?}: mean {mean:.3}, max {worst}");
+            eprintln!("{settings:?} {scale:?}: mean {mean:.3}, max {worst}");
             assert!(
                 mean < 0.5 && worst < 6,
-                "{scale:?}: mean {mean}, max {worst}"
+                "{settings:?} {scale:?}: mean {mean}, max {worst}"
             );
         }
     }

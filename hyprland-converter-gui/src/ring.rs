@@ -43,6 +43,15 @@ pub fn label(
     );
 }
 
+/// How wide a line of text at `y` from the center may be.
+pub fn center_room(y: f32, size: f32) -> f32 {
+    let edge = y.abs() + size * 0.5;
+    2.0 * (CENTER_RADIUS * CENTER_RADIUS - edge * edge)
+        .max(0.0)
+        .sqrt()
+        - 28.0
+}
+
 /// Like [`label`] inside the center disc, shortened in the middle when the text
 /// is too wide for the disc at that height.
 pub fn center_label(
@@ -53,12 +62,7 @@ pub fn center_label(
     color: Color32,
     text: &str,
 ) {
-    let edge = y.abs() + size * 0.5;
-    let room = 2.0
-        * (CENTER_RADIUS * CENTER_RADIUS - edge * edge)
-            .max(0.0)
-            .sqrt()
-        - 28.0;
+    let room = center_room(y, size);
     let font = FontId::proportional(size);
     let layout = |text: String| painter.layout_no_wrap(text, font.clone(), color);
 
@@ -199,7 +203,8 @@ pub fn paint_progress_with(
     let fill =
         egui::Rect::from_min_size(egui::pos2(left, bar.top()), egui::vec2(width, bar.height()));
     painter.rect_filled(fill, radius, ACCENT);
-    label(painter, center, y + 21.0, 10.5, FAINT, caption);
+    // A note may be long: it is shortened to fit the disc.
+    center_label(painter, center, y + 21.0, 10.5, FAINT, &caption);
 }
 
 pub fn paint_full_bar(painter: &Painter, center: Pos2, y: f32) {

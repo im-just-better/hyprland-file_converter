@@ -69,7 +69,7 @@ pub struct Notifier {
     /// The user swept the notification away: more updates would only bring it
     /// back.
     dismissed: Arc<AtomicBool>,
-    shown: Option<(Instant, i32)>,
+    shown: Option<(Instant, i32, Option<String>)>,
     interval: Duration,
 }
 
@@ -92,7 +92,7 @@ impl Notifier {
             shown: None,
             interval: UPDATE_EVERY,
         };
-        notifier.show(title, percent);
+        notifier.show(title, percent, None);
         if notifier.id.load(Ordering::SeqCst) != 0
             && let Some(connection) = notifier.connection.clone()
         {
@@ -102,7 +102,8 @@ impl Notifier {
         notifier
     }
 
-    fn show(&mut self, title: &str, percent: i32) {
+    /// The body is the percentage, and under it the note if there is one.
+    fn show(&mut self, title: &str, percent: i32, note: Option<&str>) {
         let Some(connection) = &self.connection else {
             return;
         };
@@ -116,7 +117,10 @@ impl Notifier {
             connection,
             replaces,
             title,
-            &format!("{percent}%"),
+            &match note {
+                Some(note) => format!("{percent}%\n{note}"),
+                None => format!("{percent}%"),
+            },
             &["cancel", "Cancel"],
             hints,
             0,
@@ -124,7 +128,7 @@ impl Notifier {
         match sent {
             Ok(id) => {
                 self.id.store(id, Ordering::SeqCst);
-                self.shown = Some((Instant::now(), percent));
+                self.shown = Some((Instant::now(), percent, note.map(str::to_string)));
             }
             // The service went away: carry on silently.
             Err(_) => self.connection = None,
@@ -132,16 +136,18 @@ impl Notifier {
     }
 
     /// Updates the progress, at most every two seconds and only when the number
-    /// changed. Does nothing once the user dismissed the notification.
-    pub fn progress(&mut self, title: &str, percent: i32) {
-        let Some((at, shown)) = self.shown else {
+    /// or the note changed. Does nothing once the user dismissed the
+    /// notification.
+    pub fn progress(&mut self, title: &str, percent: i32, note: Option<&str>) {
+        let Some((at, shown, shown_note)) = &self.shown else {
             return;
         };
         if self.dismissed.load(Ordering::SeqCst) {
             return;
         }
-        if percent != shown && at.elapsed() >= self.interval {
-            self.show(title, percent);
+        let changed = percent != *shown || note != shown_note.as_deref();
+        if changed && at.elapsed() >= self.interval {
+            self.show(title, percent, note);
         }
     }
 
@@ -358,11 +364,11 @@ mod tests {
             Notifier::connect(Some(bus.connect()), "Upscaling clip.mp4", 0, job.clone());
         notifier.interval = Duration::from_millis(100);
         // Too soon, and the same number: both are skipped.
-        notifier.progress("Upscaling clip.mp4", 0);
-        notifier.progress("Upscaling clip.mp4", 5);
+        notifier.progress("Upscaling clip.mp4", 0, None);
+        notifier.progress("Upscaling clip.mp4", 5, None);
         std::thread::sleep(Duration::from_millis(150));
-        notifier.progress("Upscaling clip.mp4", 5);
-        notifier.progress("Upscaling clip.mp4", 5);
+        notifier.progress("Upscaling clip.mp4", 5, None);
+        notifier.progress("Upscaling clip.mp4", 5, None);
         notifier.finish("Saved clip_upscaled-2x.mp4");
 
         let found = calls(&log);
@@ -433,17 +439,47 @@ mod tests {
         closed(9, 2);
         closed(7, 3);
         std::thread::sleep(Duration::from_millis(300));
-        notifier.progress("Upscaling clip.mp4", 60);
+        notifier.progress("Upscaling clip.mp4", 60, None);
         assert_eq!(count(), before + 1);
         closed(7, 2);
         std::thread::sleep(Duration::from_millis(300));
-        notifier.progress("Upscaling clip.mp4", 70);
+        notifier.progress("Upscaling clip.mp4", 70, None);
         assert_eq!(count(), before + 1);
         notifier.finish("Saved clip_upscaled-2x.mp4");
         assert_eq!(count(), before + 2);
 
         notifier.close();
         assert_eq!(calls(&log).last(), Some(&Call::Close(7)));
+    }
+
+    #[test]
+    fn a_note_is_the_second_line_of_the_body() {
+        let Some((bus, _service, log)) = service() else {
+            return;
+        };
+        let mut notifier = Notifier::connect(
+            Some(bus.connect()),
+            "Upscaling clip.mp4",
+            0,
+            Arc::new(Job::default()),
+        );
+        notifier.interval = Duration::ZERO;
+        let note = Some("The graphics card failed: this is slow");
+        notifier.progress("Upscaling clip.mp4", 0, note);
+        // The same again is not sent twice; taking the note away is.
+        notifier.progress("Upscaling clip.mp4", 0, note);
+        notifier.progress("Upscaling clip.mp4", 0, None);
+        let bodies: Vec<String> = calls(&log)
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Notify { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            ["0%", "0%\nThe graphics card failed: this is slow", "0%"]
+        );
     }
 
     #[test]
@@ -458,7 +494,7 @@ mod tests {
             0,
             Arc::new(Job::default()),
         );
-        notifier.progress("Upscaling clip.mp4", 50);
+        notifier.progress("Upscaling clip.mp4", 50, None);
         notifier.finish("Saved x");
         notifier.close();
         assert!(notifier.connection.is_none());

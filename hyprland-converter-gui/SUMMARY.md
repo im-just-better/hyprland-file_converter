@@ -103,6 +103,8 @@ It ships as a self-contained AppImage.
 | `convert.rs`, `gif.rs`, `mesh.rs`, `obj.rs`, `ply.rs`, `stl.rs`, `youtube.rs` | conversions and downloads |
 | `job.rs` | running ffmpeg and yt-dlp: progress, errors, cancelling, several programs at once |
 | `ncnn.rs` | the thin wrapper around the ncnn library: graphics instance, network, one run |
+| `tuning.rs` | finds the fastest settings that are right on this graphics card |
+| `graphics.rs` | cards and drivers of the system, hints, `--graphics` |
 | `upscale.rs` | tiles, borders, number formats, recovery from a lost graphics card, changed areas |
 | `upscale_image.rs` | upscaling picture files and GIF animations |
 | `upscale_video.rs` | upscaling video: decoder, workers, encoder |
@@ -125,11 +127,28 @@ It ships as a self-contained AppImage.
 - **One run at a time.** Two runs on the card at once made the graphics driver
   fail now and then; the second thread only prepares the next tile. It costs
   10 to 15% of the speed.
-- **Matrix cores.** On an NVIDIA card with cooperative matrices Winograd is off,
-  so that ncnn multiplies on those cores, and `fp16_arithmetic` is on. Other cards
-  keep Winograd, which is twice as fast there, and 32-bit arithmetic, as nothing
-  else was tested. The layers after the last convolution have `31=1` in the
-  `.param` files, which keeps 32 bits: coordinates in 16 bits drew stripes.
+- **Settings per card** (`tuning.rs`). Which way of calculating is fast and right
+  depends on the card and driver, so each one that the card claims to support is tried
+  on it at the first use: `safe` (Winograd, 32 bits), `half` (Winograd, 16 bits) and
+  `matrix` (no Winograd, 16 bits, on the matrix cores of NVIDIA RTX and AMD RX 7000
+  and newer). The result is compared with the processor's, far from the origin where
+  errors of coordinates show. The fastest right one is kept in
+  `~/.cache/hyprland-converter/graphics.json` until the driver, ncnn or the test
+  changes. Nothing right means the processor. A setting that the program died in
+  twice (a driver crash) is skipped; the mark `trying` in the file tells.
+- **`31=1`.** The layers after the last convolution have it in the `.param` files,
+  which keeps them at 32 bits: coordinates in 16 bits drew stripes.
+- **Time limit.** The measured speed also limits the tile, so that one run takes
+  at most 0.4 s: amdgpu resets a card that is busy for too long.
+- **Drivers** (`ncnn.rs`, `graphics.rs`). Of several drivers for one AMD card RADV is
+  taken, then AMDVLK, then AMDGPU-PRO. Software drivers are never used. The cards in
+  `/sys/class/drm` are compared with those that Vulkan shows, which tells what is
+  missing: the wheel and the notification name the package to install.
+  `--graphics` prints all of it.
+- **Testing without the card.** Mesa's `amdgpu_noop_drm_shim` (`-Dtools=drm-shim`,
+  `AMDGPU_GPU_ID=navi31`) lets the real RADV run without an AMD card. It compiles the
+  shaders but calculates nothing. llvmpipe calculates, with
+  `HYPRLAND_CONVERTER_SOFTWARE_CARD=1` in a debug build.
 - **Reused memory.** The input is written straight into memory of ncnn, which a pool
   keeps for the next frame. New pages cost 10 ms per 1080p frame at 2×, 35 ms at 4×.
 - **What is left.** The card is busy for about 90% of a video's time, nearly all of

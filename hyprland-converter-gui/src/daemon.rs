@@ -303,7 +303,13 @@ mod tests {
                 })
             })
             .expect("the copy of sleep starts");
-        assert!(others_run_from(&exe));
+        // In the first moment after the start the kernel does not say what runs.
+        assert!((0..100).any(|_| {
+            others_run_from(&exe) || {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            }
+        }));
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!others_run_from(&exe));

@@ -1,0 +1,984 @@
+//! Which settings ncnn should use on this card, found by trying them on it.
+//!
+//! Cards and drivers differ: matrix cores, 16-bit arithmetic and Winograd are
+//! fast on some and slow or wrong on others. So each setting that the card
+//! claims to support is tried on a detailed test picture, its pixels are
+//! compared with the processor's, and the fastest correct one is kept, in
+//! memory and in a file, until the driver or the program changes.
+
+use crate::ncnn::{self, Gpu, Net, Settings};
+use crate::upscale::Scale;
+use anyhow::{Result, bail};
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Changes when the test or the file changes, so that old results are not used.
+const TEST: u32 = 1;
+/// Settings that were being tried when the process died this many times (the
+/// driver crashed) are not tried again.
+const CRASHES_ALLOWED: u32 = 2;
+/// A less safe setting has to be this much faster than the best so far.
+const FASTER: f64 = 0.95;
+/// A first run that takes longer than this is not repeated.
+const WARM_UP_LIMIT: Duration = Duration::from_millis(400);
+const PICTURE_HEIGHT: usize = 256;
+/// The processor enlarges only this much of the picture's bottom right corner.
+const CROP: usize = 96;
+/// Result pixels (times the scale) at the left and top of the crop that are not
+/// compared, because the processor saw less of the surroundings there.
+const SKIP: usize = 20;
+const MEAN_LIMIT: f64 = 1.0 / 255.0;
+const MAX_LIMIT: f64 = 24.0 / 255.0;
+
+/// What to use on the card, and how fast it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Choice {
+    /// `None` when the processor is better, or the only one that is right.
+    pub settings: Option<Settings>,
+    /// Per input pixel, 0 if unknown.
+    pub nanoseconds: f64,
+}
+
+impl Choice {
+    const PROCESSOR: Self = Self {
+        settings: None,
+        nanoseconds: 0.0,
+    };
+}
+
+/// What one try of one setting came to.
+#[derive(Clone, Copy, Debug)]
+pub struct Measured {
+    pub nanoseconds: f64,
+    pub correct: bool,
+}
+
+/// The settings for `gpu` at this `scale`. `tile` is the size of what the
+/// program gives the card at once; the test picture is as wide. `testing` is
+/// called once, when a test that takes a while really starts.
+pub fn choose(
+    scale: Scale,
+    gpu: &Gpu,
+    tile: (usize, usize),
+    cancelled: &(dyn Fn() -> bool + Sync),
+    testing: &dyn Fn(),
+) -> Result<Choice> {
+    static MEMO: Mutex<Option<HashMap<String, Choice>>> = Mutex::new(None);
+    let key = key(scale, gpu);
+    let remembered = |memo: &Mutex<Option<HashMap<String, Choice>>>| {
+        let memo = memo.lock().unwrap_or_else(|err| err.into_inner());
+        memo.as_ref().and_then(|memo| memo.get(&key).copied())
+    };
+    if let Some(choice) = remembered(&MEMO) {
+        return Ok(choice);
+    }
+    let mut tester = Tester::new(scale, tile);
+    let (choice, certain) = resolve(
+        &Store::standard(),
+        &key,
+        (gpu.half, gpu.matrix),
+        cancelled,
+        testing,
+        &mut |settings| tester.measure(settings, cancelled),
+    )?;
+    if certain {
+        MEMO.lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(key, choice);
+    }
+    Ok(choice)
+}
+
+/// Everything that makes an earlier result invalid when it differs.
+fn key(scale: Scale, gpu: &Gpu) -> String {
+    format!(
+        "{:04x}:{:04x}|{}|{}|{}|ncnn {}|{}x|test {TEST}",
+        gpu.vendor,
+        gpu.device,
+        gpu.name,
+        gpu.driver,
+        gpu.version_text(),
+        ncnn::version(),
+        scale.factor(),
+    )
+}
+
+/// The fastest setting that was right, as `choose` wants it. The second value
+/// is false when the result is not certain and must not be remembered.
+fn resolve(
+    store: &Store,
+    key: &str,
+    (half, matrix): (bool, bool),
+    cancelled: &(dyn Fn() -> bool + Sync),
+    testing: &dyn Fn(),
+    run: &mut dyn FnMut(Settings) -> Result<Measured>,
+) -> Result<(Choice, bool)> {
+    if let Some(choice) = store.entry(key).choice {
+        return Ok((choice, true));
+    }
+    // Another wheel may be testing the same card: wait, and look again.
+    let _lock = store.lock(cancelled)?;
+    let mut entry = store.entry(key);
+    if let Some(choice) = entry.choice {
+        return Ok((choice, true));
+    }
+    // A leftover mark means the process died while trying: a driver crash.
+    if let Some(name) = entry.trying.take() {
+        *entry.crashes.entry(name).or_default() += 1;
+        store.save(key, &entry);
+    }
+
+    let mut candidates = vec![Settings::SAFE];
+    candidates.extend(half.then_some(Settings::HALF));
+    candidates.extend(matrix.then_some(Settings::MATRIX));
+    let (mut results, mut errors, mut announced) = (Vec::new(), false, false);
+    for settings in candidates {
+        if cancelled() {
+            bail!("Cancelled");
+        }
+        let name = settings.name().to_string();
+        if entry
+            .crashes
+            .get(&name)
+            .is_some_and(|n| *n >= CRASHES_ALLOWED)
+        {
+            continue;
+        }
+        entry.trying = Some(name);
+        store.save(key, &entry);
+        if !std::mem::replace(&mut announced, true) {
+            testing();
+        }
+        let outcome = run(settings);
+        entry.trying = None;
+        store.save(key, &entry);
+        // Nothing is kept of a test that was cancelled.
+        if cancelled() {
+            bail!("Cancelled");
+        }
+        match outcome {
+            Ok(measured) => results.push((settings, measured)),
+            Err(_) => errors = true,
+        }
+    }
+
+    let (choice, certain) = match pick(&results) {
+        Some((settings, nanoseconds)) => (
+            Choice {
+                settings: Some(settings),
+                nanoseconds,
+            },
+            true,
+        ),
+        // Errors say nothing about the pixels: try again another time.
+        None => (Choice::PROCESSOR, !errors),
+    };
+    if certain {
+        entry.choice = Some(choice);
+        store.save(key, &entry);
+    }
+    Ok((choice, certain))
+}
+
+/// The fastest of the correct ones. Later ones are less safe, and must be at
+/// least 5% faster than the best before them.
+fn pick(results: &[(Settings, Measured)]) -> Option<(Settings, f64)> {
+    let mut best: Option<(Settings, f64)> = None;
+    for (settings, measured) in results.iter().filter(|(_, measured)| measured.correct) {
+        let better = best.is_none_or(|(_, so_far)| measured.nanoseconds <= so_far * FASTER);
+        if better {
+            best = Some((*settings, measured.nanoseconds));
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// The file
+// ---------------------------------------------------------------------------
+
+/// What is known of one card, in the file.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Entry {
+    choice: Option<Choice>,
+    /// Set while a setting is being tried.
+    trying: Option<String>,
+    crashes: BTreeMap<String, u32>,
+}
+
+impl Entry {
+    fn from_value(value: &Value) -> Self {
+        let nanoseconds = value["nanoseconds"]
+            .as_f64()
+            .filter(|ns| ns.is_finite() && *ns >= 0.0)
+            .unwrap_or(0.0);
+        let choice = match value["choice"].as_str() {
+            Some("processor") => Some(Choice::PROCESSOR),
+            Some(name) => Settings::from_name(name).map(|settings| Choice {
+                settings: Some(settings),
+                nanoseconds,
+            }),
+            None => None,
+        };
+        let crashes = value["crashes"]
+            .as_object()
+            .map_or_else(BTreeMap::new, |map| {
+                map.iter()
+                    .filter_map(|(name, count)| {
+                        Some((name.clone(), u32::try_from(count.as_u64()?).ok()?))
+                    })
+                    .collect()
+            });
+        Self {
+            choice,
+            trying: value["trying"].as_str().map(str::to_string),
+            crashes,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(choice) = self.choice {
+            let name = choice.settings.map_or("processor", Settings::name);
+            map.insert("choice".into(), json!(name));
+            let rounded = (choice.nanoseconds * 10.0).round() / 10.0;
+            map.insert("nanoseconds".into(), json!(rounded));
+        }
+        if let Some(name) = &self.trying {
+            map.insert("trying".into(), json!(name));
+        }
+        if !self.crashes.is_empty() {
+            map.insert("crashes".into(), json!(self.crashes));
+        }
+        Value::Object(map)
+    }
+}
+
+/// `graphics.json` in the cache folder, which holds an entry for every card
+/// and scale. Everything that goes wrong with it means that there is no cache.
+struct Store {
+    /// `None`: nothing is read or written.
+    path: Option<PathBuf>,
+}
+
+impl Store {
+    fn standard() -> Self {
+        // The tests must not touch the user's folders.
+        let path = if cfg!(test) {
+            None
+        } else {
+            cache_file(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+        };
+        Self { path }
+    }
+
+    fn read(&self) -> Map<String, Value> {
+        let Some(path) = &self.path else {
+            return Map::new();
+        };
+        let text = fs::read_to_string(path).unwrap_or_default();
+        match serde_json::from_str(&text) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
+    }
+
+    fn entry(&self, key: &str) -> Entry {
+        self.read()
+            .get(key)
+            .map_or_else(Entry::default, Entry::from_value)
+    }
+
+    /// Replaces the entry and keeps the others. Written to a file of its own
+    /// first, so that a reader never sees half of it.
+    fn save(&self, key: &str, entry: &Entry) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let mut all = self.read();
+        all.insert(key.to_string(), entry.to_value());
+        let text = serde_json::to_string_pretty(&Value::Object(all)).unwrap_or_default();
+        let write = || -> std::io::Result<()> {
+            fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+            let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            let result = fs::write(&temporary, text).and_then(|()| fs::rename(&temporary, path));
+            if result.is_err() {
+                let _ = fs::remove_file(&temporary);
+            }
+            result
+        };
+        let _ = write();
+    }
+
+    /// Only one wheel at a time tests the card. Polls, so that a cancel is
+    /// noticed. Without a lock file the test goes on without one.
+    fn lock(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Option<Flock<File>>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let opened = fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
+            .and_then(|()| {
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(path.with_file_name("graphics.lock"))
+            })
+            .ok();
+        let Some(mut file) = opened else {
+            return Ok(None);
+        };
+        loop {
+            if cancelled() {
+                bail!("Cancelled");
+            }
+            match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                Ok(lock) => return Ok(Some(lock)),
+                Err((back, Errno::EWOULDBLOCK)) => {
+                    file = back;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+}
+
+/// Where the file is: in `$XDG_CACHE_HOME` if that is set and absolute, else in
+/// `~/.cache`.
+fn cache_file(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let base = xdg
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            home.map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".cache"))
+        })?;
+    Some(base.join("hyprland-converter").join("graphics.json"))
+}
+
+// ---------------------------------------------------------------------------
+// The test on the card
+// ---------------------------------------------------------------------------
+
+/// Runs the test picture on the card and compares it with the processor.
+struct Tester {
+    scale: Scale,
+    size: (usize, usize),
+    picture: Option<[Vec<f32>; 3]>,
+    /// What the processor made of the bottom right corner of the picture.
+    reference: Option<[Vec<f32>; 3]>,
+}
+
+impl Tester {
+    fn new(scale: Scale, tile: (usize, usize)) -> Self {
+        Self {
+            scale,
+            size: (tile.0.max(CROP), tile.1.clamp(CROP, PICTURE_HEIGHT)),
+            picture: None,
+            reference: None,
+        }
+    }
+
+    fn measure(
+        &mut self,
+        settings: Settings,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Measured> {
+        let (width, height) = self.size;
+        let scale = self.scale;
+        let picture = self.picture.get_or_insert_with(|| picture(width, height));
+        let net = Net::load(scale, Some(settings))?;
+        let mut input = net.input(width, height)?;
+        for (plane, data) in input.planes().into_iter().zip(picture.iter()) {
+            plane.copy_from_slice(data);
+        }
+        let per_pixel = |time: Duration| time.as_secs_f64() * 1e9 / (width * height) as f64;
+        let timed_run = || -> Result<(ncnn::Output, Duration)> {
+            if cancelled() {
+                bail!("Cancelled");
+            }
+            let start = Instant::now();
+            let output = net.run(&input)?;
+            Ok((output, start.elapsed()))
+        };
+
+        let (output, warm_up) = timed_run()?;
+        let planes = [output.plane(0), output.plane(1), output.plane(2)];
+        let outcome = (output.width, output.height);
+        let reference = match &self.reference {
+            Some(reference) => reference,
+            None => self
+                .reference
+                .insert(processor_result(scale, picture, self.size)?),
+        };
+        let correct = agrees(
+            planes,
+            outcome,
+            [&reference[0], &reference[1], &reference[2]],
+            scale.factor(),
+        );
+        drop(output);
+        let mut best = warm_up;
+        if correct && warm_up < WARM_UP_LIMIT {
+            for _ in 0..2 {
+                best = best.min(timed_run()?.1);
+            }
+        }
+        Ok(Measured {
+            nanoseconds: per_pixel(best),
+            correct,
+        })
+    }
+}
+
+/// A detailed picture that is the same every time: gradients, hard edges and
+/// noise, as three planes from 0 to 1.
+fn picture(width: usize, height: usize) -> [Vec<f32>; 3] {
+    let mut state = 7_u32;
+    let mut planes = [(); 3].map(|()| Vec::with_capacity(width * height));
+    for y in 0..height {
+        for x in 0..width {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (state >> 28) as i32;
+            let edge = if (x / 97 + y / 97) % 2 == 0 { 0 } else { 60 };
+            for (channel, (position, span)) in [(x, width), (y, height), (x + y, width + height)]
+                .into_iter()
+                .enumerate()
+            {
+                let value = (position * 150 / span) as i32 + edge + noise + 20;
+                planes[channel].push(value.clamp(0, 255) as f32 / 255.0);
+            }
+        }
+    }
+    planes
+}
+
+/// What the processor makes of the bottom right `CROP` square of the picture.
+fn processor_result(
+    scale: Scale,
+    picture: &[Vec<f32>; 3],
+    (width, height): (usize, usize),
+) -> Result<[Vec<f32>; 3]> {
+    let net = Net::load(scale, None)?;
+    let mut input = net.input(CROP, CROP)?;
+    for (plane, data) in input.planes().into_iter().zip(picture) {
+        for (row, line) in plane.as_chunks_mut::<CROP>().0.iter_mut().enumerate() {
+            let from = (height - CROP + row) * width + width - CROP;
+            line.copy_from_slice(&data[from..from + CROP]);
+        }
+    }
+    let output = net.run(&input)?;
+    Ok([0, 1, 2].map(|plane| output.plane(plane).to_vec()))
+}
+
+/// Whether the card's result is the processor's, in the bottom right corner,
+/// where errors of 16-bit coordinates show. `card` is the whole result of
+/// `size`, `cpu` only the corner. The left and top of the corner are left out.
+fn agrees(card: [&[f32]; 3], size: (usize, usize), cpu: [&[f32]; 3], scale: usize) -> bool {
+    let side = CROP * scale;
+    if size.0 < side || size.1 < side || cpu.iter().any(|plane| plane.len() < side * side) {
+        return false;
+    }
+    let (mut sum, mut worst, mut count) = (0.0_f64, 0.0_f64, 0_u64);
+    for (card, cpu) in card.into_iter().zip(cpu) {
+        for y in SKIP * scale..side {
+            for x in SKIP * scale..side {
+                let ours = card[(size.1 - side + y) * size.0 + size.0 - side + x];
+                let theirs = cpu[y * side + x];
+                let diff = f64::from((ours - theirs).abs());
+                if !ours.is_finite() || !theirs.is_finite() || diff.is_nan() {
+                    return false;
+                }
+                sum += diff;
+                worst = worst.max(diff);
+                count += 1;
+            }
+        }
+    }
+    (sum / count as f64) < MEAN_LIMIT && worst < MAX_LIMIT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn temp_store(name: &str) -> (PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("tuning-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store {
+            path: Some(dir.join("graphics.json")),
+        };
+        (dir, store)
+    }
+
+    fn right(nanoseconds: f64) -> Result<Measured> {
+        Ok(Measured {
+            nanoseconds,
+            correct: true,
+        })
+    }
+
+    fn wrong(nanoseconds: f64) -> Result<Measured> {
+        Ok(Measured {
+            nanoseconds,
+            correct: false,
+        })
+    }
+
+    /// Runs `resolve` with a fake card. `results` answers for each setting by
+    /// name; those that are not named fail. Returns what ran.
+    fn run(
+        store: &Store,
+        key: &str,
+        caps: (bool, bool),
+        results: &[(&str, Result<Measured>)],
+    ) -> (Result<(Choice, bool)>, Vec<&'static str>) {
+        let ran = RefCell::new(Vec::new());
+        let outcome = resolve(store, key, caps, &|| false, &|| {}, &mut |settings| {
+            ran.borrow_mut().push(settings.name());
+            match results.iter().find(|(name, _)| *name == settings.name()) {
+                Some((_, Ok(measured))) => Ok(*measured),
+                _ => bail!("fails"),
+            }
+        });
+        (outcome, ran.into_inner())
+    }
+
+    fn picked(outcome: &Result<(Choice, bool)>) -> (Option<&'static str>, bool) {
+        let (choice, certain) = outcome.as_ref().unwrap();
+        (choice.settings.map(Settings::name), *certain)
+    }
+
+    #[test]
+    fn the_settings_are_tried_in_order_as_far_as_the_card_claims() {
+        let (dir, store) = temp_store("order");
+        let all = [
+            ("safe", right(100.0)),
+            ("half", right(100.0)),
+            ("matrix", right(100.0)),
+        ];
+        let (_, ran) = run(&store, "a", (false, false), &all);
+        assert_eq!(ran, ["safe"]);
+        let (_, ran) = run(&store, "b", (true, false), &all);
+        assert_eq!(ran, ["safe", "half"]);
+        let (outcome, ran) = run(&store, "c", (true, true), &all);
+        assert_eq!(ran, ["safe", "half", "matrix"]);
+        // Equal speed: the safest.
+        assert_eq!(picked(&outcome), (Some("safe"), true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_less_safe_setting_has_to_be_five_percent_faster() {
+        let (dir, store) = temp_store("faster");
+        let times = |safe, half, matrix| {
+            [
+                ("safe", right(safe)),
+                ("half", right(half)),
+                ("matrix", right(matrix)),
+            ]
+        };
+        let outcome = run(&store, "a", (true, true), &times(100.0, 96.0, 97.0)).0;
+        assert_eq!(picked(&outcome), (Some("safe"), true));
+        let outcome = run(&store, "b", (true, true), &times(100.0, 96.0, 90.0)).0;
+        assert_eq!(picked(&outcome), (Some("matrix"), true));
+        // The fastest need not be the last: it is compared with the best so far.
+        let outcome = run(&store, "c", (true, true), &times(100.0, 60.0, 58.0)).0;
+        assert_eq!(picked(&outcome), (Some("half"), true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_pixels_are_never_chosen_and_errors_are_skipped() {
+        let (dir, store) = temp_store("wrong");
+        let outcome = run(
+            &store,
+            "a",
+            (true, true),
+            &[
+                ("safe", right(100.0)),
+                ("half", wrong(10.0)),
+                ("matrix", right(50.0)),
+            ],
+        )
+        .0;
+        assert_eq!(picked(&outcome), (Some("matrix"), true));
+        // The safe one is wrong, so the next is taken without being faster.
+        let outcome = run(
+            &store,
+            "b",
+            (true, false),
+            &[("safe", wrong(10.0)), ("half", right(300.0))],
+        )
+        .0;
+        assert_eq!(picked(&outcome), (Some("half"), true));
+        // One that fails to run does not spoil the others.
+        let outcome = run(&store, "c", (true, false), &[("safe", right(100.0))]).0;
+        assert_eq!(picked(&outcome), (Some("safe"), true));
+        assert!(store.entry("c").choice.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_right_means_the_processor_and_only_errors_are_not_remembered() {
+        let (dir, store) = temp_store("processor");
+        let outcome = run(
+            &store,
+            "wrong",
+            (true, false),
+            &[("safe", wrong(10.0)), ("half", wrong(10.0))],
+        )
+        .0;
+        assert_eq!(picked(&outcome), (None, true));
+        assert_eq!(store.entry("wrong").choice, Some(Choice::PROCESSOR));
+
+        // Errors: nothing is certain, so nothing is stored.
+        let (outcome, _) = run(&store, "errors", (true, false), &[("safe", wrong(10.0))]);
+        assert_eq!(picked(&outcome), (None, false));
+        assert_eq!(store.entry("errors").choice, None);
+        let (_, ran) = run(&store, "errors", (true, false), &[("safe", right(1.0))]);
+        assert_eq!(ran, ["safe", "half"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_second_call_uses_the_file_and_a_new_driver_tests_again() {
+        let (dir, store) = temp_store("cache");
+        let testing = Cell::new(0);
+        let calls = Cell::new(0);
+        let go = |key: &str| {
+            resolve(
+                &store,
+                key,
+                (true, true),
+                &|| false,
+                &|| testing.set(testing.get() + 1),
+                &mut |_| {
+                    calls.set(calls.get() + 1);
+                    right(100.0)
+                },
+            )
+            .unwrap()
+        };
+        let first = go("driver 1");
+        assert_eq!((calls.get(), testing.get()), (3, 1));
+        let second = go("driver 1");
+        assert_eq!((calls.get(), testing.get()), (3, 1));
+        assert_eq!(first, second);
+        // A key with another driver version is another card.
+        go("driver 2");
+        assert_eq!((calls.get(), testing.get()), (6, 2));
+        // The result is in the file in the documented shape.
+        let text = fs::read_to_string(dir.join("graphics.json")).unwrap();
+        let file: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["driver 1"]["choice"], "safe");
+        assert_eq!(file["driver 1"]["nanoseconds"], 100.0);
+        assert!(file["driver 1"].get("trying").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_mark_counts_as_a_crash_and_two_skip_the_setting_for_good() {
+        let (dir, store) = temp_store("crash");
+        let all = [
+            ("safe", right(100.0)),
+            ("half", right(50.0)),
+            ("matrix", right(20.0)),
+        ];
+        let file = |crashes: u32| {
+            fs::write(
+                dir.join("graphics.json"),
+                json!({"k": {"trying": "matrix", "crashes": {"matrix": crashes}}}).to_string(),
+            )
+            .unwrap();
+        };
+        // First crash: counted, and tried again.
+        file(0);
+        let (outcome, ran) = run(&store, "k", (true, true), &all);
+        assert_eq!(ran, ["safe", "half", "matrix"]);
+        assert_eq!(picked(&outcome), (Some("matrix"), true));
+        assert_eq!(store.entry("k").crashes["matrix"], 1);
+        assert_eq!(store.entry("k").trying, None);
+        // The second one: skipped.
+        file(1);
+        let (outcome, ran) = run(&store, "k", (true, true), &all);
+        assert_eq!(ran, ["safe", "half"]);
+        assert_eq!(picked(&outcome), (Some("half"), true));
+        assert_eq!(store.entry("k").crashes["matrix"], 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_card_whose_every_setting_crashed_is_the_processor_for_good() {
+        let (dir, store) = temp_store("allcrashed");
+        fs::write(
+            dir.join("graphics.json"),
+            json!({"k": {"crashes": {"safe": 2}}}).to_string(),
+        )
+        .unwrap();
+        let (outcome, ran) = run(&store, "k", (false, false), &[("safe", right(1.0))]);
+        assert!(ran.is_empty());
+        assert_eq!(picked(&outcome), (None, true));
+        assert_eq!(store.entry("k").choice, Some(Choice::PROCESSOR));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_is_no_cache() {
+        let (dir, store) = temp_store("damaged");
+        for text in [
+            "",
+            "{\"k\": ",
+            "[1, 2]",
+            "{\"k\": 5}",
+            "{\"k\": {\"choice\": \"nonsense\"}}",
+        ] {
+            fs::write(dir.join("graphics.json"), text).unwrap();
+            let (outcome, ran) = run(&store, "k", (false, false), &[("safe", right(7.0))]);
+            assert_eq!(ran, ["safe"], "{text}");
+            assert_eq!(picked(&outcome), (Some("safe"), true));
+            // And the file is good again.
+            assert_eq!(
+                store.entry("k").choice.unwrap().settings,
+                Some(Settings::SAFE)
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_stores_no_choice_and_leaves_no_mark() {
+        let (dir, store) = temp_store("cancel");
+        let stop = AtomicBool::new(false);
+        let outcome = resolve(
+            &store,
+            "k",
+            (true, true),
+            &|| stop.load(Ordering::SeqCst),
+            &|| {},
+            &mut |_| {
+                stop.store(true, Ordering::SeqCst);
+                right(100.0)
+            },
+        );
+        assert_eq!(outcome.unwrap_err().to_string(), "Cancelled");
+        let entry = store.entry("k");
+        assert_eq!((entry.choice, entry.trying), (None, None));
+
+        // Cancelled before anything started.
+        let outcome = resolve(&store, "k", (true, true), &|| true, &|| {}, &mut |_| {
+            panic!("must not run")
+        });
+        assert!(outcome.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_test_that_waits_for_the_lock_can_be_cancelled() {
+        let (dir, store) = temp_store("lock");
+        // Another holder of the lock, as another wheel would be.
+        let holder = Store {
+            path: store.path.clone(),
+        }
+        .lock(&|| false)
+        .unwrap();
+        assert!(holder.is_some());
+        let asked = AtomicUsize::new(0);
+        let outcome = resolve(
+            &store,
+            "k",
+            (false, false),
+            &|| asked.fetch_add(1, Ordering::SeqCst) >= 3,
+            &|| {},
+            &mut |_| panic!("must not run"),
+        );
+        assert!(outcome.is_err());
+        assert!(asked.load(Ordering::SeqCst) >= 4);
+        drop(holder);
+        // Free again.
+        let (outcome, _) = run(&store, "k", (false, false), &[("safe", right(1.0))]);
+        assert!(outcome.is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn other_entries_of_the_file_are_kept() {
+        let (dir, store) = temp_store("others");
+        let other = json!({"choice": "matrix", "nanoseconds": 12.5, "future": [1, 2]});
+        fs::write(
+            dir.join("graphics.json"),
+            json!({"other card": other}).to_string(),
+        )
+        .unwrap();
+        let _ = run(&store, "k", (false, false), &[("safe", right(5.0))]);
+        let file: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("graphics.json")).unwrap()).unwrap();
+        assert_eq!(file["other card"], other);
+        assert_eq!(file["k"]["choice"], "safe");
+        // No temporary files are left behind.
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.ends_with(".tmp")),
+            "{names:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entries_survive_a_round_trip() {
+        let entry = Entry {
+            choice: Some(Choice {
+                settings: Some(Settings::HALF),
+                nanoseconds: 131.2,
+            }),
+            trying: Some("matrix".into()),
+            crashes: BTreeMap::from([("matrix".to_string(), 1)]),
+        };
+        let value = entry.to_value();
+        assert_eq!(
+            value,
+            json!({"choice": "half", "nanoseconds": 131.2, "trying": "matrix", "crashes": {"matrix": 1}})
+        );
+        assert_eq!(Entry::from_value(&value), entry);
+        assert_eq!(Entry::from_value(&json!(null)), Entry::default());
+    }
+
+    #[test]
+    fn the_file_is_in_the_cache_folder() {
+        let os = |text: &str| Some(std::ffi::OsString::from(text));
+        let file = |base: &str| PathBuf::from(base).join("hyprland-converter/graphics.json");
+        assert_eq!(
+            cache_file(os("/x/cache"), os("/home/me")),
+            Some(file("/x/cache"))
+        );
+        assert_eq!(
+            cache_file(os(""), os("/home/me")),
+            Some(file("/home/me/.cache"))
+        );
+        assert_eq!(
+            cache_file(os("relative"), os("/home/me")),
+            Some(file("/home/me/.cache"))
+        );
+        assert_eq!(
+            cache_file(None, os("/home/me")),
+            Some(file("/home/me/.cache"))
+        );
+        assert_eq!(cache_file(None, None), None);
+        // The tests never use it.
+        assert!(Store::standard().path.is_none());
+    }
+
+    #[test]
+    fn the_test_picture_is_the_same_every_time_and_in_range() {
+        let first = picture(200, 120);
+        assert_eq!(first, picture(200, 120));
+        for plane in &first {
+            assert_eq!(plane.len(), 200 * 120);
+            assert!(plane.iter().all(|value| (0.0..=1.0).contains(value)));
+            let (low, high) = plane
+                .iter()
+                .fold((1.0_f32, 0.0_f32), |(l, h), v| (l.min(*v), h.max(*v)));
+            assert!(high - low > 0.3);
+        }
+    }
+
+    #[test]
+    fn pixels_are_compared_in_the_corner_without_its_left_and_top() {
+        let scale = 2;
+        let side = CROP * scale;
+        let (width, height) = (side + 40, side + 10);
+        let cpu: Vec<f32> = (0..side * side).map(|i| (i % 97) as f32 / 97.0).collect();
+        let mut card = vec![0.5_f32; width * height];
+        for y in 0..side {
+            for x in 0..side {
+                card[(height - side + y) * width + width - side + x] = cpu[y * side + x];
+            }
+        }
+        let test = |card: &Vec<f32>| {
+            agrees(
+                [card, card, card],
+                (width, height),
+                [&cpu, &cpu, &cpu],
+                scale,
+            )
+        };
+        assert!(test(&card));
+        let at = |x: usize, y: usize| (height - side + y) * width + width - side + x;
+
+        // A little noise is fine.
+        let mut noisy = card.clone();
+        for (i, value) in noisy.iter_mut().enumerate() {
+            *value += if i % 2 == 0 { 0.002 } else { -0.002 };
+        }
+        assert!(test(&noisy));
+        // One pixel far off, or all a little off, or not a number: wrong.
+        let mut far = card.clone();
+        far[at(side - 1, side - 1)] += 30.0 / 255.0;
+        assert!(!test(&far));
+        let shifted: Vec<f32> = card.iter().map(|value| value + 2.0 / 255.0).collect();
+        assert!(!test(&shifted));
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut broken = card.clone();
+            broken[at(side - 3, side - 3)] = bad;
+            assert!(!test(&broken));
+        }
+        // The margin at the left and top is not looked at.
+        let mut margin = card.clone();
+        margin[at(5, 5)] = 100.0;
+        margin[at(SKIP * scale - 1, side - 1)] = 100.0;
+        margin[at(side - 1, SKIP * scale - 1)] = 100.0;
+        assert!(test(&margin));
+        let mut inside = card;
+        inside[at(SKIP * scale, SKIP * scale)] += 0.5;
+        assert!(!test(&inside));
+    }
+
+    /// The real thing, on whatever card there is: it must pick something and
+    /// agree with the processor.
+    #[test]
+    fn the_real_card_gets_a_choice() {
+        let Some(_turn) = crate::upscale::testing::take_turn() else {
+            return;
+        };
+        let Ok(engine) = ncnn::Engine::start() else {
+            return;
+        };
+        let Some(gpu) = engine.gpu() else {
+            return;
+        };
+        let testing = AtomicUsize::new(0);
+        let choice = choose(Scale::Two, &gpu, (512, 512), &|| false, &|| {
+            testing.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        eprintln!("{} -> {choice:?}", gpu.name);
+        let again = choose(Scale::Two, &gpu, (512, 512), &|| false, &|| {
+            testing.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        assert_eq!(choice, again);
+        assert!(testing.load(Ordering::SeqCst) <= 1);
+        if let Some(settings) = choice.settings {
+            assert!(settings == Settings::SAFE || gpu.half);
+            assert!(choice.nanoseconds > 0.0);
+        }
+    }
+}

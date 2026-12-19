@@ -21,9 +21,24 @@ pub struct Job {
     /// here only while its program has not been reaped, so it cannot belong to
     /// another.
     children: Mutex<Vec<Pid>>,
+    /// A line for the user about something that is not right, such as a slow
+    /// graphics card.
+    note: Mutex<Option<String>>,
 }
 
 impl Job {
+    /// Sets the note, or clears it with `None`.
+    pub fn note(&self, note: Option<String>) {
+        *self.note.lock().unwrap_or_else(|err| err.into_inner()) = note;
+    }
+
+    pub fn noted(&self) -> Option<String> {
+        self.note
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
     /// Never moves backwards: yt-dlp restarts at zero for the audio track.
     pub fn report(&self, fraction: f32) {
         let value = (fraction.clamp(0.0, 1.0) * 1000.0) as u32;
@@ -297,6 +312,18 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         command
+    }
+
+    #[test]
+    fn a_note_is_kept_until_it_is_replaced_or_cleared() {
+        let job = Job::default();
+        assert_eq!(job.noted(), None);
+        job.note(Some("slow".into()));
+        assert_eq!(job.noted().as_deref(), Some("slow"));
+        job.note(Some("slower".into()));
+        assert_eq!(job.noted().as_deref(), Some("slower"));
+        job.note(None);
+        assert_eq!(job.noted(), None);
     }
 
     #[test]

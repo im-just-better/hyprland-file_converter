@@ -14,6 +14,7 @@ mod daemon;
 mod desktop;
 mod filemanager;
 mod gif;
+mod graphics;
 mod input;
 mod job;
 mod kwin;
@@ -27,6 +28,7 @@ mod raster;
 mod ring;
 mod stl;
 mod tray;
+mod tuning;
 mod upscale;
 mod upscale_image;
 mod upscale_video;
@@ -49,6 +51,8 @@ enum Mode {
     Daemon,
     /// What the daemon becomes when it quits while wheels still run.
     HoldMount,
+    /// Prints the graphics card, its driver and how upscaling runs on it.
+    Graphics,
     Help,
 }
 
@@ -69,6 +73,7 @@ fn parse_mode(args: &[OsString]) -> Result<Mode, CliError> {
         Some("--pick") => Ok(Mode::Pick),
         Some("--daemon") => Ok(Mode::Daemon),
         Some("--hold-mount") => Ok(Mode::HoldMount),
+        Some("--graphics") => Ok(Mode::Graphics),
         Some("--help") | Some("-h") => Ok(Mode::Help),
         Some(arg) if arg.starts_with('-') => Err(CliError::UnknownOption(arg.to_owned())),
         _ if args.is_empty() => Ok(Mode::Daemon),
@@ -109,7 +114,7 @@ fn check_file(path: &Path) -> Result<(), String> {
     }
 }
 
-const HELP: &str = "Hyprland Converter\n\nUsage:\n  hyprland-converter [FILE]          Open the wheel for FILE\n  hyprland-converter --wheel [FILE]  Open the radial format wheel\n  hyprland-converter --trigger       Capture the selected file and open the wheel\n  hyprland-converter --links         Open the YouTube link downloader wheel\n  hyprland-converter --pick          Choose a file, then open the wheel\n  hyprland-converter --daemon        Run in the background with a tray icon\n\nWithout arguments the app starts in the background and adds a tray icon.";
+const HELP: &str = "Hyprland Converter\n\nUsage:\n  hyprland-converter [FILE]          Open the wheel for FILE\n  hyprland-converter --wheel [FILE]  Open the radial format wheel\n  hyprland-converter --trigger       Capture the selected file and open the wheel\n  hyprland-converter --links         Open the YouTube link downloader wheel\n  hyprland-converter --pick          Choose a file, then open the wheel\n  hyprland-converter --daemon        Run in the background with a tray icon\n  hyprland-converter --graphics      Show the graphics card and its driver, and test them\n\nWithout arguments the app starts in the background and adds a tray icon.";
 
 /// Tells the user on stderr, and on the desktop when no terminal sees it.
 fn report(title: &str, message: &str) {
@@ -137,6 +142,13 @@ fn run_mode(mode: Mode) -> anyhow::Result<()> {
         }
         Mode::HoldMount => {
             daemon::hold_mount();
+            Ok(())
+        }
+        Mode::Graphics => {
+            // Ctrl+C in the middle of a test must not look like a driver crash.
+            let job = std::sync::Arc::new(job::Job::default());
+            job::cancel_on_termination(&job);
+            println!("{}", graphics::report(&job));
             Ok(())
         }
         Mode::Help => {
@@ -171,7 +183,10 @@ fn main() -> anyhow::Result<()> {
         }
         Err(CliError::BadFile(file, reason)) => reject_file(&file, &reason),
     };
-    if !matches!(mode, Mode::Daemon | Mode::HoldMount | Mode::Help) {
+    if !matches!(
+        mode,
+        Mode::Daemon | Mode::HoldMount | Mode::Graphics | Mode::Help
+    ) {
         // Xlib reads thousands of accent combinations at startup, which takes as
         // long as everything else. Links are the only text typed into a wheel.
         // SAFETY: no other threads exist yet.
@@ -202,6 +217,8 @@ mod tests {
         assert_eq!(parse_mode(&[]), Ok(Mode::Daemon));
         assert_eq!(parse_mode(&flags(&["--trigger"])), Ok(Mode::Trigger));
         assert_eq!(parse_mode(&flags(&["--wheel"])), Ok(Mode::Wheel(None)));
+        assert_eq!(parse_mode(&flags(&["--graphics"])), Ok(Mode::Graphics));
+        assert!(HELP.contains("--graphics"));
         assert_eq!(parse_mode(&flags(&["-h"])), Ok(Mode::Help));
         assert_eq!(parse_mode(&flags(&["--help"])), Ok(Mode::Help));
         assert_eq!(

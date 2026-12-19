@@ -173,7 +173,9 @@ impl Status {
         let mut notifier = notify(&title, percent(), job.clone());
         let outcome = loop {
             match result.recv_timeout(Duration::from_millis(250)) {
-                Err(RecvTimeoutError::Timeout) => notifier.progress(&title, percent()),
+                Err(RecvTimeoutError::Timeout) => {
+                    notifier.progress(&title, percent(), job.noted().as_deref())
+                }
                 other => break other,
             }
         };
@@ -528,16 +530,22 @@ impl WheelApp {
                 let elapsed = started.elapsed().as_secs_f32();
                 let fraction = job.fraction();
                 let left = time_left(elapsed, fraction);
+                // Something the user should know: shown while nothing else is,
+                // and later in place of the hint to cancel.
+                let note = job.noted();
                 paint_progress_with(
                     painter,
                     center,
                     UPSCALING_BAR_Y,
                     fraction,
                     elapsed,
-                    "loading the upscaler…",
+                    note.as_deref().unwrap_or("loading the upscaler…"),
                     left.as_deref(),
                 );
-                text(UPSCALING_HINT_Y, 10.5, FAINT, "Esc to cancel");
+                match note {
+                    Some(note) if fraction > 0.0 => text(UPSCALING_HINT_Y, 10.5, MUTED, &note),
+                    _ => text(UPSCALING_HINT_Y, 10.5, FAINT, "Esc to cancel"),
+                }
             }
             Status::Running {
                 label,
@@ -1200,6 +1208,20 @@ mod tests {
             ] {
                 assert!(corner.distance(center) < CENTER_RADIUS);
             }
+            // What the user is told while it runs, in place of the hint to cancel.
+            for note in [
+                "First time: testing your graphics card…",
+                "The graphics card failed: this is slow",
+                "No graphics card found: this is slow",
+                "Old AMD card: needs the amdgpu driver",
+                "AMD driver failed the test: update it",
+                "For your NVIDIA card install nvidia-utils",
+            ] {
+                let room = center_room(UPSCALING_HINT_Y, 10.5);
+                assert!(text_width(ctx, note, 10.5) <= room, "{note}");
+                let caption = center_room(UPSCALING_BAR_Y + 21.0, 10.5);
+                assert!(text_width(ctx, note, 10.5) <= caption, "{note}");
+            }
             // Pills and lines do not run into each other.
             let bar = center.y + UPSCALING_BAR_Y + 21.0 + 6.0;
             assert!(pill.top() > bar && pill.top() > center.y + UPSCALING_HINT_Y + 6.0);
@@ -1614,6 +1636,21 @@ mod tests {
             result,
         };
         render(&mut running, None, &dir.join("running-start.png"));
+        // With a note: while it loads, and later in place of the hint.
+        let (_keep, result) = mpsc::channel();
+        let noted = Arc::new(Job::default());
+        noted.note(Some("First time: testing your graphics card…".into()));
+        running.status = Status::Running {
+            label: "upscale",
+            upscale: Some(Scale::Two),
+            started: Instant::now(),
+            job: noted.clone(),
+            result,
+        };
+        render(&mut running, None, &dir.join("running-note-start.png"));
+        noted.note(Some("For your AMD card install mesa-vulkan-drivers".into()));
+        noted.report(0.37);
+        render(&mut running, None, &dir.join("running-note.png"));
         running.status = Status::Success {
             saved: "clip_upscaled-2x.mp4".into(),
             done: Instant::now(),

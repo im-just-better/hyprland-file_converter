@@ -107,7 +107,14 @@ original is never touched.
 - **Speed.** The graphics card does the work. On an RTX 3060, 2× makes about
   43 frames per second of a 640 × 360 video, 10 of 1280 × 720 and 4.5 of
   1920 × 1080, so a ten-minute 1080p clip at 30 frames per second takes a bit
-  over an hour; a picture of 12 megapixels takes about two seconds. 4× is slower. Without a Vulkan card
+  over an hour; a picture of 12 megapixels takes about two seconds. 4× is slower.
+- **Graphics cards.** AMD, NVIDIA and Intel cards work, with their Vulkan
+  driver. The first upscale of each size takes a few seconds longer, because the
+  card is tested for the fastest way that gives a correct picture; a driver
+  update tests it again. If a driver is missing the wheel names the package,
+  such as `vulkan-radeon` (Arch) or `mesa-vulkan-drivers` (Debian, Ubuntu,
+  Fedora) for AMD. `hyprland-converter --graphics` shows your card, its driver
+  and how fast it is. Without a Vulkan card
   the processor does it, which is slow (about eight seconds for a 1080p
   picture). If the card stops working in the middle, as after suspend, the
   work starts again on a new connection to it, up to three times.

@@ -30,7 +30,13 @@ pub fn upscale_picture(input: &Path, output: &Path, scale: Scale, job: &Job) -> 
     // Everything that can be known without the network comes first, as loading
     // it takes a moment.
     let lossy_webp = prepare(input, &extension_of(output), scale)?;
-    upscale_or_retry(&Upscaler::new(scale)?, input, output, lossy_webp, job)
+    upscale_or_retry(
+        &Upscaler::for_job(scale, job)?,
+        input,
+        output,
+        lossy_webp,
+        job,
+    )
 }
 
 /// A card that fails, say because the driver lost it, is not the end for a
@@ -47,6 +53,7 @@ fn upscale_or_retry(
         .as_ref()
         .is_err_and(|err| err.downcast_ref::<UpscaleFailed>().is_some());
     if failed && up.on_gpu() && !job.is_cancelled() {
+        job.note(Some("The graphics card failed: this is slow".into()));
         return upscale_with(
             &Upscaler::on_cpu(up.scale())?,
             input,

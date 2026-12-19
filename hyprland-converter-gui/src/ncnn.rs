@@ -69,7 +69,13 @@ struct Functions {
     heap_budget: Option<unsafe extern "C" fn(*const c_void) -> u32>,
     physical_cpu_count: Option<unsafe extern "C" fn() -> c_int>,
     vendor_id: Option<unsafe extern "C" fn(*const c_void) -> u32>,
+    device_id: Option<unsafe extern "C" fn(*const c_void) -> u32>,
+    device_name: Option<unsafe extern "C" fn(*const c_void) -> *const c_char>,
+    driver_id: Option<unsafe extern "C" fn(*const c_void) -> u32>,
+    driver_version: Option<unsafe extern "C" fn(*const c_void) -> u32>,
+    fp16_arithmetic: Option<unsafe extern "C" fn(*const c_void) -> bool>,
     cooperative_matrix: Option<unsafe extern "C" fn(*const c_void) -> bool>,
+    version: Option<unsafe extern "C" fn() -> *const c_char>,
     pool_size_drop_threshold: Option<unsafe extern "C" fn(Ptr, usize)>,
 }
 
@@ -132,7 +138,13 @@ impl Functions {
                 heap_budget: optional!("_ZNK4ncnn12VulkanDevice15get_heap_budgetEv"),
                 physical_cpu_count: optional!("_ZN4ncnn22get_physical_cpu_countEv"),
                 vendor_id: optional!("_ZNK4ncnn7GpuInfo9vendor_idEv"),
+                device_id: optional!("_ZNK4ncnn7GpuInfo9device_idEv"),
+                device_name: optional!("_ZNK4ncnn7GpuInfo11device_nameEv"),
+                driver_id: optional!("_ZNK4ncnn7GpuInfo9driver_idEv"),
+                driver_version: optional!("_ZNK4ncnn7GpuInfo14driver_versionEv"),
+                fp16_arithmetic: optional!("_ZNK4ncnn7GpuInfo23support_fp16_arithmeticEv"),
                 cooperative_matrix: optional!("_ZNK4ncnn7GpuInfo26support_cooperative_matrixEv"),
+                version: optional!("ncnn_version"),
                 pool_size_drop_threshold: optional!(
                     "_ZN4ncnn13PoolAllocator23set_size_drop_thresholdEm"
                 ),
@@ -189,22 +201,217 @@ pub fn available() -> bool {
     functions().is_ok()
 }
 
-/// What kind of graphics card is used. The memory of an integrated one is shared
-/// with the processor, and it is much slower.
+/// What kind of graphics card it is. The memory of an integrated one is shared
+/// with the processor, and it is much slower. A processor that pretends to be a
+/// card (a software driver) is never used.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GpuKind {
     Discrete,
-    Other,
+    Integrated,
+    Virtual,
+    Processor,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// How ncnn is told to calculate on the card. Which one is right depends on the
+/// card and its driver, so `tuning` finds it by trying.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Settings {
+    pub winograd: bool,
+    /// 16-bit arithmetic (`fp16_arithmetic`).
+    pub half: bool,
+}
+
+impl Settings {
+    /// Winograd is twice as fast on most cards, and 32 bits is what everything
+    /// supports. The layers after the last convolution have `31=1` in the
+    /// `.param` files, which keeps them at 32 bits whatever is set: coordinates
+    /// in 16 bits drew stripes far from the origin.
+    pub const SAFE: Self = Self {
+        winograd: true,
+        half: false,
+    };
+    pub const HALF: Self = Self {
+        winograd: true,
+        half: true,
+    };
+    /// Without Winograd ncnn multiplies on the matrix cores, about 25% faster
+    /// where there are any, but twice as slow on cards without them.
+    pub const MATRIX: Self = Self {
+        winograd: false,
+        half: true,
+    };
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SAFE => "safe",
+            Self::HALF => "half",
+            Self::MATRIX => "matrix",
+            _ => "other",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::SAFE, Self::HALF, Self::MATRIX]
+            .into_iter()
+            .find(|settings| settings.name() == name)
+    }
+}
+
+/// Who made the Vulkan driver (`VkDriverId`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Driver {
+    AmdProprietary,
+    Amdvlk,
+    Radv,
+    Nvidia,
+    IntelMesa,
+    Llvmpipe,
+    Nvk,
+    Other(u32),
+}
+
+impl Driver {
+    pub fn from_id(id: u32) -> Self {
+        match id {
+            1 => Self::AmdProprietary,
+            2 => Self::Amdvlk,
+            3 => Self::Radv,
+            4 => Self::Nvidia,
+            6 => Self::IntelMesa,
+            13 => Self::Llvmpipe,
+            24 => Self::Nvk,
+            other => Self::Other(other),
+        }
+    }
+}
+
+impl std::fmt::Display for Driver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AmdProprietary => write!(f, "AMDGPU-PRO"),
+            Self::Amdvlk => write!(f, "AMDVLK"),
+            Self::Radv => write!(f, "RADV (Mesa)"),
+            Self::Nvidia => write!(f, "NVIDIA"),
+            Self::IntelMesa => write!(f, "ANV (Mesa)"),
+            Self::Llvmpipe => write!(f, "llvmpipe (Mesa)"),
+            Self::Nvk => write!(f, "NVK (Mesa)"),
+            Self::Other(id) => write!(f, "driver {id}"),
+        }
+    }
+}
+
+/// The version of a driver as people write it. NVIDIA packs it as 10, 8 and 8
+/// bits (620.85.02); the others use the Vulkan way, 7, 10 and 12 bits.
+pub fn version_text(driver: Driver, version: u32) -> String {
+    if driver == Driver::Nvidia {
+        format!(
+            "{}.{:02}.{:02}",
+            version >> 22,
+            (version >> 14) & 0xff,
+            (version >> 6) & 0xff
+        )
+    } else {
+        format!(
+            "{}.{}.{}",
+            (version >> 22) & 0x7f,
+            (version >> 12) & 0x3ff,
+            version & 0xfff
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Gpu {
-    index: c_int,
+    pub index: c_int,
     pub kind: GpuKind,
-    /// How much graphics memory may be used, in bytes.
+    /// How much graphics memory may be used, in bytes. Only known for the card
+    /// that is used, 0 for the others.
     pub memory: u64,
-    /// An NVIDIA card with cooperative matrices (tensor cores).
-    pub matrix_cores: bool,
+    pub vendor: u32,
+    pub device: u32,
+    pub name: String,
+    pub driver: Driver,
+    pub driver_version: u32,
+    /// Supports 16-bit arithmetic.
+    pub half: bool,
+    /// Has cooperative matrices (and 16-bit arithmetic to use them with).
+    pub matrix: bool,
+}
+
+impl Gpu {
+    pub fn version_text(&self) -> String {
+        version_text(self.driver, self.driver_version)
+    }
+
+    pub fn candidate(&self) -> Candidate {
+        Candidate {
+            kind: self.kind,
+            vendor: self.vendor,
+            device: self.device,
+            driver: self.driver,
+        }
+    }
+}
+
+/// What `choose` knows of a card.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate {
+    pub kind: GpuKind,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver: Driver,
+}
+
+/// Software drivers are for testing the pipeline only, and only in builds for
+/// development.
+fn software_allowed() -> bool {
+    cfg!(any(test, debug_assertions))
+        && std::env::var_os("HYPRLAND_CONVERTER_SOFTWARE_CARD").is_some_and(|value| value == "1")
+}
+
+/// Which of the cards to use, by its place in the list. ncnn's own choice
+/// (`default`) unless that is a processor; then the best of the others:
+/// discrete, integrated, virtual. A card that several drivers show (AMD with
+/// RADV and AMDVLK installed) goes to the best driver.
+pub fn choose(cards: &[Candidate], default: usize) -> Option<usize> {
+    let allowed = |card: &Candidate| card.kind != GpuKind::Processor || software_allowed();
+    let rank = |card: &Candidate| match card.kind {
+        GpuKind::Discrete => 0,
+        GpuKind::Integrated => 1,
+        GpuKind::Virtual => 2,
+        GpuKind::Processor => 3,
+    };
+    let start = cards
+        .get(default)
+        .filter(|card| allowed(card))
+        .map(|_| default)
+        .or_else(|| {
+            (0..cards.len())
+                .filter(|index| allowed(&cards[*index]))
+                .min_by_key(|index| (rank(&cards[*index]), *index))
+        })?;
+    let first = cards[start];
+    let driver_rank = |driver: Driver| match driver {
+        Driver::Radv => 0,
+        Driver::Amdvlk => 1,
+        Driver::AmdProprietary => 2,
+        _ => 3,
+    };
+    (0..cards.len())
+        .filter(|index| {
+            let card = &cards[*index];
+            let same_card = card.kind != GpuKind::Processor
+                && card.vendor == first.vendor
+                && card.device == first.device;
+            *index == start || (allowed(card) && same_card)
+        })
+        .min_by_key(|index| {
+            (
+                driver_rank(cards[*index].driver),
+                usize::from(*index != start),
+                *index,
+            )
+        })
 }
 
 /// The graphics instance of ncnn is shared by everything in the process and has
@@ -213,12 +420,15 @@ pub struct Gpu {
 struct Instance {
     users: usize,
     created: bool,
+    /// Every Vulkan device, processors too.
+    cards: Vec<Gpu>,
     gpu: Option<Gpu>,
 }
 
 static INSTANCE: Mutex<Instance> = Mutex::new(Instance {
     users: 0,
     created: false,
+    cards: Vec::new(),
     gpu: None,
 });
 
@@ -226,6 +436,7 @@ static INSTANCE: Mutex<Instance> = Mutex::new(Instance {
 /// has to be gone before the last `Engine` is.
 pub struct Engine {
     functions: &'static Functions,
+    cards: Vec<Gpu>,
     gpu: Option<Gpu>,
 }
 
@@ -235,26 +446,34 @@ impl Engine {
         let mut instance = INSTANCE.lock().unwrap_or_else(|err| err.into_inner());
         if instance.users == 0 {
             instance.gpu = None;
+            instance.cards.clear();
             instance.created = false;
             if let Some(create) = functions.create_gpu_instance {
                 // SAFETY: a null path means the standard driver.
                 instance.created = unsafe { create(std::ptr::null()) } == 0;
             }
             if instance.created {
-                instance.gpu = default_gpu(functions);
+                instance.cards = all_cards(functions);
+                instance.gpu = used_gpu(functions, &instance.cards);
             }
         }
         instance.users += 1;
         Ok(Self {
             functions,
-            gpu: instance.gpu,
+            cards: instance.cards.clone(),
+            gpu: instance.gpu.clone(),
         })
     }
 
     /// The graphics card to use. `None` when there is none that is better than
     /// the processor.
     pub fn gpu(&self) -> Option<Gpu> {
-        self.gpu
+        self.gpu.clone()
+    }
+
+    /// Every Vulkan device, also those that are not used.
+    pub fn cards(&self) -> Vec<Gpu> {
+        self.cards.clone()
     }
 
     /// Threads for the processor: as many as it has real cores, since the
@@ -279,6 +498,7 @@ impl Drop for Engine {
         if instance.users == 0 && instance.created {
             instance.created = false;
             instance.gpu = None;
+            instance.cards.clear();
             if let Some(destroy) = self.functions.destroy_gpu_instance {
                 // SAFETY: nothing uses the instance any more.
                 unsafe { destroy() };
@@ -287,43 +507,91 @@ impl Drop for Engine {
     }
 }
 
-/// The default graphics card, unless it is the processor in disguise.
-fn default_gpu(functions: &Functions) -> Option<Gpu> {
+/// The version of ncnn, empty when the library does not say.
+pub fn version() -> String {
+    let Ok(functions) = functions() else {
+        return String::new();
+    };
+    functions.version.map_or_else(String::new, |version| {
+        // SAFETY: returns a static C string.
+        text(unsafe { version() })
+    })
+}
+
+fn text(pointer: *const c_char) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    // SAFETY: ncnn gives C strings that live as long as the library.
+    unsafe { std::ffi::CStr::from_ptr(pointer) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// What ncnn knows of every device. Missing functions only mean that less is
+/// known of them, never that the card is missing.
+fn all_cards(functions: &Functions) -> Vec<Gpu> {
     // SAFETY: the functions are only called after the instance was created, with
-    // an index that the library has just given.
+    // indexes that the library counts.
     unsafe {
-        let count = functions.gpu_count?();
-        let index = functions.default_gpu_index?();
-        if count <= 0 || !(0..count).contains(&index) {
-            return None;
-        }
-        let info = functions.gpu_info?(index);
-        let kind = functions.gpu_type?(info);
-        // 0 is discrete, 1 integrated, 2 virtual and 3 a processor.
-        if kind == 3 {
-            return None;
-        }
-        let device = functions.gpu_device?(index);
-        let megabytes = if device.is_null() {
-            0
-        } else {
-            functions.heap_budget?(device)
+        let Some(count) = functions.gpu_count.map(|count| count()) else {
+            return Vec::new();
         };
-        // Missing symbols only mean that the fast path is not used.
-        let matrix_cores = match (functions.vendor_id, functions.cooperative_matrix) {
-            (Some(vendor), Some(matrix)) => vendor(info) == 0x10de && matrix(info),
-            _ => false,
+        (0..count)
+            .filter_map(|index| {
+                let info = functions.gpu_info?(index);
+                if info.is_null() {
+                    return None;
+                }
+                let kind = match functions.gpu_type?(info) {
+                    0 => GpuKind::Discrete,
+                    1 => GpuKind::Integrated,
+                    2 => GpuKind::Virtual,
+                    _ => GpuKind::Processor,
+                };
+                let number = |read: Option<unsafe extern "C" fn(*const c_void) -> u32>| {
+                    read.map_or(0, |read| read(info))
+                };
+                let flag = |read: Option<unsafe extern "C" fn(*const c_void) -> bool>| {
+                    read.is_some_and(|read| read(info))
+                };
+                let half = flag(functions.fp16_arithmetic);
+                Some(Gpu {
+                    index,
+                    kind,
+                    memory: 0,
+                    vendor: number(functions.vendor_id),
+                    device: number(functions.device_id),
+                    name: functions
+                        .device_name
+                        .map_or_else(String::new, |name| text(name(info))),
+                    driver: Driver::from_id(number(functions.driver_id)),
+                    driver_version: number(functions.driver_version),
+                    half,
+                    matrix: half && flag(functions.cooperative_matrix),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The card to use, with its memory.
+fn used_gpu(functions: &Functions, cards: &[Gpu]) -> Option<Gpu> {
+    // SAFETY: as above.
+    unsafe {
+        let default = functions.default_gpu_index.map_or(0, |index| index());
+        let candidates: Vec<Candidate> = cards.iter().map(Gpu::candidate).collect();
+        let chosen = choose(&candidates, usize::try_from(default).unwrap_or(0))?;
+        let mut gpu = cards[chosen].clone();
+        let device = functions
+            .gpu_device
+            .map_or(std::ptr::null(), |device| device(gpu.index));
+        let megabytes = match functions.heap_budget {
+            Some(budget) if !device.is_null() => budget(device),
+            _ => 0,
         };
-        Some(Gpu {
-            index,
-            kind: if kind == 0 {
-                GpuKind::Discrete
-            } else {
-                GpuKind::Other
-            },
-            memory: u64::from(megabytes) << 20,
-            matrix_cores,
-        })
+        gpu.memory = u64::from(megabytes) << 20;
+        Some(gpu)
     }
 }
 
@@ -346,26 +614,29 @@ unsafe impl Send for Net {}
 unsafe impl Sync for Net {}
 
 impl Net {
-    /// Loads the network on the graphics card if `gpu` and there is one, and on
-    /// the processor if not or if that does not work.
-    pub fn load(scale: Scale, gpu: bool) -> Result<Self> {
+    /// Loads the network on the graphics card with `settings`, or on the
+    /// processor for `None`. The caller decides what to do when the card does
+    /// not work.
+    pub fn load(scale: Scale, settings: Option<Settings>) -> Result<Self> {
+        let Some(settings) = settings else {
+            return Self::load_on(scale, None);
+        };
+        // Held, so that the instance is not made twice.
         let engine = Engine::start()?;
-        let card = engine.gpu().filter(|_| gpu);
-        if let Some(card) = card
-            && let Ok(net) = Self::load_on(scale, Some(card))
-        {
-            return Ok(net);
-        }
-        Self::load_on(scale, None)
+        let Some(card) = engine.gpu() else {
+            bail!("There is no graphics card to use.");
+        };
+        Self::load_on(scale, Some((card, settings)))
     }
 
-    fn load_on(scale: Scale, gpu: Option<Gpu>) -> Result<Self> {
+    fn load_on(scale: Scale, card: Option<(Gpu, Settings)>) -> Result<Self> {
         let engine = Engine::start()?;
         let functions = engine.functions;
         let (params, weights) = match scale {
             Scale::Two => (PARAMS_2X, &WEIGHTS_2X.0),
             Scale::Four => (PARAMS_4X, &WEIGHTS_4X.0),
         };
+        let gpu = card.as_ref().map(|(gpu, _)| gpu.clone());
         // SAFETY: the pointers come from ncnn and are checked before use. The
         // text and the weights are static.
         unsafe {
@@ -380,28 +651,30 @@ impl Net {
             } else {
                 engine.cpu_threads()
             };
-            let pool = gpu.and_then(|_| Pool::new(functions)).map(Arc::new);
+            let pool = gpu
+                .as_ref()
+                .and_then(|_| Pool::new(functions))
+                .map(Arc::new);
             let option = (functions.option_create)();
             if !option.is_null() {
                 (functions.option_set_threads)(option, threads as c_int);
                 (functions.option_set_vulkan)(option, c_int::from(gpu.is_some()));
-                // Without Winograd ncnn multiplies on the matrix cores, about
-                // 25% faster there, but twice as slow on cards without them.
-                // 16-bit arithmetic made stripes only because the layers after
-                // the last convolution calculated coordinates in 16 bits; the
-                // .param files exclude those layers.
-                let fast = gpu.is_some_and(|gpu| gpu.matrix_cores);
-                if fast {
-                    (functions.option_set_winograd)(option, 0);
-                }
-                (functions.option_set_fp16_arithmetic)(option, c_int::from(fast));
+                let settings = card.as_ref().map(|(_, settings)| *settings);
+                (functions.option_set_winograd)(
+                    option,
+                    c_int::from(settings.is_none_or(|settings| settings.winograd)),
+                );
+                (functions.option_set_fp16_arithmetic)(
+                    option,
+                    c_int::from(settings.is_some_and(|settings| settings.half)),
+                );
                 if let Some(pool) = &pool {
                     (functions.option_set_blob_allocator)(option, pool.raw);
                 }
                 (functions.net_set_option)(raw, option);
                 (functions.option_destroy)(option);
             }
-            if let Some(gpu) = gpu {
+            if let Some(gpu) = &gpu {
                 (functions.net_set_vulkan_device)(raw, gpu.index);
             }
             let loaded = (functions.net_load_param)(raw, params.as_ptr().cast()) == 0
@@ -423,7 +696,7 @@ impl Net {
 
     /// The graphics card that runs the network, `None` for the processor.
     pub fn gpu(&self) -> Option<Gpu> {
-        self.gpu
+        self.gpu.clone()
     }
 
     /// A mat for a picture of this size, to be filled before `run`.
