@@ -1,8 +1,15 @@
 //! A conversion or download running on a worker thread.
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
-use std::process::{ChildStdout, Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, killpg};
+use nix::sys::wait::{Id, WaitPidFlag, waitid};
+use nix::unistd::Pid;
 
 /// Shared between the wheel and the worker: progress one way, cancellation the
 /// other.
@@ -10,6 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub struct Job {
     thousandths: AtomicU32,
     cancelled: AtomicBool,
+    /// The running program, which leads its own process group. Set only while
+    /// the program has not been reaped, so the pid cannot belong to another.
+    child: Mutex<Option<Pid>>,
 }
 
 impl Job {
@@ -23,12 +33,16 @@ impl Job {
         self.thousandths.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
+    /// Stops the running program and everything it started at once.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(pid) = *self.child.lock().unwrap() {
+            let _ = killpg(pid, Signal::SIGKILL);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::SeqCst)
     }
 
     /// Runs a program and reports the progress that `parse` finds in its output
@@ -67,7 +81,14 @@ impl Job {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()?;
+        let pid = Pid::from_raw(child.id() as i32);
+        *self.child.lock().unwrap() = Some(pid);
+        // `cancel` may have run before the pid was stored.
+        if self.is_cancelled() {
+            let _ = killpg(pid, Signal::SIGKILL);
+        }
 
         // Read both pipes at once, or a full one would block the program.
         let stderr = child.stderr.take();
@@ -78,19 +99,41 @@ impl Job {
             }
             String::from_utf8_lossy(&text).into_owned()
         });
-        let stdout = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
-        let value = read(BufReader::with_capacity(1 << 16, stdout));
+        let value = match child.stdout.take() {
+            Some(stdout) => Some(read(BufReader::with_capacity(1 << 16, stdout))),
+            None => {
+                let _ = killpg(pid, Signal::SIGKILL);
+                None
+            }
+        };
         if self.is_cancelled() {
-            let _ = child.kill();
+            let _ = killpg(pid, Signal::SIGKILL);
         }
 
-        let status = child.wait()?;
+        let status = self.reap(pid, &mut child);
         let errors = errors.join().unwrap_or_default();
-        Ok(if status.success() {
+        let value = value.ok_or(ErrorKind::BrokenPipe)?;
+        Ok(if status?.success() {
             Ok(value)
         } else {
             Err(errors)
         })
+    }
+
+    /// Waits for the program to exit, forgets its pid, and only then collects
+    /// it: a pid that was collected could be reused and `cancel` would kill a
+    /// stranger. The lock is never held while waiting.
+    fn reap(&self, pid: Pid, child: &mut std::process::Child) -> io::Result<ExitStatus> {
+        let exited = loop {
+            match waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+                Err(Errno::EINTR) => {}
+                other => break other,
+            }
+        };
+        *self.child.lock().unwrap() = None;
+        let status = child.wait()?;
+        exited.map_err(io::Error::from)?;
+        Ok(status)
     }
 }
 
@@ -126,5 +169,39 @@ mod tests {
         let result = job.run(&mut shell("echo 0.1; exec sleep 20"), |_| None);
         assert!(result.unwrap().is_err());
         assert!(start.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn cancelling_stops_a_silent_program_and_its_children() {
+        let pid_file = std::env::temp_dir().join(format!("job-test-{}", std::process::id()));
+        let script = format!("sleep 20 & echo $! > {}; sleep 20", pid_file.display());
+        let job = std::sync::Arc::new(Job::default());
+        let canceller = job.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            canceller.cancel();
+        });
+        let start = std::time::Instant::now();
+        let result = job.run(&mut shell(&script), |_| None);
+        assert!(result.unwrap().is_err());
+        assert!(start.elapsed().as_secs() < 2);
+        handle.join().unwrap();
+
+        let grandchild = Pid::from_raw(
+            std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        );
+        let _ = std::fs::remove_file(&pid_file);
+        let gone = (0..50).any(|_| {
+            let gone = nix::sys::signal::kill(grandchild, None) == Err(Errno::ESRCH);
+            if !gone {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            gone
+        });
+        assert!(gone, "the background program survived");
     }
 }

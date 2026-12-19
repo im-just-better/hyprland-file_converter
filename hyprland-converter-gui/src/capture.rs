@@ -8,6 +8,8 @@ use crate::convert::Kind;
 use crate::daemon;
 use crate::desktop::{self, Focus};
 use crate::filemanager::is_file_manager;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -116,6 +118,12 @@ fn title_matches_folder(title: &str, path: &Path) -> bool {
 /// Reads plain text from the clipboard, so the link wheel can open with a copied
 /// link filled in. Asking for text avoids fetching a copied image.
 pub fn clipboard_text() -> Option<String> {
+    // wl-paste waits forever for a program that hangs, which would keep the
+    // wheel from opening. Reading the clipboard ourselves gives up.
+    if let Some(clipboard) = Clipboard::connect() {
+        let text = clipboard.read_first(TEXT_FORMATS)?;
+        return Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+    }
     for (program, args) in [
         ("wl-paste", vec!["--no-newline", "--type", "text"]),
         ("xclip", vec!["-selection", "clipboard", "-o"]),
@@ -138,6 +146,15 @@ pub fn clipboard_text() -> Option<String> {
     }
     None
 }
+
+/// Clipboard formats that carry text, best first.
+const TEXT_FORMATS: &[&str] = &[
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "STRING",
+    "TEXT",
+];
 
 /// Clipboard formats that carry copied files, best first. Every file manager
 /// offers at least one; the plain-text entries cover those that only publish
@@ -181,35 +198,40 @@ fn clipboard_files() -> Option<String> {
 }
 
 pub fn file_from_clipboard() -> Option<PathBuf> {
+    if let Some(clipboard) = Clipboard::connect() {
+        // Nothing suitable offered: do not ask the programs, which would not
+        // know more.
+        let text = clipboard.read_first(FILE_FORMATS)?;
+        return parse_file_list(&text);
+    }
     clipboard_files().and_then(|text| parse_file_list(&text))
 }
 
+/// The first listed file that exists and has a supported type.
 pub fn parse_file_list(text: &str) -> Option<PathBuf> {
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let candidate = if let Some(rest) = line.strip_prefix("file://") {
-            // file://host/path or file:///path
-            let path = rest.find('/').map(|index| &rest[index..]).unwrap_or(rest);
-            PathBuf::from(percent_decode(path))
-        } else {
-            PathBuf::from(line)
-        };
-        // Relative entries are not files: GNOME-style lists start with a bare
-        // "copy" or "cut" line.
-        if candidate.is_absolute() && candidate.is_file() {
-            let kind = Kind::from_path(&candidate);
-            if kind != Kind::Other {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    listed_paths(text).find(|path| path.is_file() && Kind::from_path(path) != Kind::Other)
 }
 
-fn percent_decode(text: &str) -> String {
+/// All absolute paths of a list of paths or `file://` URIs, whatever they are.
+pub fn listed_paths(text: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| match line.strip_prefix("file://") {
+            // file://host/path or file:///path
+            Some(rest) => {
+                let path = rest.find('/').map(|index| &rest[index..]).unwrap_or(rest);
+                PathBuf::from(percent_decode(path))
+            }
+            None => PathBuf::from(line),
+        })
+        // Relative entries are not files: GNOME-style lists start with a bare
+        // "copy" or "cut" line.
+        .filter(|path| path.is_absolute())
+}
+
+/// Bytes, not text: file names need not be UTF-8.
+fn percent_decode(text: &str) -> OsString {
     let bytes = text.as_bytes();
     let digit = |index: usize| {
         let value = (*bytes.get(index)? as char).to_digit(16)?;
@@ -228,13 +250,14 @@ fn percent_decode(text: &str) -> String {
             index += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    OsString::from_vec(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -265,6 +288,16 @@ mod tests {
     }
 
     #[test]
+    fn lists_every_absolute_path_whatever_it_is() {
+        let text = "copy\n# note\nfile:///tmp/a%20b.txt\n/tmp/c.png\nrelative.png\n";
+        let paths: Vec<_> = listed_paths(text).collect();
+        assert_eq!(
+            paths,
+            [PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c.png")]
+        );
+    }
+
+    #[test]
     fn parses_gnome_copied_files_and_plain_paths() {
         let dir = temp_dir("gnome");
         let file = dir.join("photo.png");
@@ -279,6 +312,7 @@ mod tests {
     #[test]
     fn percent_decodes_file_uris() {
         assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(percent_decode("caf%E9").as_bytes(), b"caf\xe9");
         assert_eq!(percent_decode("plain"), "plain");
         // Stray percent signs must survive, also before multi-byte characters.
         assert_eq!(percent_decode("100%"), "100%");

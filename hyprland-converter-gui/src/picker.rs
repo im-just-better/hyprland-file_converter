@@ -3,7 +3,7 @@
 //! The desktop portal shows the dialog that fits the desktop. `zenity` and
 //! `kdialog` cover desktops without a portal for files.
 
-use crate::capture::parse_file_list;
+use crate::capture::listed_paths;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -13,16 +13,20 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 const TITLE: &str = "Choose a file to convert";
 
-/// Asks for a file. `None` when cancelled or not supported.
+/// Asks for a file and returns it as chosen, supported or not: the caller says
+/// what is wrong with it. `None` when cancelled or without a dialog.
 pub fn pick_file() -> Option<PathBuf> {
     let uris = ask_portal().or_else(|| {
         ask_program("zenity", &["--file-selection", "--title", TITLE])
             .or_else(|| ask_program("kdialog", &["--title", TITLE, "--getopenfilename"]))
     });
     if uris.is_none() {
-        eprintln!("hyprland-converter: no file dialog; install xdg-desktop-portal-gtk or zenity");
+        crate::report(
+            "No file dialog",
+            "no file dialog; install xdg-desktop-portal-gtk or zenity",
+        );
     }
-    parse_file_list(&uris?)
+    listed_paths(&uris?).next()
 }
 
 /// Returns the chosen URIs, which are empty when the dialog was cancelled, or

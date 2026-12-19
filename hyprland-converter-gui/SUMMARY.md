@@ -29,23 +29,30 @@ It ships as a self-contained AppImage.
    - Captures the focused file manager's selection via `text/uri-list`
    - Radial format ring at the cursor, with the file name in the center
    - Only valid target formats for the input kind
-   - Safe output naming (`_converted` suffix, never overwrites existing files)
+   - Safe output naming (`_converted` suffix, never overwrites existing files,
+     also not when two wheels convert at the same time)
    - GIF length chooser for video → GIF
    - Live ffmpeg progress in the center
-   - `Esc` closes the wheel and cancels a running conversion
+   - `Esc` closes the wheel and cancels a running conversion at once, also what
+     ffmpeg or yt-dlp started; no output file is left, not even for pictures
 
 3. **YouTube link wheel**
    - Double-tap Alt; a clipboard URL is filled in automatically
    - Downloads MP3, MP4 (up to 1080p) or MP4 720p with `yt-dlp`
    - Files land in the user's download folder as `<title> [<video-id>].<ext>`
    - Live download progress
+   - Cancelled or failed downloads leave nothing behind (no `.part` files)
    - Dropping a file switches the same window to the format wheel
 
 4. **Conversions**
-   - Images through the `image` crate
+   - Images through the `image` crate; ICC color profiles are kept (PNG, TIFF,
+     WebP, JPEG) when they fit the pixels
+   - JPEG → WebP is lossy (quality 85), because lossless would be several times
+     larger; every other source stays lossless
    - Audio/video through the system `ffmpeg`
-   - Video → GIF and video → audio extraction
-   - 3D models through pure-Rust crates (OBJ/STL/PLY/glTF/GLB)
+   - Video → GIF (with the proportions that are shown) and video → audio extraction
+   - 3D models: own fast readers for OBJ, STL (text and binary, several solids)
+     and PLY, the `gltf` crate for glTF/GLB; vertices with NaN lose their triangles
    - Conversions and downloads run on worker threads
 
 5. **Presentation**
@@ -65,7 +72,7 @@ It ships as a self-contained AppImage.
 - `ksni` 0.3: KDE/freedesktop StatusNotifier tray icon (blocking API,
   `async-io` runtime)
 - `anyhow`: error reporting
-- `tobj`, `stl_io`, `gltf`, `serde_json`: 3D model loading/writing
+- `gltf`, `serde_json`: glTF/GLB loading and writing
 - `ffmpeg` (system binary): audio and video conversion
 - `yt-dlp` (system binary): YouTube link downloads
 
@@ -87,7 +94,7 @@ It ships as a self-contained AppImage.
 | `wheel.rs`, `ring.rs` | the two wheels and their drawing |
 | `window.rs`, `raster.rs` | the window, and drawing it on the CPU |
 | `picker.rs` | the *Convert a file…* dialog |
-| `convert.rs`, `gif.rs`, `mesh.rs`, `ply.rs`, `youtube.rs` | conversions and downloads |
+| `convert.rs`, `gif.rs`, `mesh.rs`, `obj.rs`, `ply.rs`, `stl.rs`, `youtube.rs` | conversions and downloads |
 | `job.rs` | running ffmpeg and yt-dlp: progress, errors, cancelling |
 
 ### Desktop backends

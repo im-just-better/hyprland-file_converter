@@ -1,6 +1,7 @@
 //! YouTube links and downloads through `yt-dlp`.
 
 use crate::job::Job;
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,17 +68,9 @@ fn download_to(dir: &Path, action: LinkAction, url: &str, job: &Job) -> Result<P
         "hyprland-converter-download-{}.path",
         std::process::id()
     ));
-    let mut command = Command::new("yt-dlp");
-    command
-        .args(["--newline", "--no-playlist", "--no-simulate", "--progress"])
-        .args(["--concurrent-fragments", "8"])
-        .args(["--progress-template", "download:%(progress._percent_str)s"])
-        .args(["--print-to-file", "after_move:filepath"])
-        .arg(&print_file)
-        .arg("-o")
-        .arg(dir.join("%(title).120B [%(id)s].%(ext)s"))
-        .args(action.ytdlp_args())
-        .args(["--", url]);
+    // Cancelled and failed downloads leave their `.part` files here.
+    let temp = dir.join(format!(".hyprland-converter-{}", std::process::id()));
+    let mut command = ytdlp_command(dir, &temp, &print_file, action, url);
 
     let result = job.run(&mut command, parse_download_progress);
     let saved = std::fs::read_to_string(&print_file).ok().and_then(|text| {
@@ -85,6 +78,8 @@ fn download_to(dir: &Path, action: LinkAction, url: &str, job: &Job) -> Result<P
         Some(PathBuf::from(line.trim()))
     });
     let _ = std::fs::remove_file(&print_file);
+    // The program has ended, so nothing writes there any more.
+    let _ = std::fs::remove_dir_all(&temp);
 
     match result {
         Ok(Ok(())) => Ok(saved.unwrap_or_else(|| dir.to_path_buf())),
@@ -92,6 +87,37 @@ fn download_to(dir: &Path, action: LinkAction, url: &str, job: &Job) -> Result<P
         Err(err) if err.kind() == ErrorKind::NotFound => Err("yt-dlp is not installed.".into()),
         Err(err) => Err(format!("Cannot run yt-dlp: {err}")),
     }
+}
+
+/// The yt-dlp call. The folders are options rather than part of the output
+/// template, where a `%` in a folder name would be taken for a field.
+fn ytdlp_command(
+    dir: &Path,
+    temp: &Path,
+    print_file: &Path,
+    action: LinkAction,
+    url: &str,
+) -> Command {
+    let prefixed = |prefix: &str, path: &Path| {
+        let mut value = OsString::from(prefix);
+        value.push(path);
+        value
+    };
+    let mut command = Command::new("yt-dlp");
+    command
+        .args(["--newline", "--no-playlist", "--no-simulate", "--progress"])
+        .args(["--concurrent-fragments", "8"])
+        .args(["--progress-template", "download:%(progress._percent_str)s"])
+        .args(["--print-to-file", "after_move:filepath"])
+        .arg(print_file)
+        .arg("-P")
+        .arg(prefixed("home:", dir))
+        .arg("-P")
+        .arg(prefixed("temp:", temp))
+        .args(["-o", "%(title).120B [%(id)s].%(ext)s"])
+        .args(action.ytdlp_args())
+        .args(["--", url]);
+    command
 }
 
 /// Accepts the common YouTube URL shapes and returns a canonical watch URL.
@@ -215,6 +241,7 @@ fn parse_download_dir(text: &str, home: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::fs;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -294,6 +321,34 @@ mod tests {
                 .iter()
                 .any(|arg| arg.contains("height<=720"))
         );
+    }
+
+    #[test]
+    fn downloads_go_to_the_folders_by_option() {
+        let dir = Path::new("/home/me/100% Videos");
+        let temp = dir.join(".hyprland-converter-1");
+        let command = ytdlp_command(
+            dir,
+            &temp,
+            Path::new("/tmp/p"),
+            LinkAction::Mp3,
+            "https://u",
+        );
+        let args: Vec<&OsStr> = command.get_args().collect();
+        let after = |flag: &str| {
+            let at = args.iter().position(|arg| *arg == flag).unwrap();
+            args[at + 1]
+        };
+        assert_eq!(after("-o"), "%(title).120B [%(id)s].%(ext)s");
+        assert_eq!(args.iter().filter(|arg| **arg == "-P").count(), 2);
+        let paths: Vec<&OsStr> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-P")
+            .map(|pair| pair[1])
+            .collect();
+        assert_eq!(paths[0], "home:/home/me/100% Videos");
+        assert_eq!(paths[1], "temp:/home/me/100% Videos/.hyprland-converter-1");
+        assert_eq!(args[args.len() - 2..], ["--", "https://u"]);
     }
 
     #[test]

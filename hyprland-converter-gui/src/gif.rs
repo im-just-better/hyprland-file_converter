@@ -20,6 +20,9 @@ const SAMPLES: usize = 300_000;
 const BITS: u32 = 6;
 /// The index for transparent pixels, next to 255 colors.
 const TRANSPARENT: u8 = 255;
+/// Pixels with less alpha are transparent, the others solid. Soft shadows would
+/// turn into dark blobs if the faintest pixel counted.
+const HALF: u8 = 128;
 
 /// The colors of a file and the closest one to any other color.
 struct Palette {
@@ -81,7 +84,7 @@ impl Palette {
 pub fn write_still(image: &RgbaImage, output: impl Write) -> Result<()> {
     let (width, height) = dimensions(image.width(), image.height())?;
     let pixels = image.as_raw().as_chunks::<4>().0;
-    let transparent = pixels.par_iter().any(|pixel| pixel[3] == 0);
+    let transparent = pixels.par_iter().any(|pixel| pixel[3] < HALF);
 
     let (palette, buffer) = if let Some(colors) = few_colors(pixels) {
         // Drawings keep their exact colors.
@@ -129,7 +132,7 @@ pub fn write_still(image: &RgbaImage, output: impl Write) -> Result<()> {
 }
 
 fn opaque(&[r, g, b, alpha]: &[u8; 4]) -> Option<Rgb> {
-    (alpha != 0).then_some([r, g, b])
+    (alpha >= HALF).then_some([r, g, b])
 }
 
 /// All colors of a picture that has at most 255.
@@ -152,7 +155,7 @@ fn few_colors(pixels: &[[u8; 4]]) -> Option<Vec<Rgb>> {
 /// Writes an endless animation. Every frame has `width` × `height` pixels.
 pub fn write_clip(
     (width, height): (u32, u32),
-    frames: &[Vec<u8>],
+    frames: Vec<Vec<u8>>,
     fps: u32,
     output: impl Write,
 ) -> Result<()> {
@@ -161,9 +164,10 @@ pub fn write_clip(
     let palette = Palette::choose(size * frames.len(), |index| {
         Some(frames[index / size].as_chunks::<3>().0[index % size])
     });
+    // Each frame is freed as soon as it is dithered, which lowers the peak.
     let pictures: Vec<Vec<u8>> = frames
-        .par_iter()
-        .map(|frame| dither(frame, usize::from(width), &palette))
+        .into_par_iter()
+        .map(|frame| dither(&frame, usize::from(width), &palette))
         .collect();
 
     let encoded: Vec<Frame> = pictures
@@ -301,6 +305,18 @@ mod tests {
     }
 
     #[test]
+    fn faint_pixels_are_transparent_and_strong_ones_solid() {
+        let image = RgbaImage::from_fn(4, 1, |x, _| {
+            Rgba([200, 10, 10, [0, 127, 128, 255][x as usize]])
+        });
+        let mut bytes = Vec::new();
+        write_still(&image, &mut bytes).unwrap();
+        let result = decode(&bytes)[0].buffer().clone();
+        let alphas: Vec<u8> = result.pixels().map(|pixel| pixel[3]).collect();
+        assert_eq!(alphas, [0, 0, 255, 255]);
+    }
+
+    #[test]
     fn photos_keep_similar_colors_and_transparency() {
         let image = RgbaImage::from_fn(256, 256, |x, y| {
             Rgba([x as u8, y as u8, 100, if x < 16 { 0 } else { 255 }])
@@ -336,7 +352,13 @@ mod tests {
             })
             .collect();
         let mut bytes = Vec::new();
-        write_clip((width as u32, height as u32), &frames, 12, &mut bytes).unwrap();
+        write_clip(
+            (width as u32, height as u32),
+            frames.clone(),
+            12,
+            &mut bytes,
+        )
+        .unwrap();
         let shown = decode(&bytes);
         assert_eq!(shown.len(), 4);
         let delays: u32 = shown.iter().map(|f| f.delay().numer_denom_ms().0).sum();

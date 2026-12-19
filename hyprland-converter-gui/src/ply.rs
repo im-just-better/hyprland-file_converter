@@ -192,6 +192,8 @@ fn read(elements: &[Element], mut values: impl Values, size: usize) -> Result<Pl
                     }
                 }
             }
+            // Nothing to read, however many the header claims.
+            _ if element.properties.is_empty() => {}
             _ => {
                 for _ in 0..element.count {
                     for (_, layout) in &element.properties {
@@ -335,5 +337,13 @@ mod tests {
         let face = "ply\nformat ascii 1.0\nelement face 1\n\
             property list uchar int vertex_index\nend_header\n3 0 -1 2\n";
         assert!(parse(face.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn skips_elements_without_properties_at_once() {
+        let file = "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\n\
+            property float y\nproperty float z\nelement empty 1000000000000000000\n\
+            end_header\n1 2 3\n";
+        assert_eq!(parse(file.as_bytes()).unwrap().positions, [[1.0, 2.0, 3.0]]);
     }
 }

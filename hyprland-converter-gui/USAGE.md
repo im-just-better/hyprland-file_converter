@@ -54,7 +54,8 @@ does nothing; the tray icon is already there.
    file is saved.
 5. For a video, clicking **GIF** first asks for the clip length (3–60 seconds).
    Press **Esc** to go back to the ring.
-6. Press **Esc** during a conversion to cancel it. The unfinished file is removed.
+6. Press **Esc** during a conversion to cancel it. No file is left behind, also
+   for pictures and 3D models, which finish first and are then removed.
 
 <img src="assets/wheel-gif.png" alt="Choosing the GIF length" width="300">
 <img src="assets/wheel-progress.png" alt="A running conversion" width="300">
@@ -181,6 +182,7 @@ format ring for that file, so double-tap Alt works for both files and links.
 Downloads use [`yt-dlp`](https://github.com/yt-dlp/yt-dlp); install it from your
 package manager. If it is missing, the wheel shows an error instead of starting.
 **Esc** closes the wheel, but it stays open while a download is running.
+Cancelled or failed downloads leave nothing behind, no `.part` files.
 
 Holding Alt still opens the file format wheel.
 
@@ -208,6 +210,10 @@ hyprland-converter --daemon            # background tray daemon (autostart)
 
 ### Images
 - JPG/JPEG, PNG, BMP, GIF, WebP, TIFF
+- **JPEG to WebP** is lossy (quality 85); lossless would be several times larger.
+  Other sources become lossless WebP.
+- **Color profiles** (ICC) are kept in PNG, TIFF, WebP and JPEG, so photos from
+  phones keep their colors. A profile that does not fit (CMYK) is dropped.
 - **To GIF**: photos become a single-frame GIF; a GIF input is flattened to its
   first frame
 
@@ -303,7 +309,8 @@ The AppImage does not bundle `ffmpeg`.
 ### "Unsupported file type"
 
 Only files with a known media extension are accepted. See
-[Supported file types](#supported-file-types).
+[Supported file types](#supported-file-types). An unsupported file chosen in the
+**Convert a file…** dialog shows a desktop notification with the reason.
 
 ### `hyprland-converter: photo.png: no such file`
 

@@ -19,10 +19,12 @@ mod input;
 mod job;
 mod kwin;
 mod mesh;
+mod obj;
 mod picker;
 mod ply;
 mod raster;
 mod ring;
+mod stl;
 mod tray;
 mod wayland;
 mod wheel;
@@ -104,17 +106,17 @@ const HELP: &str = "Hyprland Converter\n\nUsage:\n  hyprland-converter [FILE]   
 
 /// File manager actions have no terminal, so the error also goes to the
 /// desktop. Gives up after a second when no notification service answers.
-fn notify(body: &str) {
-    let body = body.to_owned();
+fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_owned(), body.to_owned());
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = send_notification(&body);
+        let _ = send_notification(&title, &body);
         let _ = done.send(());
     });
     let _ = finished.recv_timeout(Duration::from_secs(1));
 }
 
-fn send_notification(body: &str) -> zbus::Result<()> {
+fn send_notification(title: &str, body: &str) -> zbus::Result<()> {
     let connection = zbus::blocking::Connection::session()?;
     connection.call_method(
         Some("org.freedesktop.Notifications"),
@@ -125,7 +127,7 @@ fn send_notification(body: &str) -> zbus::Result<()> {
             "hyprland-converter",
             0u32,
             "hyprland-converter",
-            "Cannot convert this file",
+            title,
             body,
             Vec::<&str>::new(),
             std::collections::HashMap::<&str, zbus::zvariant::Value>::new(),
@@ -133,6 +135,20 @@ fn send_notification(body: &str) -> zbus::Result<()> {
         ),
     )?;
     Ok(())
+}
+
+/// Tells the user on stderr, and on the desktop when no terminal sees it.
+fn report(title: &str, message: &str) {
+    eprintln!("hyprland-converter: {message}");
+    if !std::io::stderr().is_terminal() {
+        notify(title, message);
+    }
+}
+
+/// Reports a file that cannot be converted and ends the program.
+fn reject_file(file: &str, reason: &str) -> ! {
+    report("Cannot convert this file", &format!("{file}: {reason}"));
+    std::process::exit(1);
 }
 
 fn run_mode(mode: Mode) -> anyhow::Result<()> {
@@ -154,10 +170,14 @@ fn run_mode(mode: Mode) -> anyhow::Result<()> {
 
 /// Tray menu entry point: ask for a file and open the wheel for it.
 fn pick_and_open_wheel() -> anyhow::Result<()> {
-    match picker::pick_file() {
-        Some(path) => wheel::run_wheel(Some(path)),
-        None => Ok(()),
+    let Some(path) = picker::pick_file() else {
+        return Ok(());
+    };
+    // The dialog lets any file through, so say why nothing happens.
+    if let Err(reason) = check_file(&path) {
+        reject_file(&path.display().to_string(), &reason);
     }
+    wheel::run_wheel(Some(path))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -171,13 +191,7 @@ fn main() -> anyhow::Result<()> {
             eprintln!("hyprland-converter: unknown option {option}\n\n{HELP}");
             std::process::exit(2);
         }
-        Err(CliError::BadFile(file, reason)) => {
-            eprintln!("hyprland-converter: {file}: {reason}");
-            if !std::io::stderr().is_terminal() {
-                notify(&format!("{file}: {reason}"));
-            }
-            std::process::exit(1);
-        }
+        Err(CliError::BadFile(file, reason)) => reject_file(&file, &reason),
     };
     if !matches!(mode, Mode::Daemon | Mode::Help) {
         // Xlib reads thousands of accent combinations at startup, which takes as

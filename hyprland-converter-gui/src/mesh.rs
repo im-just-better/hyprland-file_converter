@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use crate::ply;
+use crate::{obj, ply, stl};
 use rayon::prelude::*;
 
 #[derive(Clone, Debug, Default)]
@@ -60,6 +60,23 @@ impl Mesh {
         self.normals = normals;
     }
 
+    /// Scans have vertices that are NaN. Triangles that use one are dropped, and
+    /// the coordinates become 0, which every format can write.
+    fn drop_non_finite(&mut self) {
+        let finite = |position: &[f32; 3]| position.iter().all(|value| value.is_finite());
+        if self.positions.par_iter().all(finite) {
+            return;
+        }
+        let bad: Vec<bool> = self.positions.iter().map(|p| !finite(p)).collect();
+        let is_bad = |index: &u32| bad.get(*index as usize).copied().unwrap_or(false);
+        self.indices.retain(|corners| !corners.iter().any(is_bad));
+        for (position, bad) in self.positions.iter_mut().zip(&bad) {
+            if *bad {
+                *position = [0.0; 3];
+            }
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         if self.positions.is_empty() {
             bail!("The model contains no vertices.");
@@ -88,7 +105,7 @@ pub fn load(path: &Path) -> Result<Mesh> {
         .unwrap_or("")
         .to_lowercase();
 
-    let mesh = match extension.as_str() {
+    let mut mesh = match extension.as_str() {
         "obj" => load_obj(path),
         "stl" => load_stl(path),
         "ply" => load_ply(path),
@@ -96,90 +113,41 @@ pub fn load(path: &Path) -> Result<Mesh> {
         other => bail!("Unsupported 3D input format: {other}"),
     }?;
 
+    mesh.drop_non_finite();
+    mesh.ensure_normals();
     mesh.validate()?;
     Ok(mesh)
 }
 
 fn load_obj(path: &Path) -> Result<Mesh> {
-    let (models, _materials) = tobj::load_obj(path, &tobj::GPU_LOAD_OPTIONS)
-        .with_context(|| format!("Could not read OBJ {}", path.display()))?;
-
-    if models.is_empty() {
-        bail!("OBJ contains no meshes.");
-    }
-
-    let mut mesh = Mesh::default();
-    for model in models {
-        let source = model.mesh;
-        let base = mesh.positions.len() as u32;
-
-        mesh.positions.extend(
-            source
-                .positions
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|c| [c[0], c[1], c[2]]),
-        );
-        if source.normals.len() == source.positions.len() {
-            mesh.normals.extend(
-                source
-                    .normals
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .map(|c| [c[0], c[1], c[2]]),
-            );
-        }
-        mesh.indices.extend(
-            source
-                .indices
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|c| [base + c[0], base + c[1], base + c[2]]),
-        );
-    }
-
-    mesh.ensure_normals();
-    Ok(mesh)
+    let read = || obj::parse(&std::fs::read(path)?);
+    let obj = read().with_context(|| format!("Could not read OBJ {}", path.display()))?;
+    Ok(Mesh {
+        positions: obj.positions,
+        normals: obj.normals,
+        indices: obj.triangles,
+    })
 }
 
 fn load_stl(path: &Path) -> Result<Mesh> {
-    let mut file =
-        File::open(path).with_context(|| format!("Could not open STL {}", path.display()))?;
-    let stl = stl_io::read_stl(&mut file)
-        .with_context(|| format!("Could not read STL {}", path.display()))?;
-
-    let mut mesh = Mesh {
-        positions: stl.vertices.iter().map(|v| v.0).collect(),
-        indices: stl
-            .faces
-            .iter()
-            .map(|f| {
-                [
-                    f.vertices[0] as u32,
-                    f.vertices[1] as u32,
-                    f.vertices[2] as u32,
-                ]
-            })
-            .collect(),
+    let read = || stl::parse(&std::fs::read(path)?);
+    let (positions, indices) =
+        read().with_context(|| format!("Could not read STL {}", path.display()))?;
+    Ok(Mesh {
+        positions,
+        indices,
         normals: Vec::new(),
-    };
-    mesh.ensure_normals();
-    Ok(mesh)
+    })
 }
 
 fn load_ply(path: &Path) -> Result<Mesh> {
     let read = || ply::parse(&std::fs::read(path)?);
     let ply = read().with_context(|| format!("Could not read PLY {}", path.display()))?;
-    let mut mesh = Mesh {
+    Ok(Mesh {
         positions: ply.positions,
         indices: ply.triangles,
         normals: Vec::new(),
-    };
-    mesh.ensure_normals();
-    Ok(mesh)
+    })
 }
 
 type Mat4 = [[f32; 4]; 4];
@@ -240,6 +208,11 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         for node in document.nodes() {
             collect_node(&node, &identity, &buffers, &mut mesh, &mut visited);
         }
+    } else if let Some(scene) = document.default_scene() {
+        // The file says which scene to show; the others may be alternatives.
+        for node in scene.nodes() {
+            collect_node(&node, &identity, &buffers, &mut mesh, &mut visited);
+        }
     } else {
         for scene in document.scenes() {
             for node in scene.nodes() {
@@ -248,8 +221,37 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
         }
     }
 
-    mesh.ensure_normals();
     Ok(mesh)
+}
+
+/// The triangles of a primitive. Points, lines and anything else give none.
+/// Strips and fans lose the degenerate triangles that only join their parts.
+fn triangles(mode: gltf::mesh::Mode, indices: &[u32]) -> Vec<[u32; 3]> {
+    use gltf::mesh::Mode;
+    let proper = |&[a, b, c]: &[u32; 3]| a != b && b != c && a != c;
+    match mode {
+        Mode::Triangles => indices.as_chunks::<3>().0.to_vec(),
+        Mode::TriangleStrip => indices
+            .windows(3)
+            .enumerate()
+            // Every other triangle is wound the other way round.
+            .map(|(n, w)| {
+                if n % 2 == 0 {
+                    [w[0], w[1], w[2]]
+                } else {
+                    [w[1], w[0], w[2]]
+                }
+            })
+            .filter(proper)
+            .collect(),
+        Mode::TriangleFan => indices
+            .windows(2)
+            .skip(1)
+            .map(|w| [indices[0], w[0], w[1]])
+            .filter(proper)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn collect_node(
@@ -268,9 +270,6 @@ fn collect_node(
 
     if let Some(gltf_mesh) = node.mesh() {
         for primitive in gltf_mesh.primitives() {
-            if primitive.mode() != gltf::mesh::Mode::Triangles {
-                continue;
-            }
             let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
             let Some(positions) = reader.read_positions() else {
                 continue;
@@ -285,7 +284,8 @@ fn collect_node(
                 Some(indices) => indices.into_u32().collect(),
                 None => (0..positions.len() as u32).collect(),
             };
-            if indices.len() < 3 {
+            let triangles = triangles(primitive.mode(), &indices);
+            if triangles.is_empty() {
                 continue;
             }
 
@@ -301,11 +301,10 @@ fn collect_node(
                 }));
             }
             // Mirroring turns triangles inside out; swap two corners to undo it.
-            mesh.indices
-                .extend(indices.as_chunks::<3>().0.iter().map(|&[a, b, c]| {
-                    let [b, c] = if mirrored { [c, b] } else { [b, c] };
-                    [base + a, base + b, base + c]
-                }));
+            mesh.indices.extend(triangles.into_iter().map(|[a, b, c]| {
+                let [b, c] = if mirrored { [c, b] } else { [b, c] };
+                [base + a, base + b, base + c]
+            }));
         }
     }
 
@@ -372,98 +371,75 @@ fn write_lines<T: Sync>(
 }
 
 fn write_stl(mesh: &Mesh, output: &Path) -> Result<()> {
-    let triangles: Vec<stl_io::Triangle> = mesh
-        .indices
-        .iter()
-        .map(|&[a, b, c]| {
-            let pa = mesh.positions[a as usize];
-            let pb = mesh.positions[b as usize];
-            let pc = mesh.positions[c as usize];
-            let normal = normalize(cross(sub(pb, pa), sub(pc, pa)));
-            stl_io::Triangle {
-                normal: stl_io::Normal::new(normal),
-                vertices: [
-                    stl_io::Vertex::new(pa),
-                    stl_io::Vertex::new(pb),
-                    stl_io::Vertex::new(pc),
-                ],
-            }
-        })
-        .collect();
-
-    let file =
-        File::create(output).with_context(|| format!("Could not create {}", output.display()))?;
-    let mut writer = BufWriter::new(file);
-    stl_io::write_stl(&mut writer, triangles.iter())
-        .with_context(|| format!("Could not write {}", output.display()))?;
-    writer.flush()?;
-    Ok(())
+    std::fs::write(output, stl::encode(mesh))
+        .with_context(|| format!("Could not write {}", output.display()))
 }
 
 fn write_ply(mesh: &Mesh, output: &Path) -> Result<()> {
-    let file =
-        File::create(output).with_context(|| format!("Could not create {}", output.display()))?;
-    let mut writer = BufWriter::new(file);
+    let header = format!(
+        "ply\nformat binary_little_endian 1.0\ncomment Converted by Hyprland Converter\n\
+         element vertex {}\nproperty float x\nproperty float y\nproperty float z\n\
+         property float nx\nproperty float ny\nproperty float nz\n\
+         element face {}\nproperty list uchar int vertex_indices\nend_header\n",
+        mesh.positions.len(),
+        mesh.indices.len()
+    );
+    // One buffer of the exact size, filled on all cores.
+    let mut file = vec![0; header.len() + 24 * mesh.positions.len() + 13 * mesh.indices.len()];
+    file[..header.len()].copy_from_slice(header.as_bytes());
+    let (vertex_bytes, face_bytes) = file[header.len()..].split_at_mut(24 * mesh.positions.len());
+    vertex_bytes
+        .par_chunks_mut(24)
+        .zip(mesh.positions.par_iter().zip(&mesh.normals))
+        .for_each(|(bytes, (position, normal))| {
+            fill_floats(bytes, position.iter().chain(normal));
+        });
+    face_bytes
+        .par_chunks_mut(13)
+        .zip(&mesh.indices)
+        .for_each(|(bytes, triangle)| {
+            bytes[0] = 3;
+            for (bytes, index) in bytes[1..].as_chunks_mut::<4>().0.iter_mut().zip(triangle) {
+                bytes.copy_from_slice(&index.to_le_bytes());
+            }
+        });
+    std::fs::write(output, file).with_context(|| format!("Could not write {}", output.display()))
+}
 
-    writeln!(writer, "ply")?;
-    writeln!(writer, "format binary_little_endian 1.0")?;
-    writeln!(writer, "comment Converted by Hyprland Converter")?;
-    writeln!(writer, "element vertex {}", mesh.positions.len())?;
-    writeln!(writer, "property float x")?;
-    writeln!(writer, "property float y")?;
-    writeln!(writer, "property float z")?;
-    writeln!(writer, "property float nx")?;
-    writeln!(writer, "property float ny")?;
-    writeln!(writer, "property float nz")?;
-    writeln!(writer, "element face {}", mesh.indices.len())?;
-    writeln!(writer, "property list uchar int vertex_indices")?;
-    writeln!(writer, "end_header")?;
-
-    for (position, normal) in mesh.positions.iter().zip(&mesh.normals) {
-        for value in position.iter().chain(normal) {
-            writer.write_all(&value.to_le_bytes())?;
-        }
+/// Writes the values little-endian into consecutive groups of four bytes.
+fn fill_floats<'a>(bytes: &mut [u8], values: impl Iterator<Item = &'a f32>) {
+    for (bytes, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        bytes.copy_from_slice(&value.to_le_bytes());
     }
-    for triangle in &mesh.indices {
-        writer.write_all(&[3])?;
-        for index in triangle {
-            writer.write_all(&index.to_le_bytes())?;
-        }
-    }
-    writer.flush()?;
-    Ok(())
 }
 
 fn write_glb(mesh: &Mesh, output: &Path) -> Result<()> {
     let vertex_count = mesh.positions.len();
     let index_count = mesh.indices.len() * 3;
-
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    let mut binary = Vec::new();
-
-    for p in &mesh.positions {
-        for axis in 0..3 {
-            min[axis] = min[axis].min(p[axis]);
-            max[axis] = max[axis].max(p[axis]);
-        }
-        for value in p {
-            binary.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    let normal_offset = binary.len();
-    for n in &mesh.normals {
-        for value in n {
-            binary.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    let index_offset = binary.len();
-    for triangle in &mesh.indices {
-        for index in triangle {
-            binary.extend_from_slice(&index.to_le_bytes());
-        }
-    }
-    let binary_length = binary.len();
+    let (min, max) = mesh
+        .positions
+        .par_iter()
+        .fold(
+            || ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+            |(min, max), p| {
+                (
+                    std::array::from_fn(|i| min[i].min(p[i])),
+                    std::array::from_fn(|i| max[i].max(p[i])),
+                )
+            },
+        )
+        .reduce(
+            || ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+            |(min, max), (low, high)| {
+                (
+                    std::array::from_fn(|i| min[i].min(low[i])),
+                    std::array::from_fn(|i| max[i].max(high[i])),
+                )
+            },
+        );
+    let normal_offset = vertex_count * 12;
+    let index_offset = normal_offset * 2;
+    let binary_length = index_offset + index_count * 4;
 
     let json = serde_json::json!({
         "asset": {
@@ -526,44 +502,55 @@ fn write_glb(mesh: &Mesh, output: &Path) -> Result<()> {
     });
 
     let mut json = serde_json::to_vec(&json).context("Could not serialize glTF JSON")?;
-    while json.len() % 4 != 0 {
-        json.push(b' ');
-    }
-    while binary.len() % 4 != 0 {
-        binary.push(0);
-    }
+    json.resize(json.len().next_multiple_of(4), b' ');
+    // Everything is a multiple of four bytes already.
+    let total_length = 12 + 8 + json.len() + 8 + binary_length;
 
-    let total_length = 12 + 8 + json.len() + 8 + binary.len();
-    let file =
-        File::create(output).with_context(|| format!("Could not create {}", output.display()))?;
-    let mut writer = BufWriter::new(file);
+    // One buffer of the exact size, filled on all cores.
+    let mut file = Vec::with_capacity(total_length);
+    file.extend_from_slice(&0x4654_6C67_u32.to_le_bytes()); // "glTF"
+    file.extend_from_slice(&2_u32.to_le_bytes());
+    file.extend_from_slice(&(total_length as u32).to_le_bytes());
+    file.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    file.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes()); // "JSON"
+    file.extend_from_slice(&json);
+    file.extend_from_slice(&(binary_length as u32).to_le_bytes());
+    file.extend_from_slice(&0x004E_4942_u32.to_le_bytes()); // "BIN\0"
+    let start = file.len();
+    file.resize(total_length, 0);
 
-    writer.write_all(&0x4654_6C67_u32.to_le_bytes())?; // "glTF"
-    writer.write_all(&2_u32.to_le_bytes())?;
-    writer.write_all(&(total_length as u32).to_le_bytes())?;
-    writer.write_all(&(json.len() as u32).to_le_bytes())?;
-    writer.write_all(&0x4E4F_534A_u32.to_le_bytes())?; // "JSON"
-    writer.write_all(&json)?;
-    writer.write_all(&(binary.len() as u32).to_le_bytes())?;
-    writer.write_all(&0x004E_4942_u32.to_le_bytes())?; // "BIN\0"
-    writer.write_all(&binary)?;
-    writer.flush()?;
-    Ok(())
+    let (positions, rest) = file[start..].split_at_mut(normal_offset);
+    let (normals, indices) = rest.split_at_mut(normal_offset);
+    for (bytes, values) in [(positions, &mesh.positions), (normals, &mesh.normals)] {
+        bytes
+            .par_chunks_mut(12)
+            .zip(values)
+            .for_each(|(bytes, value)| fill_floats(bytes, value.iter()));
+    }
+    indices
+        .par_chunks_mut(12)
+        .zip(&mesh.indices)
+        .for_each(|(bytes, triangle)| {
+            for (bytes, index) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(triangle) {
+                bytes.copy_from_slice(&index.to_le_bytes());
+            }
+        });
+    std::fs::write(output, file).with_context(|| format!("Could not write {}", output.display()))
 }
 
 // ---------------------------------------------------------------------------
 // Small vector helpers
 // ---------------------------------------------------------------------------
 
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -571,7 +558,7 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn normalize(v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn normalize(v: [f32; 3]) -> [f32; 3] {
     let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     if length > 0.0 && length.is_finite() {
         [v[0] / length, v[1] / length, v[2] / length]
@@ -628,6 +615,169 @@ mod tests {
             let result = load(&path).unwrap();
             let _ = std::fs::remove_file(&path);
             assert_eq!(corners(&result), corners(&mesh), "{format}");
+        }
+    }
+
+    /// A GLB with one mesh and node per primitive. Accessor 0 has the corners of
+    /// a square, 1 the indices 0 1 2 2 3 and 2 the first three of those.
+    fn glb(primitives: &[&str], scenes: &str) -> Vec<u8> {
+        let mut bin: Vec<u8> = [[0.0_f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+            .iter()
+            .flat_map(|[x, y]| [*x, *y, 0.0])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        bin.extend(
+            [0_u16, 1, 2, 2, 3]
+                .iter()
+                .flat_map(|index| index.to_le_bytes()),
+        );
+        bin.extend([0, 0]);
+        let meshes: Vec<_> = primitives
+            .iter()
+            .map(|primitive| {
+                format!(r#"{{"primitives": [{{"attributes": {{"POSITION": 0}}, {primitive}}}]}}"#)
+            })
+            .collect();
+        let nodes: Vec<_> = (0..primitives.len())
+            .map(|n| format!(r#"{{"mesh": {n}}}"#))
+            .collect();
+        let json = format!(
+            r#"{{"asset": {{"version": "2.0"}}, "buffers": [{{"byteLength": {}}}],
+            "bufferViews": [{{"buffer": 0, "byteLength": 48}},
+                {{"buffer": 0, "byteOffset": 48, "byteLength": 10}}],
+            "accessors": [
+                {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+                  "min": [0, 0, 0], "max": [1, 1, 0]}},
+                {{"bufferView": 1, "componentType": 5123, "count": 5, "type": "SCALAR"}},
+                {{"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}}],
+            "meshes": [{}], "nodes": [{}], {scenes}}}"#,
+            bin.len(),
+            meshes.join(","),
+            nodes.join(",")
+        );
+        let mut json = json.into_bytes();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut file = b"glTF".to_vec();
+        let length = 12 + 8 + json.len() + 8 + bin.len();
+        file.extend((2_u32).to_le_bytes());
+        file.extend((length as u32).to_le_bytes());
+        file.extend((json.len() as u32).to_le_bytes());
+        file.extend(b"JSON");
+        file.extend(&json);
+        file.extend((bin.len() as u32).to_le_bytes());
+        file.extend(b"BIN\0");
+        file.extend(&bin);
+        file
+    }
+
+    fn load_glb(name: &str, primitives: &[&str], scenes: &str) -> Mesh {
+        let path =
+            std::env::temp_dir().join(format!("converter-{name}-{}.glb", std::process::id()));
+        std::fs::write(&path, glb(primitives, scenes)).unwrap();
+        let mesh = load(&path);
+        let _ = std::fs::remove_file(&path);
+        mesh.unwrap()
+    }
+
+    #[test]
+    fn gltf_strips_and_fans_become_triangles() {
+        let all = r#""scenes": [{"nodes": [0]}]"#;
+        // Strip: the second triangle is flipped.
+        let strip = load_glb("strip", &[r#""mode": 5"#], all);
+        assert_eq!(strip.indices, [[0, 1, 2], [2, 1, 3]]);
+        let fan = load_glb("fan", &[r#""mode": 6"#], all);
+        assert_eq!(fan.indices, [[0, 1, 2], [0, 2, 3]]);
+        // Repeated corners only join strips together.
+        let joined = load_glb("joined", &[r#""mode": 5, "indices": 1"#], all);
+        assert_eq!(joined.indices, [[0, 1, 2]]);
+        // Lines are still skipped: only the triangles of the other mesh remain.
+        let both = r#""scenes": [{"nodes": [0, 1]}]"#;
+        let mixed = load_glb("lines", &[r#""mode": 1"#, r#""indices": 2"#], both);
+        assert_eq!(mixed.indices, [[0, 1, 2]]);
+    }
+
+    #[test]
+    fn gltf_uses_the_default_scene_when_there_is_one() {
+        let (one, two) = (r#""indices": 2"#, r#""mode": 5"#);
+        let scenes = r#""scenes": [{"nodes": [0]}, {"nodes": [1]}]"#;
+        let all = load_glb("scenes", &[one, two], scenes);
+        assert_eq!(all.triangle_count(), 3);
+        let chosen = format!(r#""scene": 1, {scenes}"#);
+        assert_eq!(
+            load_glb("default", &[one, two], &chosen).triangle_count(),
+            2
+        );
+    }
+
+    fn temp_file(name: &str) -> std::path::PathBuf {
+        let (stem, extension) = name.rsplit_once('.').unwrap();
+        std::env::temp_dir().join(format!(
+            "converter-{stem}-{}.{extension}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn nan_vertices_lose_their_triangles() {
+        let path = temp_file("nan.obj");
+        std::fs::write(
+            &path,
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nv nan 0 0\nv 1 1 inf\nf 1 2 3\nf 1 2 4\nf 3 2 5\n",
+        )
+        .unwrap();
+        let mesh = load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mesh.indices, [[0, 1, 2]]);
+        assert!(
+            mesh.positions
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+        );
+        assert_eq!(mesh.positions[3], [0.0; 3]);
+
+        let glb = temp_file("nan.glb");
+        let mut mesh = mesh;
+        write(&mut mesh, &glb, "glb").unwrap();
+        let _ = std::fs::remove_file(&glb);
+    }
+
+    #[test]
+    fn obj_and_stl_round_trip_a_few_hundred_triangles() {
+        let positions: Vec<[f32; 3]> = (0..202)
+            .map(|n| {
+                [
+                    n as f32 * 0.25,
+                    (n * n % 13) as f32 - 6.0,
+                    1.0 / (n as f32 + 1.0),
+                ]
+            })
+            .collect();
+        let indices: Vec<[u32; 3]> = (0..200).map(|n| [n, n + 1, n + 2]).collect();
+        let mut mesh = Mesh {
+            positions,
+            normals: Vec::new(),
+            indices,
+        };
+        for format in ["obj", "stl", "ply", "glb"] {
+            let path = temp_file(&format!("round.{format}"));
+            write(&mut mesh, &path, format).unwrap();
+            let loaded = load(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(loaded.indices.len(), 200, "{format}");
+            let corners = |m: &Mesh| -> Vec<[f32; 3]> {
+                m.indices
+                    .iter()
+                    .flatten()
+                    .map(|i| m.positions[*i as usize])
+                    .collect()
+            };
+            assert_eq!(corners(&loaded), corners(&mesh), "{format}");
+            if format == "obj" {
+                // What we write loads without a table: same vertices, same normals.
+                assert_eq!(loaded.positions, mesh.positions);
+                assert_eq!(loaded.normals, mesh.normals);
+            }
         }
     }
 }

@@ -3,10 +3,15 @@
 
 use crate::job::Job;
 use crate::{gif, mesh};
-use anyhow::{Context, Result, bail};
-use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgb, RgbImage, Rgba};
+use anyhow::{Context, Result, anyhow, bail};
+use image::codecs::{png::PngEncoder, tiff::TiffEncoder, webp::WebPEncoder};
+use image::{
+    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb, RgbImage,
+    Rgba,
+};
 use jpeg_encoder::SamplingFactor;
-use std::fs::File;
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufWriter, Cursor, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -100,39 +105,77 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
-/// A path next to the input that does not exist yet.
-pub fn unique_output(input: &Path, ext: &str) -> PathBuf {
+/// A path next to the input that did not exist. It is created empty, so that
+/// nobody else picks the same name.
+pub fn reserve_output(input: &Path, ext: &str) -> Result<PathBuf> {
     let dir = input
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let stem = input
         .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "output".into());
+        .map_or_else(|| OsString::from("output"), OsString::from);
     let same = extension_of(input).eq_ignore_ascii_case(ext);
+    // Built from bytes, so names that are not UTF-8 stay as they are.
+    let named = |suffix: &str| {
+        let mut name = stem.clone();
+        name.push(suffix);
+        name.push(".");
+        name.push(ext);
+        dir.join(name)
+    };
 
-    let mut candidate = dir.join(format!("{stem}.{ext}"));
-    if !same && !candidate.exists() {
-        return candidate;
+    let first = (!same).then(|| named(""));
+    let numbered = (1..).map(|counter| named(&format!("_converted-{counter}")));
+    let candidates = first
+        .into_iter()
+        .chain([named("_converted")])
+        .chain(numbered);
+    for candidate in candidates {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("Cannot write to {}", dir.display()));
+            }
+        }
     }
-    candidate = dir.join(format!("{stem}_converted.{ext}"));
-    let mut counter = 1;
-    while candidate.exists() {
-        candidate = dir.join(format!("{stem}_converted-{counter}.{ext}"));
-        counter += 1;
-    }
-    candidate
+    unreachable!("the counter does not end")
 }
 
 // ---------------------------------------------------------------------------
 // Conversion
 // ---------------------------------------------------------------------------
 
-/// Converts by the extensions of both paths. `output` must not exist yet: it is
-/// deleted again when the conversion fails or is cancelled. Only ffmpeg reports
-/// progress and can be cancelled; images and 3D models are quick.
+/// Removes a file when dropped, unless it was disarmed. Also covers panics.
+struct RemoveOnDrop<'a>(Option<&'a Path>);
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Converts by the extensions of both paths. `output` may exist, but it must be
+/// empty: it is deleted again when the conversion fails or is cancelled. Only
+/// ffmpeg reports progress and can be stopped midway; images and 3D models are
+/// quick, and their result is deleted afterwards.
 pub fn convert_file(input: &Path, output: &Path, options: ConvertOptions, job: &Job) -> Result<()> {
+    // A relative `Show: ep.mp4` would be taken for a protocol by ffmpeg, and
+    // `-dash.mp4` for an option by ffprobe.
+    let absolute = |path: &Path| {
+        std::path::absolute(path).with_context(|| format!("Invalid path {}", path.display()))
+    };
+    let (input, output) = (absolute(input)?, absolute(output)?);
+    let (input, output) = (input.as_path(), output.as_path());
+    let mut cleanup = RemoveOnDrop(Some(output));
+
     let target = extension_of(output);
     let result = match Kind::from_path(input) {
         Kind::Image => convert_image(input, output, &target),
@@ -145,10 +188,12 @@ pub fn convert_file(input: &Path, output: &Path, options: ConvertOptions, job: &
         Kind::Video => convert_video(input, output, &target, job),
         Kind::Other => bail!("Unsupported file type"),
     };
-    if result.is_err() {
-        let _ = std::fs::remove_file(output);
+    if result.is_ok() && job.is_cancelled() {
+        bail!("Cancelled");
     }
-    result
+    result?;
+    cleanup.0 = None;
+    Ok(())
 }
 
 fn convert_model(input: &Path, output: &Path, target: &str) -> Result<()> {
@@ -168,13 +213,19 @@ fn convert_image(input: &Path, output: &Path, target: &str) -> Result<()> {
         "tiff" | "tif" => ImageFormat::Tiff,
         other => bail!("Unsupported image output format: {other}"),
     };
-    let image =
-        read_image(input).with_context(|| format!("Could not read image {}", input.display()))?;
+    let Source {
+        image,
+        profile,
+        format: detected,
+    } = read_image(input).with_context(|| format!("Could not read image {}", input.display()))?;
 
     // Give every encoder pixels it accepts.
     let alpha = image.color().has_alpha();
     let image = match format {
-        ImageFormat::Jpeg => return write_jpeg(&flatten_on_white(image), output),
+        ImageFormat::Jpeg => {
+            let profile = fitting_profile(profile, true);
+            return write_jpeg(&flatten_on_white(image), profile.as_deref(), output);
+        }
         ImageFormat::Gif => return gif::write_still(&image.into_rgba8(), create(output)?),
         ImageFormat::Bmp | ImageFormat::WebP if alpha => image.into_rgba8().into(),
         ImageFormat::Bmp | ImageFormat::WebP => image.into_rgb8().into(),
@@ -182,13 +233,110 @@ fn convert_image(input: &Path, output: &Path, target: &str) -> Result<()> {
         ImageFormat::Tiff if image.color() == ColorType::La8 => image.into_rgba8().into(),
         _ => image,
     };
+    let profile = fitting_profile(profile, image.color().has_color());
+    if format == ImageFormat::WebP && detected == Some(ImageFormat::Jpeg) {
+        return write_lossy_webp(&image, profile.as_deref(), output);
+    }
 
     // Some encoders write single bytes, which is much faster in memory.
     let mut bytes = Cursor::new(Vec::new());
-    image
-        .write_to(&mut bytes, format)
+    write_with_profile(&image, format, profile, &mut bytes)
         .and_then(|()| Ok(std::fs::write(output, bytes.into_inner())?))
         .with_context(|| format!("Could not write {}", output.display()))
+}
+
+/// The profile only if it describes the pixels that are written: a CMYK one
+/// would make them look wrong.
+fn fitting_profile(profile: Option<Vec<u8>>, color: bool) -> Option<Vec<u8>> {
+    let space: &[u8] = if color { b"RGB " } else { b"GRAY" };
+    profile.filter(|profile| profile.get(16..20) == Some(space))
+}
+
+/// Writes with the defaults of `write_to`, and the color profile where the
+/// format can have one. A profile that does not go in is not worth failing for.
+fn write_with_profile(
+    image: &DynamicImage,
+    format: ImageFormat,
+    profile: Option<Vec<u8>>,
+    bytes: &mut Cursor<Vec<u8>>,
+) -> image::ImageResult<()> {
+    let Some(profile) = profile else {
+        return image.write_to(bytes, format);
+    };
+    match format {
+        ImageFormat::Png => {
+            let mut encoder = PngEncoder::new(bytes);
+            let _ = encoder.set_icc_profile(profile);
+            image.write_with_encoder(encoder)
+        }
+        ImageFormat::Tiff => {
+            let mut encoder = TiffEncoder::new(bytes);
+            let _ = encoder.set_icc_profile(profile);
+            image.write_with_encoder(encoder)
+        }
+        ImageFormat::WebP => {
+            let mut encoder = WebPEncoder::new_lossless(bytes);
+            let _ = encoder.set_icc_profile(profile);
+            image.write_with_encoder(encoder)
+        }
+        _ => image.write_to(bytes, format),
+    }
+}
+
+/// Photos are lossy already, and lossless WebP would be several times larger.
+fn write_lossy_webp(image: &DynamicImage, profile: Option<&[u8]>, output: &Path) -> Result<()> {
+    let (width, height) = (image.width(), image.height());
+    if width > MAX_WEBP_SIDE || height > MAX_WEBP_SIDE {
+        bail!("The picture is too large for a WebP.");
+    }
+    let pixels = image.as_bytes();
+    let encoder = if image.color().has_alpha() {
+        webp::Encoder::from_rgba(pixels, width, height)
+    } else {
+        webp::Encoder::from_rgb(pixels, width, height)
+    };
+    let mut config = webp::WebPConfig::new().map_err(|()| anyhow!("Could not start libwebp"))?;
+    config.quality = 85.0;
+    config.thread_level = 1;
+    // Method 1 is three times as fast as 4 for the same quality, and the file
+    // is about 10% larger.
+    config.method = 1;
+    let encoded = encoder
+        .encode_advanced(&config)
+        .map_err(|err| anyhow!("Could not encode the WebP: {err:?}"))?;
+    let bytes = profile
+        .and_then(|profile| embed_webp_profile(&encoded, profile, (width, height)))
+        .unwrap_or_else(|| encoded.to_vec());
+    std::fs::write(output, bytes).with_context(|| format!("Could not write {}", output.display()))
+}
+
+/// The most that a WebP can be wide or high.
+const MAX_WEBP_SIDE: u32 = 16383;
+
+/// libwebp's simple files cannot carry a profile. Wraps the picture in the
+/// extended format, which has a chunk for it. `None` when the file is not the
+/// plain kind.
+fn embed_webp_profile(webp: &[u8], profile: &[u8], (width, height): (u32, u32)) -> Option<Vec<u8>> {
+    let picture = webp
+        .get(12..)
+        .filter(|picture| picture.starts_with(b"VP8 "))?;
+    let length = u32::try_from(profile.len()).ok()?;
+    let mut file = Vec::with_capacity(webp.len() + profile.len() + 40);
+    file.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8X");
+    file.extend_from_slice(&10_u32.to_le_bytes());
+    // Only the flag for the profile, then the size minus one as 24 bits.
+    file.extend_from_slice(&[0x20, 0, 0, 0]);
+    file.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+    file.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+    file.extend_from_slice(b"ICCP");
+    file.extend_from_slice(&length.to_le_bytes());
+    file.extend_from_slice(profile);
+    // Chunks have an even length.
+    file.resize(file.len() + profile.len() % 2, 0);
+    file.extend_from_slice(picture);
+    let size = u32::try_from(file.len() - 8).ok()?;
+    file[4..8].copy_from_slice(&size.to_le_bytes());
+    Some(file)
 }
 
 fn create(output: &Path) -> Result<BufWriter<File>> {
@@ -197,16 +345,30 @@ fn create(output: &Path) -> Result<BufWriter<File>> {
         .with_context(|| format!("Could not create {}", output.display()))
 }
 
+/// A decoded picture with what the pixels do not say.
+struct Source {
+    image: DynamicImage,
+    /// The ICC color profile that came with the file.
+    profile: Option<Vec<u8>>,
+    format: Option<ImageFormat>,
+}
+
 /// Detects the format from the contents, because downloaded images often have
 /// the wrong extension, and applies the rotation that cameras store as metadata.
-fn read_image(input: &Path) -> Result<DynamicImage> {
-    let mut decoder = ImageReader::open(input)?
-        .with_guessed_format()?
-        .into_decoder()?;
+fn read_image(input: &Path) -> Result<Source> {
+    let reader = ImageReader::open(input)?.with_guessed_format()?;
+    let format = reader.format();
+    let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation()?;
+    // Without the profile the colors are off, but the picture is still there.
+    let profile = decoder.icc_profile().ok().flatten();
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
-    Ok(image)
+    Ok(Source {
+        image,
+        profile,
+        format,
+    })
 }
 
 /// JPEG has no transparency. Dropping it would reveal the hidden color of
@@ -226,13 +388,16 @@ fn flatten_on_white(image: DynamicImage) -> RgbImage {
     })
 }
 
-fn write_jpeg(image: &RgbImage, output: &Path) -> Result<()> {
+fn write_jpeg(image: &RgbImage, profile: Option<&[u8]>, output: &Path) -> Result<()> {
     let side = |value| u16::try_from(value).context("The picture is too large for a JPEG.");
     let (width, height) = (side(image.width())?, side(image.height())?);
     let mut bytes = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 75);
     // Keep the full color resolution.
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    if let Some(profile) = profile {
+        let _ = encoder.add_icc_profile(profile);
+    }
     encoder
         .encode(image, width, height, jpeg_encoder::ColorType::Rgb)
         .map_err(anyhow::Error::from)
@@ -245,27 +410,52 @@ fn convert_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result
         .then(|| probe(input))
         .flatten();
     let copy = streams.is_some_and(|streams| streams.audio_fits(target));
-    let mut command = ffmpeg(&[], input);
-    // Cover art is a video stream. Only these formats get it right by default;
-    // others fail or turn the picture into a video.
-    if !matches!(target, "mp3" | "flac") {
-        command.arg("-vn");
-    }
-    if copy {
-        command.args(["-c:a", "copy"]);
-    }
-    run_ffmpeg(command, input, output, job)
+    with_encoding_fallback(copy, job, |copy| {
+        let mut command = ffmpeg(&[], input);
+        // Cover art is a video stream. Only these formats get it right by
+        // default; others fail or turn the picture into a video.
+        if !matches!(target, "mp3" | "flac") {
+            command.arg("-vn");
+        }
+        add_audio_codec(&mut command, target, copy);
+        run_ffmpeg(command, input, output, job)
+    })
 }
 
 /// Extracts the first audio stream from a video.
 fn extract_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
     let copy = target != "wav" && probe(input).is_some_and(|streams| streams.audio_fits(target));
-    let mut command = ffmpeg(&[], input);
-    command.args(["-vn", "-map", "0:a:0"]);
+    with_encoding_fallback(copy, job, |copy| {
+        let mut command = ffmpeg(&[], input);
+        command.args(["-vn", "-map", "0:a:0"]);
+        add_audio_codec(&mut command, target, copy);
+        run_ffmpeg(command, input, output, job)
+    })
+}
+
+/// Copies the sound, or encodes it with layouts that the encoder takes.
+fn add_audio_codec(command: &mut Command, target: &str, copy: bool) {
     if copy {
         command.args(["-c:a", "copy"]);
+        return;
     }
-    run_ffmpeg(command, input, output, job)
+    // Encoders reject the layouts of some files: libopus 5.1(side), ADTS 7.1.
+    // Does nothing without sound.
+    let layouts = match target {
+        "webm" => "mono|stereo|3.0|quad|5.0|5.1|6.1|7.1",
+        "aac" => "mono|stereo|3.0|4.0|5.0|5.1",
+        _ => return,
+    };
+    command.args(["-af", &format!("aformat=channel_layouts={layouts}")]);
+}
+
+/// Some streams cannot be moved as they are. Encoding always works.
+fn with_encoding_fallback(copy: bool, job: &Job, run: impl Fn(bool) -> Result<()>) -> Result<()> {
+    let result = run(copy);
+    if copy && result.is_err() && !job.is_cancelled() {
+        return run(false);
+    }
+    result
 }
 
 fn convert_video(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
@@ -326,14 +516,13 @@ fn encode_video(
             _ => &["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2"],
         });
     }
-    if copy_audio {
-        command.args(["-c:a", "copy"]);
-    }
+    add_audio_codec(&mut command, target, copy_audio);
     run_ffmpeg(command, input, output, job)
 }
 
 fn same_length(one: &Path, other: &Path) -> bool {
-    match (media_duration(one), media_duration(other)) {
+    // Both take a while on long files.
+    match rayon::join(|| media_duration(one), || media_duration(other)) {
         (Some(one), Some(other)) => (one - other).abs() < 0.15,
         _ => true,
     }
@@ -387,7 +576,7 @@ fn probe(input: &Path) -> Option<Streams> {
         .args(["-read_intervals", "%+#20", "-show_entries"])
         .arg(
             "stream=codec_type,codec_name,pix_fmt:stream_side_data=rotation\
-             :packet=codec_type,pts_time",
+             :stream_disposition=attached_pic:packet=codec_type,pts_time",
         )
         .arg(input)
         .stderr(Stdio::null())
@@ -397,7 +586,7 @@ fn probe(input: &Path) -> Option<Streams> {
 }
 
 /// With several streams of a kind ffmpeg prefers the best one, so only copy when
-/// there is no choice.
+/// there is no choice. Cover art does not count: it is never the main video.
 fn parse_streams(json: &[u8]) -> Option<Streams> {
     let json: serde_json::Value = serde_json::from_slice(json).ok()?;
     let only = |kind: &str| {
@@ -405,7 +594,8 @@ fn parse_streams(json: &[u8]) -> Option<Streams> {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|stream| stream["codec_type"] == kind);
+            .filter(|stream| stream["codec_type"] == kind)
+            .filter(|stream| stream["disposition"]["attached_pic"] != 1);
         found.next().filter(|_| found.next().is_none())
     };
     let text = |stream: Option<&serde_json::Value>, name: &str| {
@@ -449,11 +639,39 @@ fn convert_video_to_gif(
     options: ConvertOptions,
     job: &Job,
 ) -> Result<()> {
+    let hdr = is_hdr(input);
+    let mut frames = gif_frames(input, options, hdr, job);
+    // Not every ffmpeg has zscale. Washed-out colors beat no GIF.
+    if hdr && frames.is_err() && !job.is_cancelled() {
+        frames = gif_frames(input, options, false, job);
+    }
+    let (size, frames) = frames?;
+    gif::write_clip(size, frames, options.gif_fps.clamp(1, 100), create(output)?)?;
+    job.report(1.0);
+    Ok(())
+}
+
+type Frames = ((u32, u32), Vec<Vec<u8>>);
+
+/// The pictures of the clip as 8-bit RGB. With `tonemap` the brightness of HDR
+/// is squeezed into what screens show.
+fn gif_frames(input: &Path, options: ConvertOptions, tonemap: bool, job: &Job) -> Result<Frames> {
     let fps = options.gif_fps.clamp(1, 100);
     let width = options.gif_width.max(2);
     let seconds = options.gif_seconds.max(1);
-    // Small videos keep their size.
-    let filter = format!("fps={fps},scale='min({width},iw)':-1:flags=lanczos");
+    // Small videos keep their size. Pixels that are not square (DVD) are
+    // stretched to how the picture is shown. Shrinking comes first, because
+    // tone mapping is slow. 10-bit pictures would come out as 16-bit PPM.
+    let mut filter = format!(
+        "fps={fps},scale=w='round(min({width},iw*sar))':h='max(1,round(ow/dar))':flags=lanczos"
+    );
+    if tonemap {
+        filter.push_str(
+            ",zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable:desat=0,\
+             zscale=p=bt709:t=bt709:m=bt709",
+        );
+    }
+    filter.push_str(",format=rgb24");
     let mut command = ffmpeg(&["-t", &seconds.to_string()], input);
     command.args(["-an", "-sn", "-vf", &filter]).args([
         "-f",
@@ -476,13 +694,44 @@ fn convert_video_to_gif(
             job.report(frames.len() as f32 / expected * 0.8);
         }
         frames
-    }))?;
+    }))
+    .map_err(
+        |err| match err.to_string().contains("does not contain any stream") {
+            true => anyhow!("The video has no picture."),
+            false => err,
+        },
+    )?;
     if frames.is_empty() {
         bail!("The video has no picture.");
     }
-    gif::write_clip(size, &frames, fps, create(output)?)?;
-    job.report(1.0);
-    Ok(())
+    Ok((size, frames))
+}
+
+/// Whether the picture is HDR (PQ or HLG), which looks washed out without tone
+/// mapping. False when ffprobe is unavailable.
+fn is_hdr(input: &Path) -> bool {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v", "-of", "json"])
+        .args([
+            "-show_entries",
+            "stream=color_transfer:stream_disposition=attached_pic",
+        ])
+        .arg(input)
+        .stderr(Stdio::null())
+        .output();
+    output.is_ok_and(|output| parse_hdr(&output.stdout))
+}
+
+/// The first video that is not cover art decides.
+fn parse_hdr(json: &[u8]) -> bool {
+    let json: serde_json::Value = serde_json::from_slice(json).unwrap_or_default();
+    let main = json["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|stream| stream["disposition"]["attached_pic"] != 1);
+    let transfer = main.and_then(|stream| stream["color_transfer"].as_str());
+    matches!(transfer, Some("smpte2084" | "arib-std-b67"))
 }
 
 /// Reads one picture of a PPM stream: `P6`, the size, `255` and the pixels.
@@ -583,6 +832,7 @@ mod tests {
     use super::*;
     use image::GenericImageView;
     use std::fs;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -821,25 +1071,50 @@ mod tests {
     }
 
     #[test]
-    fn unique_output_avoids_existing_files() {
+    fn reserved_outputs_are_new_and_exist_empty() {
         let dir = temp_dir("unique");
         let input = dir.join("photo.png");
         fs::write(&input, b"x").unwrap();
 
-        assert_eq!(unique_output(&input, "jpg"), dir.join("photo.jpg"));
-
-        fs::write(dir.join("photo.jpg"), b"x").unwrap();
         assert_eq!(
-            unique_output(&input, "jpg"),
+            reserve_output(&input, "jpg").unwrap(),
+            dir.join("photo.jpg")
+        );
+        assert_eq!(fs::metadata(dir.join("photo.jpg")).unwrap().len(), 0);
+        assert_eq!(
+            reserve_output(&input, "jpg").unwrap(),
             dir.join("photo_converted.jpg")
         );
-
-        fs::write(dir.join("photo_converted.jpg"), b"x").unwrap();
+        // A dangling link is not free.
+        std::os::unix::fs::symlink("nowhere", dir.join("photo_converted-1.jpg")).unwrap();
         assert_eq!(
-            unique_output(&input, "jpg"),
-            dir.join("photo_converted-1.jpg")
+            reserve_output(&input, "jpg").unwrap(),
+            dir.join("photo_converted-2.jpg")
+        );
+        // The same extension never gets the plain name.
+        assert_eq!(
+            reserve_output(&input, "png").unwrap(),
+            dir.join("photo_converted.png")
         );
 
+        let odd = dir.join(OsString::from_vec(b"caf\xe9.png".to_vec()));
+        fs::write(&odd, b"x").unwrap();
+        let reserved = reserve_output(&odd, "jpg").unwrap();
+        assert_eq!(reserved.file_name().unwrap().as_bytes(), b"caf\xe9.jpg");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_conversions_leave_no_file() {
+        let dir = temp_dir("cancelled");
+        let (input, output) = (dir.join("in.png"), dir.join("out.jpg"));
+        image::RgbaImage::new(4, 4).save(&input).unwrap();
+        let job = Job::default();
+        job.cancel();
+        let err = convert_file(&input, &output, ConvertOptions::default(), &job).unwrap_err();
+        assert_eq!(err.to_string(), "Cancelled");
+        assert!(!output.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -958,6 +1233,334 @@ mod tests {
             convert(&song, &dir.join(format!("cover.{target}"))).unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The channel count of the first audio stream, or 0 without sound.
+    fn channels(path: &Path) -> u32 {
+        let output = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0"])
+            .args(["-show_entries", "stream=channels", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn webm_takes_audio_layouts_that_opus_rejects() {
+        let dir = temp_dir("webm-audio");
+        let video = dir.join("surround.mkv");
+        if !ffmpeg_makes(
+            "-f lavfi -i testsrc=d=1:s=64x64 -f lavfi \
+             -i anoisesrc=d=1:r=48000,pan=5.1(side)|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0 \
+             -c:v ffv1 -c:a ac3",
+            &video,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let output = dir.join("surround.webm");
+        convert(&video, &output).unwrap();
+        assert_eq!(channels(&output), 6);
+
+        let silent = dir.join("silent.mkv");
+        assert!(ffmpeg_makes(
+            "-f lavfi -i testsrc=d=1:s=64x64 -c:v ffv1",
+            &silent
+        ));
+        convert(&silent, &dir.join("silent.webm")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_art_is_not_a_second_video() {
+        let json = br#"{"streams": [
+            {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p",
+             "disposition": {"attached_pic": 0}},
+            {"codec_type": "video", "codec_name": "mjpeg", "pix_fmt": "yuvj420p",
+             "disposition": {"attached_pic": 1}}]}"#;
+        let streams = parse_streams(json).unwrap();
+        assert_eq!(streams.video, "h264");
+        assert!(streams.video_fits("mkv"));
+
+        let two = br#"{"streams": [
+            {"codec_type": "video", "codec_name": "h264", "disposition": {"attached_pic": 0}},
+            {"codec_type": "video", "codec_name": "h264", "disposition": {"attached_pic": 0}}]}"#;
+        assert_eq!(parse_streams(two).unwrap(), Streams::default());
+    }
+
+    #[test]
+    fn videos_with_a_thumbnail_are_copied() {
+        let dir = temp_dir("thumbnail");
+        let video = dir.join("thumb.mp4");
+        if !ffmpeg_makes(
+            "-f lavfi -i testsrc=d=1:s=160x120 -f lavfi -i color=s=33x33:d=0.04 -map 0 -map 1 \
+             -c:v:0 libx264 -pix_fmt:v:0 yuv420p -c:v:1 mjpeg -disposition:v:1 attached_pic",
+            &video,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let streams = probe(&video).unwrap();
+        assert_eq!(streams.video, "h264");
+        assert!(streams.video_fits("mkv"));
+        convert(&video, &dir.join("thumb.mkv")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gifs_have_the_proportions_that_are_shown() {
+        let dir = temp_dir("gif-sar");
+        let video = dir.join("dvd.mkv");
+        if !ffmpeg_makes(
+            "-f lavfi -i testsrc=d=0.5:s=720x576 -vf setsar=64/45 -c:v ffv1",
+            &video,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let output = dir.join("dvd.gif");
+        convert(&video, &output).unwrap();
+        assert_eq!(image::open(&output).unwrap().dimensions(), (480, 270));
+
+        let wide = dir.join("wide.mkv");
+        assert!(ffmpeg_makes(
+            "-f lavfi -i testsrc=d=0.5:s=1000x400 -c:v ffv1",
+            &wide
+        ));
+        convert(&wide, &dir.join("wide.gif")).unwrap();
+        assert_eq!(
+            image::open(dir.join("wide.gif")).unwrap().dimensions(),
+            (480, 192)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in for a real profile: only the size and the color space count.
+    fn fake_profile() -> Vec<u8> {
+        let mut profile: Vec<u8> = (0..200).map(|n| n as u8).collect();
+        profile[16..20].copy_from_slice(b"RGB ");
+        profile
+    }
+
+    fn profile_of(path: &Path) -> Option<Vec<u8>> {
+        let mut decoder = ImageReader::open(path)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        decoder.icc_profile().unwrap()
+    }
+
+    /// Pseudo-random pixels, which a lossless format cannot shrink.
+    fn noise(width: u32, height: u32) -> image::RgbImage {
+        let mut state = 12345_u32;
+        image::RgbImage::from_fn(width, height, |_, _| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            Rgb([(state >> 8) as u8, (state >> 16) as u8, (state >> 24) as u8])
+        })
+    }
+
+    fn save_with_profile(image: &image::RgbImage, profile: &[u8], path: &Path) {
+        let mut bytes = Cursor::new(Vec::new());
+        let mut encoder = PngEncoder::new(&mut bytes);
+        encoder.set_icc_profile(profile.to_vec()).unwrap();
+        DynamicImage::from(image.clone())
+            .write_with_encoder(encoder)
+            .unwrap();
+        fs::write(path, bytes.into_inner()).unwrap();
+    }
+
+    #[test]
+    fn color_profiles_survive_every_format() {
+        let dir = temp_dir("profile");
+        let profile = fake_profile();
+        let mut path = dir.join("a.png");
+        save_with_profile(&noise(48, 40), &profile, &path);
+        for target in ["jpg", "webp", "png"] {
+            let next = dir.join(format!("b.{target}"));
+            convert(&path, &next).unwrap();
+            assert_eq!(profile_of(&next).as_ref(), Some(&profile), "{target}");
+            assert_eq!(image::open(&next).unwrap().dimensions(), (48, 40));
+            // Keep the chain going from the file that was just written.
+            let kept = dir.join(format!("c.{target}"));
+            fs::rename(&next, &kept).unwrap();
+            path = kept;
+        }
+        // The TIFF decoder does not return profiles, so look into the file.
+        let tiff = dir.join("d.tiff");
+        convert(&path, &tiff).unwrap();
+        let bytes = fs::read(&tiff).unwrap();
+        assert!(bytes.windows(profile.len()).any(|part| part == profile));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_of_other_color_spaces_are_dropped() {
+        let dir = temp_dir("cmyk-profile");
+        let mut profile = fake_profile();
+        profile[16..20].copy_from_slice(b"CMYK");
+        let (input, output) = (dir.join("a.png"), dir.join("a.jpg"));
+        save_with_profile(&noise(8, 8), &profile, &input);
+        convert(&input, &output).unwrap();
+        assert_eq!(profile_of(&output), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn photos_become_lossy_webp_but_other_pictures_stay_lossless() {
+        let dir = temp_dir("lossy-webp");
+        let profile = fake_profile();
+        let (png, jpg) = (dir.join("n.png"), dir.join("n.jpg"));
+        save_with_profile(&noise(96, 64), &profile, &png);
+        convert(&png, &jpg).unwrap();
+
+        let (lossy, lossless) = (dir.join("lossy.webp"), dir.join("lossless.webp"));
+        convert(&jpg, &lossy).unwrap();
+        convert(&png, &lossless).unwrap();
+        assert!(fs::metadata(&lossy).unwrap().len() < fs::metadata(&lossless).unwrap().len());
+        assert_eq!(image::open(&lossy).unwrap().dimensions(), (96, 64));
+        assert_eq!(profile_of(&lossy), Some(profile));
+        // Without a profile the file stays as encoded.
+        let plain = dir.join("plain.jpg");
+        DynamicImage::from(noise(16, 16)).save(&plain).unwrap();
+        convert(&plain, &dir.join("plain.webp")).unwrap();
+        assert_eq!(profile_of(&dir.join("plain.webp")), None);
+        assert_eq!(
+            image::open(dir.join("plain.webp")).unwrap().dimensions(),
+            (16, 16)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn too_large_webps_are_refused() {
+        let dir = temp_dir("huge-webp");
+        let (input, output) = (dir.join("wide.jpg"), dir.join("wide.webp"));
+        DynamicImage::new_rgb8(16384, 1).save(&input).unwrap();
+        let err = convert(&input, &output).unwrap_err();
+        assert_eq!(err.to_string(), "The picture is too large for a WebP.");
+        assert!(!output.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const HLG: &str = "setparams=color_trc=arib-std-b67:colorspace=bt2020nc:color_primaries=bt2020";
+
+    #[test]
+    fn ten_bit_and_hdr_videos_become_gifs() {
+        let dir = temp_dir("gif-bits");
+        let ten = dir.join("ten.mkv");
+        if !ffmpeg_makes(
+            "-f lavfi -i testsrc=d=0.5:s=64x48 -pix_fmt yuv420p10le -c:v ffv1",
+            &ten,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        convert(&ten, &dir.join("ten.gif")).unwrap();
+        assert_eq!(
+            image::open(dir.join("ten.gif")).unwrap().dimensions(),
+            (64, 48)
+        );
+
+        let hdr = dir.join("hdr.mkv");
+        assert!(ffmpeg_makes(
+            &format!("-f lavfi -i testsrc=d=0.5:s=64x48 -vf {HLG} -pix_fmt yuv420p10le -c:v ffv1"),
+            &hdr
+        ));
+        assert!(is_hdr(&hdr));
+        assert!(!is_hdr(&ten));
+        // Works with and without zscale: the plain filter is the fallback.
+        convert(&hdr, &dir.join("hdr.gif")).unwrap();
+        assert_eq!(
+            image::open(dir.join("hdr.gif")).unwrap().dimensions(),
+            (64, 48)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tone_mapping_darkens_bright_hdr_pictures() {
+        let has_zscale = Command::new("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("zscale"));
+        if !has_zscale {
+            return;
+        }
+        let dir = temp_dir("tonemap");
+        let hdr = dir.join("hdr.mkv");
+        // HLG white is far brighter than what a screen shows as 75% grey.
+        if !ffmpeg_makes(
+            &format!(
+                "-f lavfi -i color=c=0xc0c0c0:s=32x32:d=0.5 -vf {HLG} -pix_fmt yuv420p10le -c:v ffv1"
+            ),
+            &hdr,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let tone = gif_frames(&hdr, ConvertOptions::default(), true, &Job::default()).unwrap();
+        let plain = gif_frames(&hdr, ConvertOptions::default(), false, &Job::default()).unwrap();
+        assert_eq!(tone.0, (32, 32));
+        assert_ne!(tone.1[0][..3], plain.1[0][..3]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_hdr_by_the_transfer_of_the_main_picture() {
+        let cover_first = br#"{"streams": [
+            {"color_transfer": "bt709", "disposition": {"attached_pic": 1}},
+            {"color_transfer": "arib-std-b67", "disposition": {"attached_pic": 0}}]}"#;
+        assert!(parse_hdr(cover_first));
+        let pq = br#"{"streams": [{"color_transfer": "smpte2084"}]}"#;
+        assert!(parse_hdr(pq));
+        let sdr = br#"{"streams": [{"color_transfer": "bt709"}, {"color_transfer": "smpte2084"}]}"#;
+        assert!(!parse_hdr(sdr));
+        assert!(!parse_hdr(b"{}") && !parse_hdr(b""));
+    }
+
+    #[test]
+    fn surround_sound_becomes_aac_and_pictureless_files_say_so() {
+        let dir = temp_dir("aac-71");
+        let song = dir.join("seven.flac");
+        if !ffmpeg_makes(
+            "-f lavfi -i anoisesrc=d=1:r=48000,pan=7.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0|c6=c0|c7=c0",
+            &song,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        convert(&song, &dir.join("seven.aac")).unwrap();
+
+        let sound = dir.join("sound.mp4");
+        assert!(ffmpeg_makes("-f lavfi -i sine=d=1 -c:a aac", &sound));
+        let err = convert(&sound, &dir.join("sound.gif")).unwrap_err();
+        assert_eq!(err.to_string(), "The video has no picture.");
+        let err = convert(&dir.join("seven.aac"), &dir.join("x.mp3")).err();
+        assert!(err.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_copies_are_encoded_instead() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let attempt = |copy: bool| {
+            calls.borrow_mut().push(copy);
+            if copy { bail!("cannot copy") } else { Ok(()) }
+        };
+        with_encoding_fallback(true, &Job::default(), attempt).unwrap();
+        assert_eq!(*calls.borrow(), [true, false]);
+
+        let job = Job::default();
+        job.cancel();
+        calls.borrow_mut().clear();
+        assert!(with_encoding_fallback(true, &job, attempt).is_err());
+        assert_eq!(*calls.borrow(), [true]);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! a file is dropped onto it. Both close once the file is saved.
 
 use crate::convert::{
-    ConvertOptions, Kind, convert_file, extension_of, file_name, human_size, unique_output,
+    ConvertOptions, Kind, convert_file, extension_of, file_name, human_size, reserve_output,
 };
 use crate::job::Job;
 use crate::ring::*;
@@ -115,12 +115,13 @@ impl Status {
         };
     }
 
-    /// Stops the job when the window closes and gives it a moment to remove its
-    /// unfinished file.
+    /// Stops the job when the window closes. A program ends at once, but image
+    /// and model work cannot be interrupted: wait for it (the window is already
+    /// hidden), so that its file is complete and then removed, not half-written.
     fn cancel(&self) {
         if let Self::Running { job, result, .. } = self {
             job.cancel();
-            let _ = result.recv_timeout(Duration::from_secs(3));
+            let _ = result.recv_timeout(Duration::from_secs(30));
         }
     }
 
@@ -185,10 +186,11 @@ impl WheelApp {
         let input = self.input.clone();
         let options = self.options;
         self.status = Status::start(ctx, ext, move |job| {
-            let output = unique_output(&input, ext);
-            convert_file(&input, &output, options, job)
-                .map(|()| output)
-                .map_err(|err| format!("{err:#}"))
+            let convert = || {
+                let output = reserve_output(&input, ext)?;
+                convert_file(&input, &output, options, job).map(|()| output)
+            };
+            convert().map_err(|err| format!("{err:#}"))
         });
     }
 
