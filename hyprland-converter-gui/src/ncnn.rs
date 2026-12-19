@@ -177,6 +177,7 @@ fn functions() -> Result<&'static Functions> {
         let found = Functions::find(&library).map_err(|err| err.to_string());
         // The functions must stay valid, so the library is never unloaded.
         std::mem::forget(library);
+        crate::job::keep_program_in_memory();
         found
     });
     loaded.as_ref().map_err(|message| anyhow!("{message}"))

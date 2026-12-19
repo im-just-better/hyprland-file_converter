@@ -199,6 +199,42 @@ extern "C" fn handle_termination(_: i32) {
     }
 }
 
+/// Brings everything that is loaded from the AppImage into memory. A logout ends
+/// the process that serves the AppImage together with this one, and code that was
+/// not read before would then end the cleanup with SIGBUS.
+pub fn keep_program_in_memory() {
+    let Some(dir) = std::env::var_os("APPDIR").and_then(|dir| dir.into_string().ok()) else {
+        return;
+    };
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    for (start, length) in readable_mappings(&maps, &dir) {
+        // SAFETY: it only reads pages ahead. A range that is gone by now, or a
+        // kernel before 5.14, gives an error and changes nothing.
+        unsafe {
+            nix::libc::madvise(
+                std::ptr::with_exposed_provenance_mut(start),
+                length,
+                nix::libc::MADV_POPULATE_READ,
+            )
+        };
+    }
+}
+
+/// Start and length of the readable parts of `/proc/self/maps` whose file is in
+/// `dir`.
+fn readable_mappings<'a>(maps: &'a str, dir: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+    maps.lines().filter_map(move |line| {
+        let path = &line[line.find('/')?..];
+        path.strip_prefix(dir)?.strip_prefix('/')?;
+        let (range, rest) = line.split_once(' ')?;
+        rest.starts_with('r').then_some(())?;
+        let (start, end) = range.split_once('-')?;
+        let start = usize::from_str_radix(start, 16).ok()?;
+        let end = usize::from_str_radix(end, 16).ok()?;
+        Some((start, end.checked_sub(start)?))
+    })
+}
+
 /// Runs `act` on a thread of its own when the program is told to end, at logout
 /// or by `kill`. The default action no longer happens, so `act` has to end the
 /// program or make it end. Call it only once.
@@ -214,6 +250,7 @@ pub fn on_termination(act: impl Fn() + Send + 'static) {
         Ordering::Relaxed,
     );
     std::thread::spawn(move || {
+        keep_program_in_memory();
         let mut read = std::fs::File::from(read);
         let mut byte = [0];
         while read.read(&mut byte).is_ok_and(|count| count == 1) {
@@ -337,6 +374,18 @@ mod tests {
         assert!(started.elapsed().as_secs() < 5);
         first.kill();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn finds_what_is_loaded_from_the_appimage() {
+        let maps = "1000-3000 r-xp 00000000 00:40 2  /tmp/.mount_a/usr/bin/app\n\
+                    3000-4000 ---p 00000000 00:40 2  /tmp/.mount_a/usr/bin/app\n\
+                    5000-6000 r--p 00000000 00:40 2  /tmp/.mount_ab/usr/bin/app\n\
+                    7000-8000 rw-p 00000000 00:00 0  [heap]\n\
+                    8000-9000 rw-p 00000000 00:00 0 \n\
+                    9000-a000 r--p 00000000 00:40 3  /tmp/.mount_a/usr/lib/b.so\n";
+        let found: Vec<_> = readable_mappings(maps, "/tmp/.mount_a").collect();
+        assert_eq!(found, [(0x1000, 0x2000), (0x9000, 0x1000)]);
     }
 
     #[test]

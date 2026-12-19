@@ -151,7 +151,9 @@ It ships as a self-contained AppImage.
   updates one notification (at most every 2 seconds) that has a *Cancel*
   action.
 - **Termination.** SIGTERM, SIGHUP and SIGINT cancel any running job, with or
-  without a window, so that ffmpeg ends and the unfinished file is removed.
+  without a window, so that ffmpeg ends and the unfinished file is removed. The
+  AppImage's own process ends at the same moment, so everything loaded from it is
+  read into memory beforehand (`keep_program_in_memory`); else SIGBUS ends the cleanup.
 
 ### Desktop backends
 
