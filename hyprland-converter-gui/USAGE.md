@@ -116,10 +116,12 @@ original is never touched.
   Fedora) for AMD. For NVIDIA it is the series that your card needs. `hyprland-converter --graphics`
   shows your card, its driver and how fast it is.
 - **When the card does not work.** The upscale goes on with the processor, and the
-  wheel and the notification say why: no card or driver, a driver that crashes,
+  wheel and the notification say that it will be slow and why: no card or driver, a driver that crashes,
   hangs or gives wrong pictures, no access to the card, or an NVIDIA update that
   needs a restart. The processor is slow: about eight seconds for a 1080p picture,
-  and for every frame of a 1080p video. A card that only stopped for a moment, as
+  and for every frame of a 1080p video, so a minute of it takes hours; the wheel shows
+  the time left, and you can let it go on in the background. A slow integrated card
+  is announced too. A card that only stopped for a moment, as
   after suspend, is tried again first.
 - **Progress and time.** The center shows the percentage, and once a few
   seconds are done, the time left ("12% · 4 min left").

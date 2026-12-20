@@ -180,8 +180,12 @@ impl Status {
             }
         };
         // A window that was closed does not show what went wrong on the way.
+        // How long it takes does not matter any more.
         let noted = job.noted();
-        let body = noted.as_deref();
+        let body = noted.as_deref().and_then(|note| {
+            note.lines()
+                .find(|line| !line.starts_with(crate::upscale::SLOW))
+        });
         match outcome {
             Ok(Ok(path)) => notifier.finish(&format!("Saved {}", file_name(&path)), body),
             Ok(Err(_)) if job.is_cancelled() => notifier.close(),
@@ -537,17 +541,27 @@ impl WheelApp {
                 // Something the user should know: shown while nothing else is,
                 // and later in place of the hint to cancel.
                 let note = job.noted();
+                let mut lines = note.as_deref().unwrap_or_default().lines();
+                let (first, second) = (lines.next(), lines.next());
                 paint_progress_with(
                     painter,
                     center,
                     UPSCALING_BAR_Y,
                     fraction,
                     elapsed,
-                    note.as_deref().unwrap_or("loading the upscaler…"),
+                    first.unwrap_or("loading the upscaler…"),
                     left.as_deref(),
                 );
-                match note {
-                    Some(note) if fraction > 0.0 => text(UPSCALING_HINT_Y, 10.5, MUTED, &note),
+                match (first, second) {
+                    (Some(first), Some(second)) => {
+                        if fraction > 0.0 {
+                            text(UPSCALING_NOTE_Y, 10.5, MUTED, first);
+                        }
+                        text(UPSCALING_HINT_Y, 10.5, MUTED, second);
+                    }
+                    (Some(first), None) if fraction > 0.0 => {
+                        text(UPSCALING_HINT_Y, 10.5, MUTED, first)
+                    }
                     _ => text(UPSCALING_HINT_Y, 10.5, FAINT, "Esc to cancel"),
                 }
             }
@@ -623,6 +637,8 @@ impl App for WheelApp {
 const UPSCALING_TITLE_Y: f32 = -28.0;
 const UPSCALING_BAR_Y: f32 = -4.0;
 const UPSCALING_HINT_Y: f32 = 46.0;
+/// The first line of a note that has two.
+const UPSCALING_NOTE_Y: f32 = 32.0;
 const BACKGROUND_PILL_Y: f32 = 78.0;
 
 /// "2×" or "4×".
@@ -633,7 +649,9 @@ fn scale_text(scale: Scale) -> String {
 /// How long is left, once enough is done to tell: "45 s left", "4 min left",
 /// "1 h 20 min left". Rounded, so that it does not jump about.
 fn time_left(elapsed: f32, fraction: f32) -> Option<String> {
-    if elapsed < 3.0 || fraction < 0.02 {
+    // Work of hours should not take minutes to say so.
+    let known = fraction >= 0.02 || (elapsed >= 30.0 && fraction >= 0.003);
+    if elapsed < 3.0 || !known {
         return None;
     }
     let seconds = (elapsed * (1.0 - fraction.min(1.0)) / fraction).max(0.0);
@@ -1114,6 +1132,8 @@ mod tests {
     fn time_left_is_told_once_enough_is_done_and_rounded() {
         assert_eq!(time_left(2.0, 0.5), None);
         assert_eq!(time_left(10.0, 0.01), None);
+        assert_eq!(time_left(40.0, 0.002), None);
+        assert_eq!(time_left(36.0, 0.005).as_deref(), Some("2 h left"));
         // Half done after 100 s: 100 s left, which is 2 minutes.
         assert_eq!(time_left(100.0, 0.5).as_deref(), Some("2 min left"));
         assert_eq!(time_left(30.0, 0.4).as_deref(), Some("45 s left"));
@@ -1216,8 +1236,11 @@ mod tests {
             let mut too_wide = Vec::new();
             for note in [
                 "First time: testing your graphics card…",
-                "The graphics card failed: using the processor",
-                "No graphics card found: this is slow",
+                "This will be slow: using the processor",
+                "This will be slow: no graphics card found",
+                "This will be slow: no working GPU driver",
+                "This will be slow: no dedicated graphics card",
+                "The graphics card failed",
                 "Your processor is faster than the card",
                 "Old AMD card: needs the amdgpu driver",
                 "AMD driver failed the test: update it",
@@ -1237,8 +1260,7 @@ mod tests {
                 "Install vulkan-icd-loader",
                 "The Vulkan loader is missing",
                 "NVIDIA driver crashed: trying again",
-                "NVIDIA driver crashed: using the processor",
-                "Graphics driver crashed: using the processor",
+                "Graphics driver crashed: trying again",
                 "NVIDIA card failed: using the AMD one",
                 "NVIDIA card failed: using another one",
             ] {
@@ -1676,7 +1698,11 @@ mod tests {
             result,
         };
         render(&mut running, None, &dir.join("running-note-start.png"));
-        noted.note(Some("For your AMD card install mesa-vulkan-drivers".into()));
+        noted.note(Some(
+            "This will be slow: no working GPU driver\nFor your AMD card install mesa-vulkan-drivers"
+                .into(),
+        ));
+        render(&mut running, None, &dir.join("running-slow-start.png"));
         noted.report(0.37);
         render(&mut running, None, &dir.join("running-note.png"));
         running.status = Status::Success {

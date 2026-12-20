@@ -5,7 +5,7 @@
 //! its real neighbours, which is cut off again, so that the seams do not show.
 
 use crate::job::Job;
-use crate::ncnn::{Engine, Gpu, Net, Settings};
+use crate::ncnn::{Engine, Gpu, GpuKind, Net, Settings};
 use crate::{graphics, tuning};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -305,6 +305,43 @@ pub fn card_tile(gpu: &Gpu) -> (usize, usize) {
     fit_tile((1920, 1088), 2, gpu.memory)
 }
 
+/// How a note begins that says that the work will take long. Its second line, if
+/// it has one, says more.
+pub const SLOW: &str = "This will be slow";
+
+/// The note for work that the processor does because of what `why` says.
+pub fn slow_on_processor(why: &str) -> String {
+    format!("{SLOW}: using the processor\n{why}")
+}
+
+/// An integrated card that needs more than this (nanoseconds per pixel) is slow
+/// for the user: less than two 1080p frames a second. An RTX 3060 needs 85.
+const SLOW_FOR_THE_USER: f64 = 300.0;
+
+/// What the user is told when the work starts. `failed` is the note about a card
+/// that did not work, `hint` what is missing or wrong in the system, and
+/// `has_card` whether any card has a Vulkan driver that works.
+fn start_note(
+    used: Option<(GpuKind, f64)>,
+    failed: Option<String>,
+    hint: Option<String>,
+    has_card: bool,
+) -> Option<String> {
+    let why = match used {
+        Some((GpuKind::Discrete, _)) => return failed,
+        Some((_, nanoseconds)) if nanoseconds <= SLOW_FOR_THE_USER => return failed.or(hint),
+        Some(_) if failed.is_none() && hint.is_some() => "no working GPU driver",
+        Some(_) => "no dedicated graphics card",
+        None if has_card => "using the processor",
+        None if hint.is_some() => "no working GPU driver",
+        None => "no graphics card found",
+    };
+    Some(match failed.or(hint) {
+        Some(more) => format!("{SLOW}: {why}\n{more}"),
+        None => format!("{SLOW}: {why}"),
+    })
+}
+
 /// What the user is told when the first card did not work and another does.
 fn failed_card_note(failed: u32, used: u32) -> String {
     let (failed_name, used_name) = (graphics::vendor_name(failed), graphics::vendor_name(used));
@@ -408,18 +445,17 @@ impl<'a> Upscaler<'a> {
             let first_failed = failures.first().filter(|(_, slow)| !slow);
             let all_slow = !failures.is_empty() && failures.iter().all(|(_, slow)| *slow);
             let used = found.as_ref().map(|(_, gpu, _, _)| gpu);
-            let text = match (used, first_failed) {
+            let failed = match (used, first_failed) {
                 (Some(gpu), Some((vendor, _))) => Some(failed_card_note(*vendor, gpu.vendor)),
                 (None, _) if all_slow => Some("Your processor is faster than the card".into()),
-                _ => match graphics::hint_here(&engine.cards(), used) {
-                    Some(hint) => Some(hint),
-                    None if used.is_some() => None,
-                    None if failures.is_empty() => {
-                        Some("No graphics card found: this is slow".into())
-                    }
-                    None => Some("The graphics card failed: using the processor".into()),
-                },
+                _ => None,
             };
+            let hint = match failed {
+                Some(_) => None,
+                None => graphics::hint_here(&engine.cards(), used),
+            };
+            let speed = found.as_ref().map(|(_, gpu, _, ns)| (gpu.kind, *ns));
+            let text = start_note(speed, failed, hint, !failures.is_empty());
             if let Some(text) = text {
                 note(Some(&text));
             }
@@ -748,7 +784,7 @@ impl<'a> Upscaler<'a> {
         *self.target.lock().unwrap_or_else(|err| err.into_inner()) = None;
         self.lower_tile(PROCESSOR_TILE);
         if let Some(job) = self.job {
-            job.note(Some("The graphics card failed: using the processor".into()));
+            job.note(Some(slow_on_processor("The graphics card failed")));
         }
         crate::worker::on_card(None);
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -1160,6 +1196,52 @@ mod tests {
             .unwrap();
         assert_eq!(up.made_runs.load(Ordering::SeqCst), 4);
         assert!(sink.buffer.lock().unwrap().iter().any(|value| *value != 0));
+    }
+
+    #[test]
+    fn the_user_is_told_that_it_will_be_slow_and_why() {
+        let note = |used, failed: Option<&str>, hint: Option<&str>, has_card| {
+            start_note(
+                used,
+                failed.map(String::from),
+                hint.map(String::from),
+                has_card,
+            )
+        };
+        let discrete = Some((GpuKind::Discrete, 900.0));
+        let (weak, strong) = (
+            Some((GpuKind::Integrated, 800.0)),
+            Some((GpuKind::Integrated, 120.0)),
+        );
+        // A dedicated card needs no words.
+        assert_eq!(note(discrete, None, None, true), None);
+        // On the processor: no card, no driver, or a card that does not work.
+        assert_eq!(
+            note(None, None, None, false).unwrap(),
+            "This will be slow: no graphics card found"
+        );
+        assert_eq!(
+            note(None, None, Some("Install x"), false).unwrap(),
+            "This will be slow: no working GPU driver\nInstall x"
+        );
+        assert_eq!(
+            note(None, None, Some("AMD driver failed"), true).unwrap(),
+            "This will be slow: using the processor\nAMD driver failed"
+        );
+        // On an integrated card, unless it is a fast one.
+        assert_eq!(
+            note(weak, None, None, true).unwrap(),
+            "This will be slow: no dedicated graphics card"
+        );
+        assert_eq!(
+            note(weak, None, Some("Install x"), true).unwrap(),
+            "This will be slow: no working GPU driver\nInstall x"
+        );
+        assert_eq!(note(strong, None, None, true), None);
+        assert_eq!(
+            note(strong, None, Some("Install x"), true).unwrap(),
+            "Install x"
+        );
     }
 
     #[test]

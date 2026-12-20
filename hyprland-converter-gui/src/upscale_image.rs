@@ -1124,7 +1124,7 @@ mod tests {
         assert!(!up.on_gpu());
         assert_eq!(
             note.noted().as_deref(),
-            Some("The graphics card failed: using the processor")
+            Some("This will be slow: using the processor\nThe graphics card failed")
         );
         // A cancelled job is not tried again.
         let job = Job::default();

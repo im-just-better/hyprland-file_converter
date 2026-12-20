@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! progress 0.1234         how far it is
-//! note <text> | note      something for the user, or nothing any more
+//! note <text> | note      something for the user (a tab begins a new line), or
+//!                         nothing any more
 //! card <setting> <key>    real work has started on a card
 //! card                    ... and is not on a card any more
 //! testing <setting> <key> a setting of a card is being tested
@@ -333,7 +334,7 @@ fn with_progress<T>(job: &Arc<Job>, work: impl FnOnce() -> T) -> T {
                 let now = job.noted();
                 if note.as_ref() != Some(&now) {
                     say(&match &now {
-                        Some(text) => format!("note {}", one_line(text)),
+                        Some(text) => format!("note {}", one_line(&text.replace('\n', "\t"))),
                         None => "note".to_string(),
                     });
                     note = Some(now);
@@ -391,7 +392,7 @@ fn parse(line: &str) -> Option<Line> {
     Some(match word {
         "progress" => Line::Progress(rest.parse().ok().filter(|value: &f32| value.is_finite())?),
         "note" if rest.is_empty() => Line::Note(None),
-        "note" => Line::Note(Some(rest.to_string())),
+        "note" => Line::Note(Some(rest.replace('\t', "\n"))),
         "card" if rest.is_empty() => Line::State(State::Start),
         "card" => {
             let (setting, key) = named(rest)?;
@@ -583,13 +584,12 @@ fn upscale_with(
         let again =
             blame.is_some() && (card_crashes < 2 || matches!(ended.state, State::Testing { .. }));
         processor = !again;
-        let how = if again {
-            "trying again"
-        } else {
-            "using the processor"
-        };
         notes.worker = None;
-        notes.parent = Some(format!("{driver} driver crashed: {how}"));
+        notes.parent = Some(if again {
+            format!("{driver} driver crashed: trying again")
+        } else {
+            crate::upscale::slow_on_processor(&format!("{driver} driver crashed"))
+        });
         notes.show(job);
     }
     bail!("The upscaler stopped unexpectedly.")
@@ -679,6 +679,7 @@ mod tests {
         assert_eq!(parse("progress"), None);
         assert_eq!(parse("note"), Some(Line::Note(None)));
         assert_eq!(parse("note a b"), Some(Line::Note(Some("a b".into()))));
+        assert_eq!(parse("note a\tb"), Some(Line::Note(Some("a\nb".into()))));
         let card = |setting: &str, key: &str| State::Card {
             setting: setting.into(),
             key: key.into(),
@@ -808,7 +809,7 @@ echo partial > "$5"; kill -KILL $$"#,
         assert_eq!(fake.modes(), ["auto", "auto", "processor"]);
         assert_eq!(
             job.noted().as_deref(),
-            Some("NVIDIA driver crashed: using the processor")
+            Some("This will be slow: using the processor\nNVIDIA driver crashed")
         );
         // The progress started again from 0 and the processor finished.
         assert_eq!(job.fraction(), 1.0);
@@ -855,7 +856,7 @@ exit 0"#,
         assert_eq!(fake.modes(), ["auto", "processor"]);
         assert_eq!(
             job.noted().as_deref(),
-            Some("Graphics driver crashed: using the processor")
+            Some("This will be slow: using the processor\nGraphics driver crashed")
         );
     }
 
