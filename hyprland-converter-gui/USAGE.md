@@ -371,7 +371,8 @@ echo "$WAYLAND_DISPLAY" "$DISPLAY"
   `APPIMAGE_EXTRACT_AND_RUN=1 ./HyprlandConverter-x86_64.AppImage`.
 - The AppImage starts silently in the tray; there is no main window by design.
 - ``version `GLIBC_2.35' not found``: the system is too old. It needs glibc 2.35 or
-  newer (Ubuntu 22.04, Debian 12, Fedora 36).
+  newer (Ubuntu 22.04, Debian 12, Fedora 36). A line that says *weak version* is
+  harmless.
 
 ### "ffmpeg is not installed"
 
