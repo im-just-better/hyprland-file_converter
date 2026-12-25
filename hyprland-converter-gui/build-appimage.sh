@@ -79,7 +79,12 @@ done
 
 if [[ "$skip_build" == false ]]; then
     log "Building release binary"
-    cargo build --release
+    # Panic messages carry the paths of the source files. The AppImage is passed on
+    # to others, so they must not name the home folder of whoever built it.
+    read -ra flags <<<"${RUSTFLAGS:-}"
+    flags+=("--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo")
+    flags+=("--remap-path-prefix=$ROOT=/hyprland-converter-gui")
+    CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; echo "${flags[*]}")" cargo build --release
 fi
 [[ -x "$BINARY" ]] || die "release binary not found at $BINARY"
 
