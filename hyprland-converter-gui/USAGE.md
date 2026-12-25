@@ -42,6 +42,8 @@ required for it to be visible.
 - **Right-click**:
   - **Open YouTube link wheel** — same as a double-tap Alt
   - **Convert a file…** — choose a file, then open the format wheel for it
+  - **Set up the Alt gestures…** — only shown while the gestures lack a permission, see
+    [Permission for the Alt gestures](#permission-for-the-alt-gestures)
   - **Quit** — stop the background daemon and remove the tray icon. Conversions and
     upscales that are still running finish normally.
 
@@ -52,7 +54,8 @@ does nothing; the tray icon is already there.
 
 <img src="assets/wheel.png" alt="Format wheel for an image" width="360">
 
-1. Select a file in your file manager (see [Supported file managers](#supported-file-managers)).
+1. Select a file in your file manager (see [Supported file managers](#supported-file-managers)),
+   or copy a file with **Ctrl+C** in any other program.
 2. **Hold Alt** until the radial wheel appears at the mouse cursor.
 3. The file name is in the center; formats are arranged in a ring.
 4. Click a format to convert. The wheel shows a progress bar and closes when the
@@ -71,14 +74,25 @@ does nothing; the tray icon is already there.
 On some desktops the wheel opens in the middle of the screen instead, or needs the
 file to be copied first; see [Desktop support](#desktop-support).
 
-Holding Alt copies the selection, so what you had copied before is put back
+Holding Alt in a file manager copies the selection, so what you had copied before is put back
 afterwards (not when it came from a password manager). The daemon holds it, because
 Wayland data lives only as long as its owner: if you quit the tray app, a clipboard
 that was put back is gone.
 
-If no supported file is selected (or the focused window is not a file manager),
-nothing happens. The wheel converts with sensible defaults (next to the input
-file, never overwriting it).
+In any window that is not a file manager nothing is typed (Ctrl+C would interrupt a
+program in a terminal): the wheel opens for the file that you copied last, if the
+clipboard holds a supported file. The same goes for a file manager in which nothing is
+selected. If a folder or something else was copied, or the file is not supported,
+nothing happens. Holding Alt over a wheel does not open a second one. The wheel
+converts with sensible defaults (next to the input file, never overwriting it).
+
+**A click outside the wheel closes it**, also on its transparent corners, as **Esc**
+does. It does not while a conversion, an upscale or a download runs: that takes **Esc**,
+or *Keep going in the background*. Clicks on the wheel itself never close it. On
+Hyprland (with the config from `install-integration.sh`) the config tells the wheel
+about every click; on Sway and niri the wheel reads the mice, which needs the access
+that the Alt gestures need. Touchpad taps do not show in `/dev/input`, so there only
+the physical click of a touchpad closes the wheel.
 
 ## Upscaling
 
@@ -148,7 +162,7 @@ original is never touched.
 |---|---|---|
 | Hyprland | read automatically | at the cursor |
 | Sway | read automatically | at the cursor |
-| KDE Plasma | read automatically, needs `/dev/uinput` access | at the cursor |
+| KDE Plasma | read automatically, needs `/dev/uinput` access (the tray sets it up) | at the cursor |
 | niri | read automatically | at the cursor |
 | labwc, Wayfire, river and other wlroots-style compositors | read automatically | at the cursor, needs XWayland |
 | GNOME, COSMIC, others | copy the file with **Ctrl+C** first, then hold Alt | where the compositor puts it |
@@ -165,13 +179,36 @@ position, usually the center.
 ### Permission for the Alt gestures
 
 Only Hyprland's Lua config can bind "hold Alt" and "double-tap Alt". Everywhere
-else the daemon reads the keyboard from `/dev/input`:
+else the daemon sees the keys itself:
+
+- **KDE Plasma 6.1 and newer** needs **nothing**. KWin passes Alt, and the keys pressed
+  while it is down, on to XWayland, which the daemon reads. Plain keys are not passed.
+  It stops working when `XwaylandEavesdrops=None` is set in the `[Xwayland]` group of
+  `~/.config/kwinrc`. Mouse buttons are not passed on either, so holding Alt while
+  you drag with the mouse can open the wheel when a supported file is copied.
+- **Plasma before 6.1, and every other desktop**, reads the keyboard and the mice from
+  `/dev/input`.
+
+When the daemon cannot see the keys it says so in a notification (*The Alt gestures
+are off*), and the tray menu has **Set up the Alt gestures…**. It asks what is
+allowed, then for your password (`pkexec` is needed), and writes a udev rule. The
+keyboards are picked up at once, without a restart. The same by hand:
 
 ```bash
-sudo usermod -aG input "$USER"   # then log in again
+sudo tee /etc/udev/rules.d/60-hyprland-converter.rules <<'EOF'
+KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
+KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_MOUSE}=="1", TAG+="uaccess"
+EOF
+sudo udevadm control --reload
+sudo udevadm trigger --action=change --subsystem-match=input
 ```
 
-It only looks at Alt; other keys and held mouse buttons cancel the gesture, and
+or the older way, followed by a new login: `sudo usermod -aG input "$USER"`.
+
+To undo it, remove the file (`sudo rm /etc/udev/rules.d/60-hyprland-converter.rules`) and
+run the two `udevadm` commands again.
+
+The daemon only looks at Alt; other keys and held mouse buttons cancel the gesture, and
 nothing is stored. Every program you run gets the same access, though. If you do
 not want that, skip it and bind two keys in your desktop's settings:
 
@@ -180,16 +217,21 @@ not want that, skip it and bind two keys in your desktop's settings:
 
 ### Permission for KDE Plasma
 
-Plasma only accepts typed keys from a virtual input device. Allow it with:
+Plasma only accepts typed keys from a virtual input device, and the daemon types
+Ctrl+C that way into a file manager. The tray item **Set up the Alt gestures…**
+also adds this (a rule for `/dev/uinput`, and the `uinput` module); by hand:
 
 ```bash
 echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' |
-  sudo tee /etc/udev/rules.d/60-hyprland-converter.rules
+  sudo tee -a /etc/udev/rules.d/60-hyprland-converter.rules
 echo uinput | sudo tee /etc/modules-load.d/hyprland-converter.conf   # then restart
 ```
 
-Steam's udev rules already include this. Without it, copy the file with
-**Ctrl+C** before holding Alt. Plasma reads the selection once you release Alt.
+All the rules may be in the one file: the tray item adds to it, and keeps what it
+wrote before. Steam's udev rules already include the `uinput` one. Without it, copy
+the file with **Ctrl+C** before holding Alt. To undo it, also remove
+`/etc/modules-load.d/hyprland-converter.conf`. Plasma reads the selection once you
+release Alt.
 
 ## Supported file managers
 
@@ -249,6 +291,12 @@ map C shell -f hyprland-converter %f
 
 You can also **drag a file from Thunar onto the link wheel**. It switches to the
 format ring for that file, so double-tap Alt works for both files and links.
+
+A **click outside the wheel closes it**. The exception is that drag: pressing on a file in a
+file manager is a click outside, so the link wheel looks at which window has the
+focus. It stays open when that is a file manager, and looks again every second while the
+wheel has no focus. Where the desktop does not tell the focus (GNOME) it closes after
+2 seconds. While a file hovers over the wheel it never closes.
 
 Downloads use [`yt-dlp`](https://github.com/yt-dlp/yt-dlp); install it from your
 package manager. If it is missing, the wheel shows an error instead of starting.
@@ -316,6 +364,7 @@ hyprland-converter --daemon            # background tray daemon (autostart)
 
 - Run `./install-integration.sh` inside the desktop you use and follow its notes.
   On Hyprland, check `hyprctl configerrors`.
+- In a window that is not a file manager, copy the file first.
 - Run `hyprland-converter --daemon` in a terminal after quitting the tray app. If it
   prints `no readable keyboard`, see
   [Permission for the Alt gestures](#permission-for-the-alt-gestures).
@@ -328,7 +377,8 @@ hyprland-converter --daemon            # background tray daemon (autostart)
 
 ### Double-tap Alt does nothing
 
-- Check the keyboard permission as described above.
+- Check the keyboard permission as described above, and the tray menu for
+  **Set up the Alt gestures…**.
 - On Hyprland, re-run `./install-integration.sh` (also needed after an upgrade to
   update the gestures), check `hyprctl configerrors` and confirm the binds exist:
   `hyprctl binds | grep -i Converter`. There should be an `Alt_L` bind, plus mouse
@@ -420,8 +470,8 @@ The wheel for that file opens.
 - `yt-dlp` for YouTube downloads
 - `wl-clipboard`, only where the compositor has no data-control protocol (GNOME):
   everywhere else the clipboard is read directly
-- Membership of the `input` group for the Alt gestures (not needed on Hyprland with a
-  Lua config)
+- Access to the keyboard for the Alt gestures. Not needed on Hyprland with a Lua config,
+  nor on Plasma 6.1 and newer; elsewhere the tray item sets it up
 - A StatusNotifier tray host such as Waybar for the tray icon
 - XWayland (optional) for drag and drop, and for opening at the cursor on labwc,
   Wayfire and river

@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
+mod access;
 mod capture;
 mod clipboard;
 mod convert;
@@ -25,6 +26,7 @@ mod ncnn;
 mod notify;
 mod obj;
 mod old_glibc;
+mod outside;
 mod picker;
 mod ply;
 mod raster;
@@ -41,6 +43,7 @@ mod wayland;
 mod wheel;
 mod window;
 mod worker;
+mod xkeys;
 mod youtube;
 
 #[derive(Debug, PartialEq)]

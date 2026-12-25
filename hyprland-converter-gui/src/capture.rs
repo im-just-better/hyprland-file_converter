@@ -6,30 +6,52 @@
 use crate::clipboard::Clipboard;
 use crate::convert::Kind;
 use crate::daemon;
-use crate::desktop::{self, Focus};
+use crate::desktop::{self, Focus, WHEEL_CLASS};
 use crate::filemanager::is_file_manager;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The file to convert, or `None` when the focused window is not a file manager
-/// or has no supported file selected: a stray gesture never opens a window.
+/// What to do about the focused window.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// A file manager: ask it to copy its selection.
+    Copy,
+    /// Another window, or none: use the file that the user copied. Ctrl+C is
+    /// never typed there.
+    Clipboard,
+    /// Our own wheel: a second one over it would be a mistake.
+    Nothing,
+}
+
+fn plan(focus: &Focus) -> Plan {
+    match focus {
+        Focus::Window { classes, .. } if classes.iter().any(|class| class == WHEEL_CLASS) => {
+            Plan::Nothing
+        }
+        Focus::Window { classes, .. } if is_file_manager(classes) => Plan::Copy,
+        Focus::Window { .. } | Focus::Nothing | Focus::Unknown => Plan::Clipboard,
+    }
+}
+
+/// The file to convert, or `None` when no supported file is selected in the
+/// focused file manager or copied: a stray gesture never opens a window.
 ///
-/// Desktops that hide the focused window, or do not let us type into it, use a
-/// file the user copied themselves instead. The clipboard the user had is put
-/// back afterwards.
+/// Any other window, and desktops that hide the focused window or do not let us
+/// type into it, use a file the user copied themselves. The clipboard the user
+/// had is put back afterwards.
 pub fn selected_file() -> Option<PathBuf> {
     // Needed in a moment; connecting takes as long as finding the focus.
     let clipboard = std::thread::spawn(Clipboard::connect);
     let focus = desktop::focus();
     let clipboard = clipboard.join().ok().flatten();
-    let title = match focus {
-        Focus::Window { classes, title } if is_file_manager(&classes) => title,
-        Focus::Unknown => return file_from_clipboard(),
-        Focus::Window { .. } | Focus::Nothing => return None,
-    };
+    match plan(&focus) {
+        Plan::Copy => {}
+        Plan::Clipboard => return file_from_clipboard(),
+        Plan::Nothing => return None,
+    }
     let still_there =
         || matches!(desktop::focus(), Focus::Window { classes, .. } if is_file_manager(&classes));
 
@@ -50,10 +72,14 @@ pub fn selected_file() -> Option<PathBuf> {
                 daemon::restore_clipboard(&saved);
             }
         }
-        return file;
+        // Nothing selected copies nothing: the user may have copied a file.
+        return after_copy(file, changed, || {
+            let text = clipboard.read_first(FILE_FORMATS)?;
+            parse_file_list(&text)
+        });
     }
     // Remember the clipboard: if Ctrl+C did not copy anything (no selection),
-    // the old contents must not be converted.
+    // the old contents are only used as the file the user copied.
     let before = clipboard_files();
     if !desktop::send_copy(still_there) {
         return before
@@ -61,7 +87,18 @@ pub fn selected_file() -> Option<PathBuf> {
             .filter(|_| still_there())
             .and_then(parse_file_list);
     }
-    wait_for_selection(&title, before.as_deref(), timeout)
+    wait_for_selection(before.as_deref(), timeout)
+}
+
+/// The file after Ctrl+C: what was copied; when the copy changed nothing, a file
+/// that was already in the clipboard; when something else was copied (a folder,
+/// an archive), nothing.
+fn after_copy(
+    copied: Option<PathBuf>,
+    changed: bool,
+    in_clipboard: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if changed { copied } else { in_clipboard() }
 }
 
 /// The file the file manager copied, and whether the clipboard changed at all.
@@ -87,38 +124,42 @@ fn wait_for_copy(clipboard: &mut Clipboard, timeout: Duration) -> (Option<PathBu
     (None, changed)
 }
 
-/// Waits for a fresh selection where the clipboard cannot be watched. A copy is
-/// accepted when the clipboard changed or when the file lives in the folder named
-/// in the file manager's title (the user re-copied an already-copied file). Stale
-/// contents are rejected, so Alt with nothing selected does not convert an old
-/// file.
-fn wait_for_selection(title: &str, before: Option<&str>, timeout: Duration) -> Option<PathBuf> {
-    let start = Instant::now();
-    loop {
-        if let Some(text) = clipboard_files()
-            && let Some(path) = parse_file_list(&text)
-            && (before != Some(text.as_str()) || title_matches_folder(title, &path))
-        {
-            return Some(path);
-        }
-        if start.elapsed() >= timeout {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+/// What the clipboard says compared with before Ctrl+C.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    /// A new copy of a supported file.
+    File(PathBuf),
+    /// Something else was copied.
+    Other,
+    /// Nothing changed (yet).
+    Same,
+}
+
+fn seen(before: Option<&str>, now: Option<&str>) -> Seen {
+    match now {
+        Some(text) if before != Some(text) => parse_file_list(text).map_or(Seen::Other, Seen::File),
+        _ => Seen::Same,
     }
 }
 
-fn title_matches_folder(title: &str, path: &Path) -> bool {
-    let title = title.to_lowercase();
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let folder = parent
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    (!folder.is_empty() && title.contains(&folder))
-        || title.contains(&parent.to_string_lossy().to_lowercase())
+/// Waits for a fresh selection where the clipboard cannot be watched. A copy is
+/// accepted when the clipboard changed. When nothing changed in all that time the
+/// selection was empty, and a file that was already copied is used. Something
+/// else that was copied (a folder, a text) is not.
+fn wait_for_selection(before: Option<&str>, timeout: Duration) -> Option<PathBuf> {
+    let start = Instant::now();
+    let mut changed = false;
+    loop {
+        match seen(before, clipboard_files().as_deref()) {
+            Seen::File(path) => return Some(path),
+            Seen::Other => changed = true,
+            Seen::Same => {}
+        }
+        if start.elapsed() >= timeout {
+            return after_copy(None, changed, || before.and_then(parse_file_list));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Reads plain text from the clipboard, so the link wheel can open with a copied
@@ -325,19 +366,55 @@ mod tests {
         assert_eq!(percent_decode("5%é%C3%A9"), "5%éé");
     }
 
+    fn window(class: &str) -> Focus {
+        Focus::Window {
+            classes: vec![class.into(), "other".into()],
+            title: String::new(),
+        }
+    }
+
     #[test]
-    fn title_matches_the_selected_folder() {
-        assert!(title_matches_folder(
-            "wheel-test2 - Thunar",
-            Path::new("/tmp/wheel-test2/photo.png")
-        ));
-        assert!(title_matches_folder(
-            "/tmp/wheel-test2 - Thunar",
-            Path::new("/tmp/wheel-test2/photo.png")
-        ));
-        assert!(!title_matches_folder(
-            "other - Thunar",
-            Path::new("/tmp/wheel-test2/photo.png")
-        ));
+    fn only_a_file_manager_is_asked_to_copy() {
+        assert_eq!(plan(&window("org.kde.dolphin")), Plan::Copy);
+        // Ctrl+C never goes to these: the copied file is used.
+        assert_eq!(plan(&window("kitty")), Plan::Clipboard);
+        assert_eq!(plan(&window("org.kde.konsole")), Plan::Clipboard);
+        assert_eq!(plan(&Focus::Nothing), Plan::Clipboard);
+        assert_eq!(plan(&Focus::Unknown), Plan::Clipboard);
+        // Holding Alt over a wheel does not open a wheel over it.
+        assert_eq!(plan(&window(WHEEL_CLASS)), Plan::Nothing);
+    }
+
+    #[test]
+    fn a_copy_that_changed_nothing_uses_the_clipboard() {
+        let file = Some(PathBuf::from("/a.png"));
+        let old = || Some(PathBuf::from("/old.png"));
+        assert_eq!(after_copy(file.clone(), true, old), file);
+        assert_eq!(after_copy(None, false, old), old());
+        assert_eq!(after_copy(None, false, || None), None);
+        // A folder or an archive was copied: not the file from before.
+        assert_eq!(after_copy(None, true, || panic!("not asked")), None);
+    }
+
+    #[test]
+    fn reads_the_clipboard_after_a_copy_without_watching_it() {
+        let dir = temp_dir("seen");
+        let (old, new) = (dir.join("old.png"), dir.join("new.png"));
+        fs::write(&old, b"x").unwrap();
+        fs::write(&new, b"x").unwrap();
+        let list = |path: &PathBuf| format!("file://{}\n", path.display());
+        let (before, after) = (list(&old), list(&new));
+
+        assert_eq!(seen(Some(&before), Some(&after)), Seen::File(new.clone()));
+        assert_eq!(seen(None, Some(&after)), Seen::File(new));
+        assert_eq!(seen(Some(&before), Some(&before)), Seen::Same);
+        assert_eq!(seen(Some(&before), None), Seen::Same);
+        // Something else was copied.
+        assert_eq!(seen(Some(&before), Some("just text")), Seen::Other);
+        assert_eq!(
+            seen(Some(&before), Some(&format!("file://{}/\n", dir.display()))),
+            Seen::Other
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

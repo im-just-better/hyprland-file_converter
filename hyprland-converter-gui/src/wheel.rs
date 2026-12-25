@@ -11,6 +11,7 @@ use crate::convert::{
 };
 use crate::job::{self, Job};
 use crate::notify::Notifier;
+use crate::outside::Reaction;
 use crate::ring::*;
 use crate::upscale::Scale;
 use crate::window::{self, App};
@@ -622,6 +623,19 @@ impl App for WheelApp {
             .close_when_done(ctx, Duration::from_millis(1100));
     }
 
+    fn reaction(&self, now: Instant) -> Reaction {
+        // Not while a job runs: that takes a click on a button, or Esc. The
+        // options of a menu appear under the mouse, which may be in the middle
+        // of a double click.
+        let settling = self
+            .menu_changed
+            .is_some_and(|at| now.saturating_duration_since(at) < MENU_SETTLE);
+        match self.status {
+            Status::Idle | Status::Error(_) if !settling => Reaction::Close,
+            _ => Reaction::Ignore,
+        }
+    }
+
     fn on_exit(&mut self) {
         // Only the button lets a job go on. Any other way to close stops it.
         if self.background {
@@ -771,6 +785,8 @@ struct LinkWheelApp {
     focused_once: bool,
     /// Set when a file is dropped onto the wheel: switches to the file wheel.
     file_app: Option<WheelApp>,
+    /// A file is being dragged over the wheel.
+    hovering: bool,
 }
 
 impl LinkWheelApp {
@@ -790,6 +806,7 @@ impl LinkWheelApp {
             status: Status::Idle,
             focused_once: false,
             file_app: None,
+            hovering: false,
         }
     }
 
@@ -932,6 +949,7 @@ impl LinkWheelApp {
 impl App for LinkWheelApp {
     fn update(&mut self, ctx: &egui::Context) {
         if self.file_app.is_none() {
+            self.hovering = ctx.input(|input| !input.raw.hovered_files.is_empty());
             self.handle_dropped_files(ctx);
         }
         if let Some(file_app) = &mut self.file_app {
@@ -955,6 +973,18 @@ impl App for LinkWheelApp {
         }
         self.status
             .close_when_done(ctx, Duration::from_millis(1800));
+    }
+
+    fn reaction(&self, now: Instant) -> Reaction {
+        if let Some(file_app) = &self.file_app {
+            return file_app.reaction(now);
+        }
+        match self.status {
+            // Files are dragged from a file manager, and pressing on the file is
+            // a click outside: the window finds out where the focus went.
+            Status::Idle | Status::Error(_) if !self.hovering => Reaction::Ask,
+            _ => Reaction::Ignore,
+        }
     }
 
     fn on_exit(&mut self) {
@@ -1111,6 +1141,87 @@ mod tests {
         assert!(file_app.formats.contains(&"jpg"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // Clicks outside the wheel
+    // ------------------------------------------------------------------
+
+    fn running() -> Status {
+        let (_sender, result) = mpsc::channel();
+        Status::Running {
+            label: "png",
+            upscale: None,
+            started: Instant::now(),
+            job: Arc::new(Job::default()),
+            result,
+        }
+    }
+
+    fn saved() -> Status {
+        Status::Success {
+            saved: "a.png".into(),
+            done: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_click_outside_closes_an_idle_format_wheel_but_not_a_busy_one() {
+        let now = Instant::now();
+        let mut app = WheelApp::new(PathBuf::from("a.png"), Kind::Image);
+        assert_eq!(app.reaction(now), Reaction::Close);
+        app.status = Status::Error("broken".into());
+        assert_eq!(app.reaction(now), Reaction::Close);
+        // A job is stopped only by Esc, or by the button.
+        app.status = running();
+        assert_eq!(app.reaction(now), Reaction::Ignore);
+        app.status = saved();
+        assert_eq!(app.reaction(now), Reaction::Ignore);
+    }
+
+    #[test]
+    fn a_menu_that_just_changed_ignores_clicks_like_the_ring_does() {
+        let now = Instant::now();
+        let mut app = WheelApp::new(PathBuf::from("a.mp4"), Kind::Video);
+        app.menu = Some(Menu::GifLength);
+        app.menu_changed = Some(now);
+        assert_eq!(app.reaction(now), Reaction::Ignore);
+        assert_eq!(app.reaction(now + MENU_SETTLE / 2), Reaction::Ignore);
+        // A menu that is open closes, once it has settled.
+        assert_eq!(app.reaction(now + MENU_SETTLE), Reaction::Close);
+    }
+
+    #[test]
+    fn the_link_wheel_asks_where_the_click_went() {
+        let now = Instant::now();
+        let mut app = LinkWheelApp::with_clipboard(None);
+        assert_eq!(app.reaction(now), Reaction::Ask);
+        app.status = Status::Error("Paste a YouTube link first.".into());
+        assert_eq!(app.reaction(now), Reaction::Ask);
+        // A file hovers over it: it is being dropped.
+        app.status = Status::Idle;
+        app.hovering = true;
+        assert_eq!(app.reaction(now), Reaction::Ignore);
+        app.hovering = false;
+        // A download is not stopped by a click.
+        app.status = running();
+        assert_eq!(app.reaction(now), Reaction::Ignore);
+        app.status = saved();
+        assert_eq!(app.reaction(now), Reaction::Ignore);
+    }
+
+    #[test]
+    fn the_file_wheel_inside_the_link_wheel_closes_unless_it_works() {
+        let now = Instant::now();
+        let mut app = LinkWheelApp::with_clipboard(None);
+        app.file_app = Some(WheelApp::new(PathBuf::from("a.png"), Kind::Image));
+        assert_eq!(app.reaction(now), Reaction::Close);
+        app.file_app.as_mut().unwrap().status = running();
+        assert_eq!(app.reaction(now), Reaction::Ignore);
+        // A file hovering cannot matter any more: the file is chosen.
+        app.file_app.as_mut().unwrap().status = Status::Idle;
+        app.hovering = true;
+        assert_eq!(app.reaction(now), Reaction::Close);
     }
 
     // ------------------------------------------------------------------

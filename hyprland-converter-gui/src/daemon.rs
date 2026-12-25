@@ -5,6 +5,7 @@
 //! A Unix socket shows that it runs, and `quit` written to it ends it. A saved
 //! clipboard written to it is offered again, for as long as the daemon lives.
 
+use crate::access;
 use crate::clipboard::{self, Contents};
 use crate::input::{self, Gesture};
 use crate::{desktop, job, tray};
@@ -55,13 +56,14 @@ pub fn run() {
     // Keep the tray handle alive for the whole daemon lifetime.
     let _tray = tray::spawn();
 
-    if !desktop::has_compositor_gestures()
-        && let Err(err) = input::watch_gestures(|gesture| match gesture {
-            Gesture::Hold => spawn_self(["--trigger"]),
-            Gesture::DoubleTap => spawn_self(["--links"]),
-        })
-    {
-        eprintln!("hyprland-converter daemon: {err}");
+    if !desktop::has_compositor_gestures() {
+        input::watch_gestures(
+            |gesture| match gesture {
+                Gesture::Hold => spawn_self(["--trigger"]),
+                Gesture::DoubleTap => spawn_self(["--links"]),
+            },
+            access::report,
+        );
     }
 
     for stream in listener.incoming() {

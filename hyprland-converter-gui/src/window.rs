@@ -3,16 +3,18 @@
 //! egui lays out the frame, [`raster`](crate::raster) draws it and this module
 //! hands the pixels to the display server, without OpenGL.
 
-use crate::desktop::{Cursor, WHEEL_CLASS};
+use crate::desktop::{self, Cursor, WHEEL_CLASS};
+use crate::outside::{self, Answer, Guard, Outside, Reaction, Step, Way};
 use crate::raster::{Canvas, Region};
 use crate::ring::WHEEL_SIZE;
+use crate::{input, job};
 use anyhow::{Context as _, Result, anyhow};
 use egui::{ViewportCommand, ViewportId};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{Event, StartCause, WindowEvent};
-use winit::event_loop::{ControlFlow, EventLoopBuilder};
+use winit::event::{ElementState, Event, StartCause, WindowEvent};
+use winit::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use winit::platform::run_return::EventLoopExtRunReturn;
 use winit::platform::x11::EventLoopBuilderExtX11;
 use winit::window::{Window, WindowBuilder, WindowLevel};
@@ -21,8 +23,20 @@ use winit::window::{Window, WindowBuilder, WindowLevel};
 /// to prepare; it grows downwards.
 const TEXTURE_SIDE: usize = 1024;
 
+/// What wakes the event loop from outside.
+#[derive(Clone, Copy, Debug)]
+enum Wake {
+    Repaint,
+    /// A press of a mouse button, seen from outside the window.
+    Click,
+    /// Which window has the focus, asked for after a click outside.
+    Focus(Answer),
+}
+
 pub trait App: Send {
     fn update(&mut self, ctx: &egui::Context);
+    /// What a click outside the wheel does now.
+    fn reaction(&self, now: Instant) -> Reaction;
     /// Called once the window is gone.
     fn on_exit(&mut self);
 }
@@ -54,7 +68,7 @@ pub fn run<A: App>(
             Some((app, cursor))
         });
         let x11 = x11::connect();
-        let mut builder = EventLoopBuilder::<()>::with_user_event();
+        let mut builder = EventLoopBuilder::<Wake>::with_user_event();
         if x11.is_some() {
             builder.with_x11();
         }
@@ -65,15 +79,26 @@ pub fn run<A: App>(
         return Ok(());
     };
 
-    let wake = Mutex::new(event_loop.create_proxy());
+    let wake = Arc::new(Mutex::new(event_loop.create_proxy()));
+    let repaint = wake.clone();
     ctx.set_request_repaint_callback(move |info| {
         // The event loop itself reads the longer delays after each frame.
-        if info.delay.is_zero()
-            && let Ok(wake) = wake.lock()
-        {
-            let _ = wake.send_event(());
+        if info.delay.is_zero() {
+            send(&repaint, Wake::Repaint);
         }
     });
+    // Before the window appears, so that no click is missed.
+    let way = if desktop::focus_follows_clicks() {
+        Way::Focus
+    } else {
+        Way::Click
+    };
+    if way == Way::Click {
+        let (signal, mice) = (wake.clone(), wake.clone());
+        job::on_urgent(move || send(&signal, Wake::Click));
+        // Opening every device takes a moment, which the wheel need not wait for.
+        std::thread::spawn(move || input::watch_clicks(move || send(&mice, Wake::Click)));
+    }
 
     let guess = event_loop
         .primary_monitor()
@@ -141,37 +166,75 @@ pub fn run<A: App>(
     let placed_by_desktop = place(cursor);
     let mut expected = position.filter(|_| !placed_by_desktop);
 
+    let mut clicks = Clicks::new(way, wake);
     if open {
-        event_loop.run_return(|event, _, flow| match event {
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) | Event::UserEvent(()) => {
-                painter.window.request_redraw();
+        let mut closing = false;
+        event_loop.run_return(|event, _, flow| {
+            // A decision to close stands, whatever comes after it.
+            if closing {
+                *flow = ControlFlow::Exit;
+                return;
             }
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested | WindowEvent::Destroyed,
-                ..
-            } => *flow = ControlFlow::Exit,
-            Event::WindowEvent { event, .. } => {
-                // Some desktops move new windows away from their bars. Correct
-                // that once, but never a window that the user moves.
-                if let WindowEvent::Moved(actual) = event
-                    && shown_at.elapsed() < Duration::from_millis(500)
-                    && let Some(position) = expected.take_if(|position| actual != position.cast())
-                {
-                    painter.window.set_outer_position(position);
-                }
-                let response = painter.input.on_window_event(&painter.ctx, &event);
-                if response.repaint {
+            let now = Instant::now();
+            match event {
+                Event::NewEvents(StartCause::ResumeTimeReached { .. })
+                | Event::UserEvent(Wake::Repaint) => {
                     painter.window.request_redraw();
                 }
-            }
-            Event::RedrawRequested(_) => match painter.frame(&mut app) {
-                Ok(next) => *flow = next,
-                Err(err) => {
-                    result = Err(err);
-                    *flow = ControlFlow::Exit;
+                Event::UserEvent(Wake::Click) => clicks.outside.outside_press(now),
+                Event::UserEvent(Wake::Focus(answer)) => {
+                    let step = clicks.guard.answer(answer, now);
+                    closing = clicks.step(step, &app, now);
                 }
-            },
-            _ => {}
+                Event::MainEventsCleared => {
+                    closing = clicks.tick(&app, now);
+                    wake_by(flow, clicks.due());
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested | WindowEvent::Destroyed,
+                    ..
+                } => *flow = ControlFlow::Exit,
+                Event::WindowEvent { event, .. } => {
+                    match &event {
+                        WindowEvent::Focused(focused) => clicks.focus(*focused, now),
+                        WindowEvent::CursorMoved { position, .. } => {
+                            clicks.pointer = Some(*position)
+                        }
+                        WindowEvent::MouseInput {
+                            state: ElementState::Pressed,
+                            ..
+                        } => closing = clicks.press(painter.window.scale_factor(), &app, now),
+                        _ => {}
+                    }
+                    // Some desktops move new windows away from their bars. Correct
+                    // that once, but never a window that the user moves.
+                    if let WindowEvent::Moved(actual) = event
+                        && shown_at.elapsed() < Duration::from_millis(500)
+                        && let Some(position) =
+                            expected.take_if(|position| actual != position.cast())
+                    {
+                        painter.window.set_outer_position(position);
+                    }
+                    let response = painter.input.on_window_event(&painter.ctx, &event);
+                    if response.repaint {
+                        painter.window.request_redraw();
+                    }
+                }
+                Event::RedrawRequested(_) => match painter.frame(&mut app) {
+                    Ok(next) => {
+                        *flow = next;
+                        wake_by(flow, clicks.due());
+                    }
+                    Err(err) => {
+                        result = Err(err);
+                        *flow = ControlFlow::Exit;
+                    }
+                },
+                _ => {}
+            }
+            if closing {
+                *flow = ControlFlow::Exit;
+            }
         });
     }
 
@@ -184,6 +247,113 @@ pub fn run<A: App>(
     drop(event_loop);
     app.on_exit();
     result
+}
+
+fn send(proxy: &Mutex<EventLoopProxy<Wake>>, wake: Wake) {
+    if let Ok(proxy) = proxy.lock() {
+        let _ = proxy.send_event(wake);
+    }
+}
+
+/// Brings the next wake-up forward to `due`, when that is earlier.
+fn wake_by(flow: &mut ControlFlow, due: Option<Instant>) {
+    let Some(due) = due else {
+        return;
+    };
+    *flow = match *flow {
+        ControlFlow::WaitUntil(at) if at <= due => ControlFlow::WaitUntil(at),
+        ControlFlow::Wait | ControlFlow::WaitUntil(_) => ControlFlow::WaitUntil(due),
+        other => other,
+    };
+}
+
+/// What the window knows about clicks outside it, and what to do about them.
+struct Clicks {
+    outside: Outside,
+    guard: Guard,
+    focused: bool,
+    pointer: Option<PhysicalPosition<f64>>,
+    wake: Arc<Mutex<EventLoopProxy<Wake>>>,
+}
+
+impl Clicks {
+    fn new(way: Way, wake: Arc<Mutex<EventLoopProxy<Wake>>>) -> Self {
+        Self {
+            outside: Outside::new(way),
+            guard: Guard::default(),
+            focused: false,
+            pointer: None,
+            wake,
+        }
+    }
+
+    fn focus(&mut self, focused: bool, now: Instant) {
+        self.focused = focused;
+        self.outside.focused(focused, now);
+        if focused {
+            self.guard.stop();
+        }
+    }
+
+    /// The window got a press. True when the wheel is to close: the press is in
+    /// the transparent corners, which is outside as well.
+    fn press(&mut self, scale: f64, app: &impl App, now: Instant) -> bool {
+        match self.pointer {
+            Some(at) if outside::outside_ring(at.x, at.y, scale) => self.found(app, now),
+            _ => {
+                self.outside.own_press(now);
+                false
+            }
+        }
+    }
+
+    /// Looks at the clock. True when the wheel is to close.
+    fn tick(&mut self, app: &impl App, now: Instant) -> bool {
+        if self.outside.tick(now) && self.found(app, now) {
+            return true;
+        }
+        // A file that hovers, or the focus coming back, ends the wait.
+        let blocked = self.focused || app.reaction(now) == Reaction::Ignore;
+        let step = self.guard.tick(now, blocked);
+        self.step(step, app, now)
+    }
+
+    fn due(&self) -> Option<Instant> {
+        [self.outside.due(), self.guard.due()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// A click outside is certain. True when the wheel is to close.
+    fn found(&mut self, app: &impl App, now: Instant) -> bool {
+        match app.reaction(now) {
+            Reaction::Ignore => false,
+            Reaction::Close => true,
+            Reaction::Ask => {
+                let step = self.guard.start();
+                self.step(step, app, now)
+            }
+        }
+    }
+
+    /// True when the wheel is to close.
+    fn step(&mut self, step: Step, app: &impl App, now: Instant) -> bool {
+        match step {
+            Step::Nothing => false,
+            Step::Ask => {
+                let wake = self.wake.clone();
+                // Asking the desktop takes a while.
+                std::thread::spawn(move || {
+                    let answer = outside::classify(&desktop::focus());
+                    send(&wake, Wake::Focus(answer));
+                });
+                false
+            }
+            // Not while a job runs, or a file is on its way.
+            Step::Close => app.reaction(now) != Reaction::Ignore,
+        }
+    }
 }
 
 /// Sets the Wayland app id and the X11 window class.
@@ -431,5 +601,35 @@ mod wayland {
             self.surface.commit();
             self.queue.display().flush().ok()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wake_up_for_a_click_comes_before_the_next_frame_only_when_earlier() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let sooner = now + Duration::from_millis(150);
+
+        let mut flow = ControlFlow::Wait;
+        wake_by(&mut flow, None);
+        assert_eq!(flow, ControlFlow::Wait);
+        wake_by(&mut flow, Some(sooner));
+        assert_eq!(flow, ControlFlow::WaitUntil(sooner));
+
+        let mut flow = ControlFlow::WaitUntil(later);
+        wake_by(&mut flow, Some(sooner));
+        assert_eq!(flow, ControlFlow::WaitUntil(sooner));
+
+        let mut flow = ControlFlow::WaitUntil(sooner);
+        wake_by(&mut flow, Some(later));
+        assert_eq!(flow, ControlFlow::WaitUntil(sooner));
+
+        let mut flow = ControlFlow::Exit;
+        wake_by(&mut flow, Some(sooner));
+        assert_eq!(flow, ControlFlow::Exit);
     }
 }

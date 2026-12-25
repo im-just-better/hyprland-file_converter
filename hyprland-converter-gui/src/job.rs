@@ -261,12 +261,22 @@ impl Running<'_> {
     }
 }
 
-/// The write end of the pipe that the signal handler uses. -1 before.
+/// The write ends of the pipes that the signal handlers use, one for each
+/// handler. -1 before.
 static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static URGENT_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 extern "C" fn handle_termination(_: i32) {
+    poke(&SIGNAL_PIPE);
+}
+
+extern "C" fn handle_urgent(_: i32) {
+    poke(&URGENT_PIPE);
+}
+
+fn poke(pipe: &std::sync::atomic::AtomicI32) {
     use std::os::fd::BorrowedFd;
-    let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
+    let fd = pipe.load(Ordering::Relaxed);
     if fd >= 0 {
         // Writing is one of the few things that a signal handler may do.
         // SAFETY: the pipe is never closed.
@@ -314,27 +324,49 @@ fn readable_mappings<'a>(maps: &'a str, dir: &'a str) -> impl Iterator<Item = (u
 /// or by `kill`. The default action no longer happens, so `act` has to end the
 /// program or make it end. Call it only once.
 pub fn on_termination(act: impl Fn() + Send + 'static) {
+    let signals = [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT];
+    forward_signals(&SIGNAL_PIPE, handle_termination, &signals, true, act);
+}
+
+/// Runs `act` on a thread of its own for every SIGURG, which the Hyprland
+/// config sends when the mouse is clicked. Its default action is to do
+/// nothing, so a program that never asks for it is not harmed. Call it only once.
+pub fn on_urgent(act: impl Fn() + Send + 'static) {
+    forward_signals(&URGENT_PIPE, handle_urgent, &[Signal::SIGURG], false, act);
+}
+
+/// A handler can do almost nothing, so it writes a byte to a pipe, and a thread
+/// that reads the pipe runs `act` for each byte.
+fn forward_signals(
+    pipe: &'static std::sync::atomic::AtomicI32,
+    handler: extern "C" fn(i32),
+    signals: &[Signal],
+    in_memory: bool,
+    act: impl Fn() + Send + 'static,
+) {
     use nix::fcntl::OFlag;
     use nix::sys::signal::{SigHandler, signal};
     // Not inherited, so the programs that jobs start do not keep it open.
     let Ok((read, write)) = nix::unistd::pipe2(OFlag::O_CLOEXEC) else {
         return;
     };
-    SIGNAL_PIPE.store(
+    pipe.store(
         std::os::fd::IntoRawFd::into_raw_fd(write),
         Ordering::Relaxed,
     );
     std::thread::spawn(move || {
-        keep_program_in_memory();
+        if in_memory {
+            keep_program_in_memory();
+        }
         let mut read = std::fs::File::from(read);
         let mut byte = [0];
         while read.read(&mut byte).is_ok_and(|count| count == 1) {
             act();
         }
     });
-    for terminating in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT] {
+    for signal_number in signals {
         // SAFETY: the handler only writes to a pipe.
-        let _ = unsafe { signal(terminating, SigHandler::Handler(handle_termination)) };
+        let _ = unsafe { signal(*signal_number, SigHandler::Handler(handler)) };
     }
 }
 
@@ -372,6 +404,18 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         command
+    }
+
+    #[test]
+    fn sigurg_runs_the_action_and_does_not_end_the_program() {
+        let (sender, received) = std::sync::mpsc::channel();
+        on_urgent(move || {
+            let _ = sender.send(());
+        });
+        nix::sys::signal::raise(Signal::SIGURG).unwrap();
+        received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the action ran");
     }
 
     #[test]

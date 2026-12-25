@@ -7,10 +7,12 @@ A tray-resident, wheel-only file converter for Wayland desktops, built with
 background daemon with a StatusNotifier tray icon, and all interaction happens
 through radial wheels:
 
-- **Hold Alt** with a file selected in any graphical file manager: radial format wheel
+- **Hold Alt** with a file selected in any graphical file manager, or a file copied in any
+  other window: radial format wheel
 - **Double-tap Alt** anywhere: YouTube link downloader wheel
 - **Drag a file** onto the link wheel: switches to the format ring for that file
-- **Tray menu**: open the link wheel, pick a file, or quit
+- **Click outside** a wheel: closes it, unless a job runs
+- **Tray menu**: open the link wheel, pick a file, set up the Alt gestures, or quit
 
 It ships as a self-contained AppImage.
 
@@ -21,7 +23,8 @@ It ships as a self-contained AppImage.
 1. **Tray daemon**
    - No-argument launch starts the daemon and registers a tray icon
    - Left-click opens the YouTube link wheel
-   - Right-click offers *Open YouTube link wheel*, *Convert a file…*, *Quit*
+   - Right-click offers *Open YouTube link wheel*, *Convert a file…*, *Set up the Alt gestures…*
+     (only while a permission is missing), *Quit*
    - Optional XDG autostart entry, plus start hooks for Hyprland, Sway and labwc
    - Exits cleanly on *Quit* or `--uninstall`
 
@@ -69,7 +72,7 @@ It ships as a self-contained AppImage.
 
 ### Dependencies
 - `egui` 0.24, `egui-winit`, `winit` 0.28: layout, input and the wheel window
-- `x11rb`, `wayland-client` 0.29: showing the drawn image
+- `x11rb`, `wayland-client` 0.29: showing the drawn image; on KDE also the Alt keys (XInput2)
 - `image` 0.25, `jpeg-encoder`: image decoding and conversion
 - `gif`, `color_quant`, `rayon`: GIF encoding on all cores
 - `ksni` 0.3: KDE/freedesktop StatusNotifier tray icon (blocking API,
@@ -86,7 +89,7 @@ It ships as a self-contained AppImage.
 - `wayland-client`, `wayland-protocols-wlr`, `wayland-protocols-misc`: focused
   window and virtual keyboard on wlroots-style compositors
 - `zbus`: KWin scripts on KDE Plasma, and the portal's file picker
-- `evdev`, `nix`: Alt gestures from `/dev/input`, Ctrl+C through `/dev/uinput`
+- `evdev`, `nix`: Alt gestures and mouse clicks from `/dev/input`, Ctrl+C through `/dev/uinput`
 
 ### Source layout
 
@@ -96,6 +99,9 @@ It ships as a self-contained AppImage.
 | `daemon.rs`, `tray.rs` | background process, socket, tray icon |
 | `desktop.rs` | everything that differs between desktops |
 | `wayland.rs`, `kwin.rs`, `input.rs` | protocol, KWin and evdev/uinput backends |
+| `xkeys.rs` | Alt through XWayland on KDE (XInput2 raw keys), no permission needed |
+| `access.rs` | the tray item that sets the udev rules up with `pkexec`, and what is missing |
+| `outside.rs` | the clicks outside a wheel: timing rules without a window |
 | `capture.rs`, `filemanager.rs` | reading the selected file |
 | `clipboard.rs` | saving, restoring and watching the Wayland clipboard |
 | `wheel.rs`, `ring.rs` | the two wheels and their drawing |
@@ -256,8 +262,17 @@ It ships as a self-contained AppImage.
 | KDE Plasma | KWin script | uinput | KWin script |
 | GNOME, COSMIC, others | unknown | not attempted | compositor |
 
-When the focus is unknown nothing is typed, because Ctrl+C would interrupt a
-focused terminal. The wheel then uses a file the user has copied.
+Ctrl+C is only typed into a known file manager. In any other window, with no focus, or
+when the focus is unknown, nothing is typed (Ctrl+C would interrupt a focused terminal) and
+the wheel uses a file the user has copied. Holding Alt over a wheel opens nothing.
+
+| Desktop | Alt gestures without Hyprland's config | Click outside a wheel |
+|---|---|---|
+| Hyprland | its Lua config | SIGURG from the config, and mice |
+| Sway, niri | `/dev/input` | mice (no touchpad taps), SIGURG |
+| KDE Plasma 6.1+ | XWayland (`xkeys.rs`), no permission | focus lost (click to focus) |
+| KDE Plasma older | `/dev/input` | focus lost |
+| GNOME, others | `/dev/input` | focus lost |
 
 ### Key design decisions
 
@@ -292,7 +307,10 @@ focused terminal. The wheel then uses a file the user has copied.
    tray app therefore drops a restored clipboard. A clipboard marked with
    `x-kde-passwordManagerHint` is never saved, because the password manager clears
    its own copy later and ours would stay. Without a data-control protocol the
-   clipboard is read with `wl-paste` and not restored.
+   clipboard is read with `wl-paste` and not restored. When the copy changed nothing
+   (nothing selected), or the focus is not a file manager, the file that was already
+   in the clipboard is used; when something unsupported was copied (a folder), nothing
+   (`capture::plan`, `after_copy`).
 5. **XWayland for drag and drop.** `winit` 0.28 only emits file-drop events
    on X11, so wheels use XWayland when it can be reached. `HYPR_CONVERTER_NATIVE_WAYLAND=1`
    opts out.
@@ -320,7 +338,18 @@ focused terminal. The wheel then uses a file the user has copied.
    file-format wheel. Any other key, and mouse buttons and scrolling (passive
    binds), cancel the gesture. Hyprland 0.55 has no key event and falls back to
    an `Alt_L` release bind, where other keys cancel only if the user's own binds
-   call `hyprland_converter_cancel_alt`, which stays as a hook.
+   call `hyprland_converter_cancel_alt`, which stays as a hook. On KDE Plasma 6.1 and
+   newer KWin passes Alt, and the keys pressed while Alt is down, to XWayland (default
+   setting `XwaylandEavesdrops`, not `None` in `kwinrc`), also when a native window has
+   the focus. The daemon reads them as XInput2 raw keys on the root window (keycode is the
+   evdev code plus 8), unless a keyboard in `/dev/input` is read already, or every key
+   would count twice. Whether KWin does this is told by its version (D-Bus
+   `supportInformation`) and the setting; it is asked in the background, as KWin may start
+   later than the daemon. Without any way to see Alt the daemon says so in a
+   notification and the tray offers *Set up the Alt gestures…*: a question, then `pkexec`
+   runs a script of constants that adds udev rules (`uaccess` for keyboards and mice, and
+   for `/dev/uinput`), keeping rules from an earlier run. Typing Ctrl+C waits for Alt
+   to be up with the same sources; if none can tell, nothing is typed.
 9. **Link downloads.** `--links` opens a variant of the wheel with a text field.
    The URL is normalized to a `youtu.be` video id, then `yt-dlp` runs on a worker
    thread with `--print-to-file` for the final path and progress-template output
@@ -346,6 +375,21 @@ focused terminal. The wheel then uses a file the user has copied.
     newer (Ubuntu 22.04, Debian 12): `old_glibc.rs` has the two functions that a newer glibc
     would ask for, and `build-appimage.sh` warns when another one comes.
 
+14. **Click outside closes the wheel.** `window.rs` only passes events on; `outside.rs`
+    decides, with times as arguments (tested without a window). Never while a job runs
+    (`App::reaction`), and never through `CloseRequested`, which cancels a job. Where the
+    focus moves only with clicks (KDE with click to focus, others) a focus lost for 100 ms
+    after it was had is the click. Where the mouse also moves it (Hyprland, Sway, niri) it
+    means nothing: the click is a press from the mice or a SIGURG (default action: none, so
+    older wheels survive it; Hyprland's Lua sends it to every window of class
+    `hyprland-converter-wheel`) that the window itself did not get from 50 ms before to
+    150 ms after. A press on the transparent corners (outside the ring's outer radius)
+    counts too. The link wheel takes files dragged from a file manager, and pressing on the
+    file is a click outside: it asks `desktop::focus()` off the event loop; a file manager
+    keeps it open (asked again every second while the wheel has no focus), another window
+    closes it, an unknown focus (GNOME) closes after 2 s, and a hovering file blocks all of
+    it.
+
 ## Building and using
 
 See the [README](README.md) for the formats, the command line and the build, and
@@ -362,7 +406,9 @@ texts and buttons of the wheel, and file type detection, image conversion (every
 every format, transparency, camera rotation), unusual videos and songs, 3D round-trips (OBJ → OBJ/STL/PLY/GLB), video → GIF, video → audio,
 URI-list parsing, wheel format/output naming, YouTube URL normalization,
 yt-dlp progress parsing, link action definitions, wheel hit-testing, Alt gesture
-recognition, and monitor and Sway tree geometry. Tests
+recognition (also from XWayland keys), kwinrc and KWin version parsing, the udev rules and their
+union, which clipboard file a hold of Alt uses, clicks outside a wheel (timing, the drag exception,
+corners), and monitor and Sway tree geometry. Tests
 that need `ffmpeg` skip automatically when it is absent; the real-network
 yt-dlp download test, a conversion benchmark and the tests that create virtual
 input devices are marked

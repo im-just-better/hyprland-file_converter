@@ -3,10 +3,11 @@
 //! It is the app's only permanent presence; its menu opens the wheels or quits
 //! the daemon.
 
+use crate::access::{self, Needs};
 use crate::daemon::{self, spawn_self};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 const ICON_BYTES: &[u8] = include_bytes!("../assets/hyprland-converter.png");
 
@@ -28,15 +29,30 @@ static ICON: LazyLock<ksni::Icon> = LazyLock::new(|| {
     }
 });
 
+/// The running tray, for `set_needs`.
+static HANDLE: Mutex<Option<Handle<ConverterTray>>> = Mutex::new(None);
+
 /// Keeps the tray service alive for as long as the value is held.
-pub(crate) struct TrayHandle(#[allow(dead_code)] Handle<ConverterTray>);
+pub(crate) struct TrayHandle;
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        HANDLE.lock().unwrap_or_else(|err| err.into_inner()).take();
+    }
+}
 
 /// Registers the tray icon. The icon appears when a StatusNotifier host starts,
 /// which may be after the daemon. Returns `None` when the tray service cannot
 /// be set up; the daemon still works without it.
 pub(crate) fn spawn() -> Option<TrayHandle> {
-    match ConverterTray.assume_sni_available(true).spawn() {
-        Ok(handle) => Some(TrayHandle(handle)),
+    let tray = ConverterTray {
+        needs: Needs::default(),
+    };
+    match tray.assume_sni_available(true).spawn() {
+        Ok(handle) => {
+            *HANDLE.lock().unwrap_or_else(|err| err.into_inner()) = Some(handle);
+            Some(TrayHandle)
+        }
         Err(err) => {
             eprintln!("hyprland-converter tray: {err}");
             None
@@ -44,7 +60,19 @@ pub(crate) fn spawn() -> Option<TrayHandle> {
     }
 }
 
-struct ConverterTray;
+/// Shows the menu item that sets the permission up while something is needed.
+/// Not for the tray's own thread, which it would wait for.
+pub(crate) fn set_needs(needs: Needs) {
+    let handle = HANDLE.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(handle) = handle.as_ref() {
+        handle.update(|tray| tray.needs = needs);
+    }
+}
+
+struct ConverterTray {
+    /// What the Alt gestures still lack.
+    needs: Needs,
+}
 
 impl ksni::Tray for ConverterTray {
     fn id(&self) -> String {
@@ -64,7 +92,7 @@ impl ksni::Tray for ConverterTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: "Hyprland Converter".into(),
-            description: "Double-tap Alt for the YouTube wheel, hold Alt with a file selected for the format wheel.".into(),
+            description: "Double-tap Alt for the YouTube wheel, hold Alt with a file selected or copied for the format wheel.".into(),
             ..Default::default()
         }
     }
@@ -74,7 +102,7 @@ impl ksni::Tray for ConverterTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
+        let mut items = vec![
             StandardItem {
                 label: "Open YouTube link wheel".into(),
                 activate: Box::new(|_| {
@@ -89,7 +117,19 @@ impl ksni::Tray for ConverterTray {
                 ..Default::default()
             }
             .into(),
-            MenuItem::Separator,
+        ];
+        if self.needs.any() {
+            items.push(
+                StandardItem {
+                    label: "Set up the Alt gestures…".into(),
+                    activate: Box::new(|tray: &mut ConverterTray| access::start(tray.needs)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(MenuItem::Separator);
+        items.push(
             StandardItem {
                 label: "Quit".into(),
                 activate: Box::new(|_| {
@@ -98,6 +138,7 @@ impl ksni::Tray for ConverterTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        );
+        items
     }
 }

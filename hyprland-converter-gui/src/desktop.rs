@@ -94,12 +94,31 @@ pub fn send_copy(allowed: impl Fn() -> bool) -> bool {
 /// True when the Alt gestures are already handled by the compositor binds that
 /// `install-integration.sh` writes for Hyprland.
 pub fn has_compositor_gestures() -> bool {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
+    Desktop::current() == Desktop::Hyprland
+        && config_dir().is_some_and(|dir| dir.join("hypr/hyprland-converter.lua").is_file())
+}
+
+/// `$XDG_CONFIG_HOME`, or `~/.config`.
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    Desktop::current() == Desktop::Hyprland
-        && config.is_some_and(|dir| dir.join("hypr/hyprland-converter.lua").is_file())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+}
+
+pub fn is_kde() -> bool {
+    Desktop::current() == Desktop::Kde
+}
+
+/// Whether the focus moves only when a window is clicked, so that losing it
+/// means a click outside. On the compositors that also move it with the mouse
+/// it means nothing.
+pub fn focus_follows_clicks() -> bool {
+    match Desktop::current() {
+        Desktop::Kde => kwin::focus_follows_clicks(),
+        Desktop::Other => true,
+        Desktop::Hyprland | Desktop::Niri | Desktop::Sway => false,
+    }
 }
 
 /// The cursor and the output it is on.

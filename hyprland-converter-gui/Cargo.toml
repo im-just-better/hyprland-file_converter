@@ -1,6 +1,6 @@
 [package]
 name = "hyprland_converter_gui"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A radial file converter for Wayland desktops"
@@ -13,7 +13,7 @@ categories = ["multimedia", "graphics", "command-line-utilities"]
 egui = "0.24"
 egui-winit = { version = "0.24", default-features = false, features = ["clipboard", "wayland", "x11"] }
 winit = { version = "0.28", default-features = false, features = ["wayland", "wayland-dlopen", "x11"] }
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["xinput"] }
 # The version winit uses, to draw into its Wayland window.
 wayland-client-winit = { package = "wayland-client", version = "0.29", default-features = false, features = ["use_system_lib"] }
 anyhow = "1.0"

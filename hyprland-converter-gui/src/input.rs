@@ -3,8 +3,10 @@
 //! * The daemon watches the keyboards for the Alt gestures, because no Wayland
 //!   desktop except Hyprland can bind "hold Alt" or "double-tap Alt". Reading
 //!   them needs membership of the `input` group. Keys other than Alt are only
-//!   used to cancel a gesture; nothing is stored or forwarded.
+//!   used to cancel a gesture; nothing is stored or forwarded. On KDE Plasma
+//!   the keys come through XWayland when no keyboard can be read (`xkeys`).
 //! * On KDE Plasma Ctrl+C is typed through `/dev/uinput`.
+//! * A wheel watches the mouse buttons, to close when the click is outside it.
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventSummary, InputEvent, KeyCode, KeyEvent};
@@ -14,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::{desktop, kwin, xkeys};
 
 const HOLD: Duration = Duration::from_millis(450);
 const DOUBLE_TAP: Duration = Duration::from_millis(450);
@@ -65,13 +69,32 @@ impl AltTracker {
 }
 
 /// `(is Alt, is pressed)` for one key change.
-type KeyChange = (bool, bool);
+pub type KeyChange = (bool, bool);
+
+/// How the daemon sees the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// A keyboard can be read in `/dev/input`.
+    Keyboard,
+    /// KWin passes the keys to XWayland, where they are read.
+    XWayland,
+    /// There is no way to see the keys.
+    None,
+}
+
+/// How long to wait for KWin to say whether it passes keys on: it may still be
+/// starting when the daemon is.
+const KWIN_ANSWER_TRIES: u32 = 10;
 
 /// Calls `on_gesture` for every Alt gesture, on background threads that run
-/// forever. Returns an explanation when no keyboard can be read at the start.
-/// With inotify the threads run anyway, and pick up a keyboard that is plugged
-/// in, or becomes readable, later.
-pub fn watch_gestures(on_gesture: impl Fn(Gesture) + Send + 'static) -> Result<(), String> {
+/// forever, and `on_access` once with what can be seen: at once when a keyboard
+/// can be read or on a desktop without XWayland keys, otherwise from a thread
+/// once KWin has answered. With inotify the threads run anyway, and pick up a
+/// keyboard that is plugged in, or becomes readable, later.
+pub fn watch_gestures(
+    on_gesture: impl Fn(Gesture) + Send + 'static,
+    on_access: impl Fn(Access) + Send + 'static,
+) {
     let (sender, keys) = mpsc::channel();
     let watched = Arc::new(Mutex::new(HashSet::new()));
 
@@ -90,17 +113,28 @@ pub fn watch_gestures(on_gesture: impl Fn(Gesture) + Send + 'static) -> Result<(
         .flatten()
         .filter(|entry| watch_keyboard(&entry.path(), &sender, &watched))
         .count();
-    let missing = (readable == 0).then(|| {
-        format!(
-            "no readable keyboard in {DEVICE_DIR}; add your user to the \"input\" group \
-             to use the Alt gestures, or bind keys to --trigger and --links"
-        )
-    });
-    // Nothing would ever find one.
-    if hotplug.is_none()
-        && let Some(message) = missing
-    {
-        return Err(message);
+
+    // Connecting would start XWayland on demand on other desktops.
+    let through_x = desktop::is_kde();
+    if through_x {
+        let (sender, watched) = (sender.clone(), watched.clone());
+        xkeys::watch(move |change| {
+            // A keyboard that is read directly gives every key already.
+            if watched.lock().is_ok_and(|known| known.is_empty()) {
+                let _ = sender.send(change);
+            }
+        });
+    }
+    if readable > 0 {
+        on_access(Access::Keyboard);
+    } else if through_x {
+        std::thread::spawn(move || on_access(xwayland_access()));
+    } else {
+        on_access(Access::None);
+    }
+    // Nothing would ever send a key.
+    if hotplug.is_none() && !through_x {
+        return;
     }
 
     if let Some(inotify) = hotplug {
@@ -135,7 +169,21 @@ pub fn watch_gestures(on_gesture: impl Fn(Gesture) + Send + 'static) -> Result<(
             }
         }
     });
-    missing.map_or(Ok(()), Err)
+}
+
+/// Whether the keys come through XWayland: asks KWin, a few times.
+fn xwayland_access() -> Access {
+    for attempt in 0..KWIN_ANSWER_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        match kwin::forwards_keys() {
+            Some(true) => return Access::XWayland,
+            Some(false) => return Access::None,
+            None => {}
+        }
+    }
+    Access::None
 }
 
 /// Starts a reader thread for a keyboard. Returns false for other devices, for
@@ -232,7 +280,9 @@ fn try_send_copy(allowed: &dyn Fn() -> bool) -> std::io::Result<bool> {
 
     // All keyboards share one modifier state here: while Alt is still held the
     // application would see Ctrl+Alt+C.
-    wait_for_alt_release(Duration::from_secs(5));
+    if !wait_for_alt_release(Duration::from_secs(5)) {
+        return Ok(false);
+    }
     // The wait is long enough to switch windows with Alt+Tab.
     if !allowed() {
         return Ok(false);
@@ -247,23 +297,82 @@ fn try_send_copy(allowed: &dyn Fn() -> bool) -> std::io::Result<bool> {
     Ok(true)
 }
 
-fn wait_for_alt_release(timeout: Duration) {
+/// Waits until Alt is up. False when nothing can tell, which is no reason to
+/// type: with Alt down the application would see Ctrl+Alt+C.
+fn wait_for_alt_release(timeout: Duration) -> bool {
     let keyboards: Vec<Device> = std::fs::read_dir(DEVICE_DIR)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| open_keyboard(&entry.path()))
         .collect();
-    let start = Instant::now();
-    while start.elapsed() < timeout
-        && keyboards.iter().any(|keyboard| {
-            keyboard
-                .get_key_state()
-                .is_ok_and(|keys| keys.contains(KeyCode::KEY_LEFTALT))
-        })
-    {
-        std::thread::sleep(Duration::from_millis(15));
+    let pause = Duration::from_millis(15);
+    if !keyboards.is_empty() {
+        let held = || {
+            Some(keyboards.iter().any(|keyboard| {
+                keyboard
+                    .get_key_state()
+                    .is_ok_and(|keys| keys.contains(KeyCode::KEY_LEFTALT))
+            }))
+        };
+        return wait_while(held, timeout, pause);
     }
+    // uinput may be writable while no keyboard can be read.
+    desktop::is_kde() && wait_while(xkeys::alt_held, timeout, pause)
+}
+
+/// Polls `held` until it says no, or the time is up. False when it cannot say.
+fn wait_while(mut held: impl FnMut() -> Option<bool>, timeout: Duration, pause: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        match held() {
+            None => return false,
+            Some(false) => return true,
+            Some(true) if start.elapsed() >= timeout => return true,
+            Some(true) => std::thread::sleep(pause),
+        }
+    }
+}
+
+/// Calls `on_click` for every press of a mouse button on the mice that can be
+/// read, on threads that run for good. Nothing happens without access.
+pub fn watch_clicks(on_click: impl Fn() + Send + Sync + 'static) {
+    let on_click = Arc::new(on_click);
+    for entry in std::fs::read_dir(DEVICE_DIR)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Some(mut device) = open_mouse(&entry.path()) else {
+            continue;
+        };
+        let on_click = on_click.clone();
+        std::thread::spawn(move || {
+            while let Ok(events) = device.fetch_events() {
+                for event in events {
+                    if let EventSummary::Key(_, key, value) = event.destructure()
+                        && is_click(key, value)
+                    {
+                        on_click();
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn open_mouse(path: &Path) -> Option<Device> {
+    path.file_name()?.to_str()?.strip_prefix("event")?;
+    let device = Device::open(path).ok()?;
+    device
+        .supported_keys()
+        .is_some_and(|keys| keys.contains(KeyCode::BTN_LEFT))
+        .then_some(device)
+}
+
+/// A button going down. Value 2 would be auto-repeat.
+fn is_click(key: KeyCode, value: i32) -> bool {
+    value == 1 && [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE].contains(&key)
 }
 
 #[cfg(test)]
@@ -339,6 +448,87 @@ mod tests {
             ])
             .is_empty()
         );
+    }
+
+    /// Feeds `(milliseconds, X keycode, pressed, repeat)` as XWayland gives them.
+    fn gestures_from_x(events: &[(u64, u32, bool, bool)]) -> Vec<Gesture> {
+        let changes: Vec<_> = events
+            .iter()
+            .filter_map(|&(at, code, pressed, repeat)| {
+                let (alt, pressed) = xkeys::key_change(code, pressed, repeat)?;
+                Some((at, alt, pressed))
+            })
+            .collect();
+        gestures(&changes)
+    }
+
+    #[test]
+    fn keys_from_xwayland_make_the_same_gestures() {
+        const ALT_KEY: u32 = 64;
+        const TAB_KEY: u32 = 23;
+        // The repeats of a held key must not start the hold again.
+        assert_eq!(
+            gestures_from_x(&[
+                (0, ALT_KEY, true, false),
+                (300, ALT_KEY, true, true),
+                (500, ALT_KEY, true, true),
+                (700, ALT_KEY, false, false)
+            ]),
+            [Gesture::Hold]
+        );
+        assert_eq!(
+            gestures_from_x(&[
+                (0, ALT_KEY, true, false),
+                (80, ALT_KEY, false, false),
+                (200, ALT_KEY, true, false),
+                (280, ALT_KEY, false, false)
+            ]),
+            [Gesture::DoubleTap]
+        );
+        // Alt+Tab: the other key reaches us while Alt is down, and cancels.
+        assert!(
+            gestures_from_x(&[
+                (0, ALT_KEY, true, false),
+                (100, TAB_KEY, true, false),
+                (150, TAB_KEY, false, false),
+                (900, ALT_KEY, false, false)
+            ])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn waits_for_alt_to_go_up_unless_nothing_can_tell() {
+        let none = Duration::ZERO;
+        let mut answers = [Some(true), Some(true), Some(false)].into_iter();
+        assert!(wait_while(
+            || answers.next().unwrap(),
+            Duration::from_secs(60),
+            none
+        ));
+        assert_eq!(answers.next(), None);
+        // Nobody can say whether Alt is down: Ctrl+C is not typed.
+        assert!(!wait_while(|| None, Duration::from_secs(60), none));
+        // It went on for too long: type anyway, as before.
+        assert!(wait_while(|| Some(true), none, none));
+        // The keyboard stopped answering in the middle.
+        let mut answers = [Some(true), None].into_iter();
+        assert!(!wait_while(
+            || answers.next().unwrap(),
+            Duration::from_secs(60),
+            none
+        ));
+    }
+
+    #[test]
+    fn a_click_is_a_button_going_down() {
+        assert!(is_click(KeyCode::BTN_LEFT, 1));
+        assert!(is_click(KeyCode::BTN_RIGHT, 1));
+        assert!(is_click(KeyCode::BTN_MIDDLE, 1));
+        assert!(!is_click(KeyCode::BTN_LEFT, 0));
+        assert!(!is_click(KeyCode::BTN_LEFT, 2));
+        assert!(!is_click(KeyCode::KEY_A, 1));
+        assert!(!is_click(KeyCode::BTN_TOUCH, 1));
     }
 
     /// Creates a real keyboard and grabs it, so the running desktop never sees

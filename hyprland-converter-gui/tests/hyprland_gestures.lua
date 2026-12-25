@@ -29,7 +29,8 @@ end
 
 local SNIPPET = read_snippet()
 
--- opts: key_event (default true), drop_alt_release_bind, alt_code
+-- opts: key_event (default true), drop_alt_release_bind, alt_code, windows (what
+-- hl.get_windows finds, whatever the filter), get_windows (false: not there)
 local function new_env(opts)
     opts = opts or {}
     local alt_code = opts.alt_code or ALT
@@ -53,6 +54,16 @@ local function new_env(opts)
         end
         env.timers[#env.timers + 1] = t
         return t
+    end
+    env.windows = opts.windows or {}
+    if opts.get_windows ~= false then
+        -- Like Hyprland's, it may match more than asked for: no filter here.
+        hl.get_windows = function()
+            if opts.get_windows_fails then
+                error("no windows today")
+            end
+            return env.windows
+        end
     end
     if opts.key_event ~= false then
         hl.is_key_down = function(code)
@@ -369,6 +380,68 @@ case("0.55 fallback: hold and double tap work, no key event is registered", func
     e.advance(100)
     e.tap()
     eq(e.count("--links"), 1, "links")
+end)
+
+local WHEEL = "hyprland-converter-wheel"
+
+local function kills(e)
+    local out = {}
+    for _, c in ipairs(e.execs) do
+        if c:find("^kill ") then
+            out[#out + 1] = c
+        end
+    end
+    return out
+end
+
+case("a click with wheels open sends SIGURG to each wheel, and only to wheels", function()
+    local e = new_default({
+        windows = {
+            { class = WHEEL, pid = 111 },
+            { class = "kitty", pid = 333 },
+            { class = WHEEL, pid = 222 },
+            { class = WHEEL, pid = 0 },
+            { class = WHEEL },
+        },
+    })
+    e.button_press("mouse:272")
+    local sent = kills(e)
+    eq(#sent, 2, "kills for one click")
+    eq(sent[1], "kill -URG 111", "first")
+    eq(sent[2], "kill -URG 222", "second")
+    e.button_release("mouse:272")
+    eq(#kills(e), 2, "a release sends nothing")
+    for _, button in ipairs({ "mouse:273", "mouse:274" }) do
+        e.button_press(button)
+        e.button_release(button)
+    end
+    eq(#kills(e), 6, "every button counts")
+end)
+
+case("a click with no wheel open starts nothing", function()
+    local e = new_default({ windows = { { class = "kitty", pid = 333 } } })
+    e.button_press("mouse:272")
+    e.button_press("mouse:273")
+    eq(#e.execs, 0, "execs")
+    local none = new_default()
+    none.button_press("mouse:272")
+    eq(#none.execs, 0, "execs without windows")
+end)
+
+case("a click survives a Hyprland without hl.get_windows or with a failing one", function()
+    local e = new_default({ get_windows = false })
+    e.button_press("mouse:272")
+    eq(#e.execs, 0, "execs")
+    local failing = new_default({ windows = { { class = WHEEL, pid = 1 } }, get_windows_fails = true })
+    failing.button_press("mouse:272")
+    eq(#failing.execs, 0, "execs")
+    -- and the gesture is still cancelled by the click
+    failing.press(ALT)
+    failing.advance(100)
+    failing.button_press("mouse:273")
+    failing.advance(1000)
+    failing.release(ALT)
+    eq(#failing.execs, 0, "no gesture")
 end)
 
 local failed = 0

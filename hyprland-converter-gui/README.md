@@ -14,8 +14,8 @@ system tray, and its only UI is the radial wheel.
 - Opening the app (the AppImage, the wrapper or the launcher) with no arguments
   starts a lightweight background daemon and adds a **system tray icon**. No
   window appears.
-- **Hold Alt** while a file is selected in any graphical file manager to
-  open the radial **format wheel** for that file.
+- **Hold Alt** while a file is selected in any graphical file manager, or after
+  copying a file anywhere, to open the radial **format wheel** for that file.
 - **Double-tap Alt** anywhere to open the **YouTube link wheel**.
 - The tray menu can also open the link wheel, pick a file to convert, or quit.
 
@@ -54,7 +54,7 @@ system tray, and its only UI is the radial wheel.
 |---|---|---|
 | Hyprland | read automatically | at the cursor |
 | Sway | read automatically | at the cursor |
-| KDE Plasma | read automatically, needs `/dev/uinput` access | at the cursor |
+| KDE Plasma | read automatically, needs `/dev/uinput` access (the tray sets it up) | at the cursor |
 | niri | read automatically | at the cursor |
 | labwc, Wayfire, river and other wlroots-style compositors | read automatically | at the cursor, needs XWayland |
 | GNOME, COSMIC, others | copy the file with **Ctrl+C** first, then hold Alt | where the compositor puts it |
@@ -96,8 +96,10 @@ desktop and troubleshooting. In short:
 - **Esc** during a conversion cancels it and removes the unfinished file.
 - Double-tap **Alt**, paste a link (a copied one is filled in), click **MP3**,
   **MP4** or **MP4 720p**. Or drop a file on that wheel.
-- If no supported file is selected, or the focused window is not a file manager,
-  nothing happens: a stray Alt press never opens a window.
+- In a window that is not a file manager, the wheel opens for the file you
+  copied last. If no supported file is selected or copied, nothing happens: a stray Alt
+  press never opens a window.
+- A click outside the wheel closes it, as **Esc** does, but not while a job runs.
 
 <p align="center">
   <img src="assets/wheel-gif.png" alt="Choosing the GIF length" width="320">
@@ -137,10 +139,11 @@ starts the daemon, which adds the tray icon. Remove everything with:
 ./install-integration.sh --uninstall
 ```
 
-Outside Hyprland's Lua config, the daemon recognises the Alt gestures itself by
-reading the keyboard, which needs membership of the `input` group. To avoid
-that, bind two keys of your choice to `hyprland-converter --trigger` and
-`hyprland-converter --links`.
+Outside Hyprland's Lua config, the daemon recognises the Alt gestures itself. On
+KDE Plasma 6.1 and newer it reads Alt through XWayland and needs no permission; elsewhere it
+reads the keyboard, and the tray menu offers **Set up the Alt gestures…** to allow that
+with one click. To avoid that, bind two keys of your choice to
+`hyprland-converter --trigger` and `hyprland-converter --links`.
 
 ## Quick start (AppImage)
 
@@ -233,8 +236,8 @@ set. Most compositors provide XWayland by default; niri needs
 - `yt-dlp` for YouTube downloads from the double-tap link wheel
 - `wl-clipboard`, only where the compositor has no data-control protocol (GNOME):
   everywhere else the clipboard is read directly
-- Membership of the `input` group for the Alt gestures (not needed on Hyprland
-  with a Lua config)
+- Access to the keyboard for the Alt gestures (not needed on Hyprland with a Lua
+  config, nor on Plasma 6.1 and newer; the tray menu sets it up elsewhere)
 - A StatusNotifier tray host (Waybar, etc.) for the tray icon
 - `xdg-desktop-portal` with a file chooser, or `zenity` or `kdialog`, for *Convert a
   file…* in the tray menu (most desktops have one)

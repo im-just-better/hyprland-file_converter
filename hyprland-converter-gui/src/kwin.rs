@@ -53,6 +53,85 @@ pub fn focus() -> Option<Focus> {
     })
 }
 
+/// Whether KWin hands Alt to XWayland, which is how a program without access to
+/// the keyboard sees the gestures. `None` when KWin has not said yet.
+pub fn forwards_keys() -> Option<bool> {
+    let rc = kwinrc();
+    let setting = rc
+        .as_deref()
+        .and_then(|text| ini_value(text, "Xwayland", "XwaylandEavesdrops"));
+    forwards(setting, || version(&support_information()?))
+}
+
+/// Whether a click is what gives a window the focus.
+pub fn focus_follows_clicks() -> bool {
+    let rc = kwinrc();
+    let policy = rc
+        .as_deref()
+        .and_then(|text| ini_value(text, "Windows", "FocusPolicy"));
+    policy.is_none_or(|policy| policy == "ClickToFocus")
+}
+
+fn kwinrc() -> Option<String> {
+    std::fs::read_to_string(crate::desktop::config_dir()?.join("kwinrc")).ok()
+}
+
+/// The value of a key in a group of an INI file, if it is set to something.
+fn ini_value<'a>(text: &'a str, group: &str, key: &str) -> Option<&'a str> {
+    let mut inside = false;
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            inside = name == group;
+        } else if inside
+            && let Some((name, value)) = line.split_once('=')
+            && name.trim() == key
+        {
+            return Some(value.trim()).filter(|value| !value.is_empty());
+        }
+    }
+    None
+}
+
+/// What the setting and the version of KWin say. From Plasma 6.1 an unset
+/// setting passes the keys on; `None` turns that off, anything else leaves it on.
+/// The version is only asked for when the setting does not say.
+fn forwards(setting: Option<&str>, version: impl FnOnce() -> Option<(u32, u32)>) -> Option<bool> {
+    match setting {
+        Some(value) => Some(!value.eq_ignore_ascii_case("none")),
+        None => version().map(|version| version >= (6, 1)),
+    }
+}
+
+/// Major and minor version from the line `KWin version: 6.1.0` of KWin's
+/// support information.
+fn version(information: &str) -> Option<(u32, u32)> {
+    let text = information
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("KWin version:"))?;
+    let mut numbers = text.trim().split('.').map(|part| {
+        let digits = part.chars().take_while(char::is_ascii_digit);
+        digits.collect::<String>().parse::<u32>().ok()
+    });
+    Some((numbers.next()??, numbers.next()??))
+}
+
+fn support_information() -> Option<String> {
+    let connection = Connection::session().ok()?;
+    let reply = connection
+        .call_method(
+            Some("org.kde.KWin"),
+            "/KWin",
+            Some("org.kde.KWin"),
+            "supportInformation",
+            &(),
+        )
+        .ok()?;
+    reply.body().deserialize::<String>().ok()
+}
+
 /// Moves the wheel under the cursor. False while the window does not exist yet.
 pub fn place_wheel(_size: f32) -> bool {
     run_script(PLACE_SCRIPT).is_some_and(|[status, ..]| status == "placed")
@@ -133,4 +212,60 @@ fn run_script(body: &str) -> Option<[String; 4]> {
     call("/Scripting", SCRIPTING, "unloadScript", &[&name]);
     let _ = std::fs::remove_file(file);
     reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INFORMATION: &str = "Version\n=======\nKWin version: 6.8.0\nQt Version: 6.9\n";
+
+    #[test]
+    fn reads_the_version_of_kwin() {
+        assert_eq!(version(INFORMATION), Some((6, 8)));
+        assert_eq!(version("KWin version: 5.27.11\n"), Some((5, 27)));
+        assert_eq!(version("KWin version: 6.1.0-beta2"), Some((6, 1)));
+        assert_eq!(version("Qt Version: 6.9\n"), None);
+        assert_eq!(version("KWin version: unknown"), None);
+    }
+
+    #[test]
+    fn passes_keys_on_from_plasma_6_1_unless_told_not_to() {
+        let asked = |setting, found| forwards(setting, || found);
+        assert_eq!(asked(None, Some((5, 27))), Some(false));
+        assert_eq!(asked(None, Some((6, 0))), Some(false));
+        assert_eq!(asked(None, Some((6, 1))), Some(true));
+        assert_eq!(asked(None, Some((6, 8))), Some(true));
+        // KWin did not answer: not known, ask again later.
+        assert_eq!(asked(None, None), None);
+        assert_eq!(asked(Some("None"), Some((6, 8))), Some(false));
+        assert_eq!(asked(Some("Combinations"), Some((6, 8))), Some(true));
+        assert_eq!(asked(Some("All"), None), Some(true));
+        // The setting is enough: KWin is not asked.
+        assert_eq!(forwards(Some("None"), || panic!("asked")), Some(false));
+    }
+
+    #[test]
+    fn reads_values_of_kwinrc() {
+        let rc = "[Windows]\nFocusPolicy=FocusFollowsMouse\n\n[Xwayland]\n\
+                  Scale=1\nXwaylandEavesdrops = Combinations\n[Other]\nXwaylandEavesdrops=None\n";
+        assert_eq!(
+            ini_value(rc, "Xwayland", "XwaylandEavesdrops"),
+            Some("Combinations")
+        );
+        assert_eq!(
+            ini_value(rc, "Windows", "FocusPolicy"),
+            Some("FocusFollowsMouse")
+        );
+        assert_eq!(ini_value(rc, "Windows", "Missing"), None);
+        assert_eq!(ini_value(rc, "Nowhere", "FocusPolicy"), None);
+        assert_eq!(
+            ini_value(
+                "[Xwayland]\nXwaylandEavesdrops=\n",
+                "Xwayland",
+                "XwaylandEavesdrops"
+            ),
+            None
+        );
+    }
 }
