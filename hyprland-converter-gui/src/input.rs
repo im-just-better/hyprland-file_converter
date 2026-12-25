@@ -214,13 +214,14 @@ fn read_keys(mut device: Device, sender: &Sender<KeyChange>) {
     }
 }
 
-/// Types Ctrl+C through a temporary virtual keyboard. Returns false without
-/// write access to `/dev/uinput`.
-pub fn send_copy() -> bool {
-    try_send_copy().is_ok()
+/// Types Ctrl+C through a temporary virtual keyboard, if `allowed` still says so
+/// once the keys can be typed. Returns false when nothing was typed, such as
+/// without write access to `/dev/uinput`.
+pub fn send_copy(allowed: &dyn Fn() -> bool) -> bool {
+    try_send_copy(allowed).unwrap_or(false)
 }
 
-fn try_send_copy() -> std::io::Result<()> {
+fn try_send_copy(allowed: &dyn Fn() -> bool) -> std::io::Result<bool> {
     let keys = [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_C];
     let mut keyboard = VirtualDevice::builder()?
         .name("Hyprland Converter")
@@ -232,6 +233,10 @@ fn try_send_copy() -> std::io::Result<()> {
     // All keyboards share one modifier state here: while Alt is still held the
     // application would see Ctrl+Alt+C.
     wait_for_alt_release(Duration::from_secs(5));
+    // The wait is long enough to switch windows with Alt+Tab.
+    if !allowed() {
+        return Ok(false);
+    }
 
     let [control, c] = keys;
     for (key, value) in [(control, 1), (c, 1), (c, 0), (control, 0)] {
@@ -239,7 +244,7 @@ fn try_send_copy() -> std::io::Result<()> {
         keyboard.emit(&[event])?;
         std::thread::sleep(Duration::from_millis(12));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn wait_for_alt_release(timeout: Duration) {

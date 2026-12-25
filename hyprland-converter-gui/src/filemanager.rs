@@ -141,6 +141,9 @@ fn classes_from_entry(path: &Path, text: &str) -> Vec<String> {
             }
             "Terminal" if value == "true" => return Vec::new(),
             "StartupWMClass" => startup_class = Some(value.to_lowercase()),
+            // `kitty --class yazi -e yazi`: the window is a terminal, whatever
+            // class it was given.
+            "Exec" if opens_a_terminal(value) => return Vec::new(),
             "Exec" => executable = executable_name(value),
             _ => {}
         }
@@ -159,23 +162,39 @@ fn classes_from_entry(path: &Path, text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The program name in an `Exec` line. Launchers that merely wrap another
-/// program are ignored, as are terminals that host a console file manager.
-fn executable_name(exec: &str) -> Option<String> {
-    const WRAPPERS: &[&str] = &[
+/// Whether any word of an `Exec` line starts a terminal.
+fn opens_a_terminal(exec: &str) -> bool {
+    const TERMINALS: &[&str] = &[
         "alacritty",
-        "bash",
-        "env",
-        "flatpak",
         "foot",
+        "footclient",
         "ghostty",
+        "gnome-terminal",
+        "kgx",
         "kitty",
         "konsole",
-        "sh",
-        "snap",
+        "ptyxis",
+        "rio",
+        "st",
+        "terminator",
+        "tilix",
+        "urxvt",
         "wezterm",
+        "xdg-terminal-exec",
+        "xfce4-terminal",
         "xterm",
     ];
+    exec.split_whitespace().any(|word| {
+        Path::new(word.trim_matches(['"', '\'']))
+            .file_name()
+            .is_some_and(|name| TERMINALS.iter().any(|terminal| name == *terminal))
+    })
+}
+
+/// The program name in an `Exec` line. Launchers that merely wrap another
+/// program are ignored.
+fn executable_name(exec: &str) -> Option<String> {
+    const WRAPPERS: &[&str] = &["bash", "env", "flatpak", "sh", "snap"];
     let program = exec.split_whitespace().next()?.trim_matches('"');
     let name = Path::new(program)
         .file_name()?
@@ -233,6 +252,15 @@ mod tests {
         ] {
             assert!(classes_from_entry(path, entry).is_empty(), "{entry}");
         }
-        assert_eq!(executable_name("kitty -e yazi"), None);
+        for exec in [
+            "kitty --class yazi -e yazi",
+            "urxvt -e mc",
+            "env A=1 /usr/bin/foot lf",
+        ] {
+            let entry = format!(
+                "[Desktop Entry]\nExec={exec}\nStartupWMClass=yazi\nCategories=FileManager;\n"
+            );
+            assert!(classes_from_entry(path, &entry).is_empty(), "{exec}");
+        }
     }
 }

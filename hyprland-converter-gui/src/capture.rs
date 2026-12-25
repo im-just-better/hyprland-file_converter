@@ -30,12 +30,15 @@ pub fn selected_file() -> Option<PathBuf> {
         Focus::Unknown => return file_from_clipboard(),
         Focus::Window { .. } | Focus::Nothing => return None,
     };
+    let still_there =
+        || matches!(desktop::focus(), Focus::Window { classes, .. } if is_file_manager(&classes));
 
     let timeout = Duration::from_millis(1400);
     if let Some(mut clipboard) = clipboard {
         let saved = clipboard.save();
-        if !desktop::send_copy() {
-            return file_from_clipboard();
+        if !desktop::send_copy(still_there) {
+            // A window of another kind has the focus by now: open nothing.
+            return still_there().then(file_from_clipboard).flatten();
         }
         let (file, changed) = wait_for_copy(&mut clipboard, timeout);
         // Without a change nothing was overwritten. A failure here must not
@@ -52,8 +55,11 @@ pub fn selected_file() -> Option<PathBuf> {
     // Remember the clipboard: if Ctrl+C did not copy anything (no selection),
     // the old contents must not be converted.
     let before = clipboard_files();
-    if !desktop::send_copy() {
-        return before.as_deref().and_then(parse_file_list);
+    if !desktop::send_copy(still_there) {
+        return before
+            .as_deref()
+            .filter(|_| still_there())
+            .and_then(parse_file_list);
     }
     wait_for_selection(&title, before.as_deref(), timeout)
 }

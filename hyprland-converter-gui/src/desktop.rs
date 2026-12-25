@@ -81,11 +81,14 @@ pub fn focus() -> Focus {
     focus.unwrap_or_else(wayland::focus)
 }
 
-/// Types Ctrl+C into the focused window. Only call this for file managers.
-pub fn send_copy() -> bool {
-    (Desktop::current() == Desktop::Hyprland && hyprland_copy())
-        || wayland::send_copy()
-        || input::send_copy()
+/// Types Ctrl+C into the focused window. `allowed` says whether that is a file
+/// manager; it is asked again right before typing, because the focus may have
+/// moved since it was looked at.
+pub fn send_copy(allowed: impl Fn() -> bool) -> bool {
+    allowed()
+        && ((Desktop::current() == Desktop::Hyprland && hyprland_copy())
+            || wayland::send_copy()
+            || input::send_copy(&allowed))
 }
 
 /// True when the Alt gestures are already handled by the compositor binds that
