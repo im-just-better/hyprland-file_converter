@@ -14,6 +14,7 @@ mod daemon;
 mod desktop;
 mod filemanager;
 mod gif;
+mod gpu;
 mod graphics;
 mod input;
 mod job;
@@ -34,6 +35,8 @@ mod upscale;
 mod upscale_cpu;
 mod upscale_image;
 mod upscale_video;
+#[allow(dead_code)] // The program uses it from the next step on.
+mod vulkan;
 mod wayland;
 mod wheel;
 mod window;

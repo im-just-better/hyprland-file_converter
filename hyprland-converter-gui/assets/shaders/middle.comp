@@ -1,0 +1,81 @@
+#version 460
+// 3x3 convolution 64 -> 64 and PReLU in one pass on matrix cores. One subgroup makes
+// 16 pixels x ROWS rows; the sums are 16-bit floats.
+//
+// Layer buffers: see common.glsl. Weights: [tap][input block][output block], each
+// 16 x 16, rows = inputs. Rest: 64 bias, 64 slopes.
+//
+// The order of the loops and of the loads is what the compiler fits in registers:
+// change it and it spills, and the pass takes three times as long.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#pragma use_vulkan_memory_model
+#include "common.glsl"
+
+#ifndef ROWS
+#define ROWS 8
+#endif
+
+#define PIXEL 16
+#define LINE (p.stride * 16)
+#define CHANNEL(c) (uint(c) / 16 * p.plane * 16 + uint(c) % 16)
+
+const uint S = gl_ScopeSubgroup;
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer In { float16_t src[]; };
+layout(binding = 1) writeonly buffer Out { float16_t dst[]; };
+layout(binding = 2) readonly buffer Weights { float16_t weights[]; };
+layout(binding = 3) readonly buffer Rest { float16_t rest[]; };
+
+#define A coopmat<float16_t, S, 16, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, S, 16, 16, gl_MatrixUseB>
+#define H coopmat<float16_t, S, 16, 16, gl_MatrixUseAccumulator>
+#define RM gl_CooperativeMatrixLayoutRowMajor
+
+H sum[ROWS][4];
+
+void main() {
+    const uint left = gl_WorkGroupID.x * 16;
+    const uint top = gl_WorkGroupID.y * ROWS;
+    const uint base = top * LINE + left * PIXEL;
+    [[unroll]] for (uint o = 0; o < 4; o++) {
+        H bias;
+        coopMatLoad(bias, rest, o * 16, 0, RM);
+        [[unroll]] for (uint r = 0; r < ROWS; r++)
+            sum[r][o] = bias;
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        [[unroll]] for (uint dx = 0; dx < 3; dx++) {
+            A a[ROWS + 2];
+            [[unroll]] for (uint s = 0; s < ROWS + 2; s++)
+                coopMatLoad(a[s], src, base + s * LINE + dx * PIXEL + CHANNEL(i * 16), PIXEL, RM);
+            [[unroll]] for (uint dy = 0; dy < 3; dy++) {
+                [[unroll]] for (uint o = 0; o < 4; o++) {
+                    B b;
+                    coopMatLoad(b, weights, ((dy * 3 + dx) * 4 + i) * 1024 + o * 256, 16, RM);
+                    [[unroll]] for (uint r = 0; r < ROWS; r++)
+                        sum[r][o] = coopMatMulAdd(a[r + dy], b, sum[r][o]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint o = 0; o < 4; o++) {
+        H slope;
+        coopMatLoad(slope, rest, 64 + o * 16, 0, RM);
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            H v = sum[r][o];
+            // PReLU: pos + (v - pos) * slope. Only one matrix is taken apart, as the
+            // specification does not say that element e of two matrices is the same
+            // place; the arithmetic between them is component-wise.
+            H pos = v;
+            [[unroll]] for (uint e = 0; e < pos.length(); e++)
+                pos[e] = max(pos[e], 0.0hf);
+            v = pos + (v - pos) * slope;
+            coopMatStore(v, dst, base + (r + 1) * LINE + PIXEL + CHANNEL(o * 16), PIXEL, RM);
+        }
+    }
+}

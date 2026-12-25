@@ -1,0 +1,61 @@
+#version 460
+// c34 (64 -> 12 or 48, 3x3) on matrix cores. Writes 16-bit floats, BLOCKS * 16 per
+// pixel (the 2x network wastes four of them), a row of r after the other, p.w
+// pixels each. One subgroup makes 16 x ROWS pixels.
+//
+// Weights: [tap][input block][output block], each 16 x 16, rows = inputs. Rest: the
+// bias, padded to 16 * BLOCKS.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#pragma use_vulkan_memory_model
+#include "common.glsl"
+#define ROWS 4
+#ifndef BLOCKS
+#define BLOCKS 1
+#endif
+const uint S = gl_ScopeSubgroup;
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer In { float16_t src[]; };
+layout(binding = 1) writeonly buffer Out { float16_t dst[]; };
+layout(binding = 2) readonly buffer Weights { float16_t weights[]; };
+layout(binding = 3) readonly buffer Rest { float16_t rest[]; };
+coopmat<float, S, 16, 16, gl_MatrixUseAccumulator> sum[ROWS][BLOCKS];
+
+void main() {
+    const uint left = gl_WorkGroupID.x * 16;
+    const uint top = gl_WorkGroupID.y * ROWS;
+    [[unroll]] for (uint o = 0; o < BLOCKS; o++) {
+        coopmat<float16_t, S, 16, 16, gl_MatrixUseAccumulator> bias;
+        coopMatLoad(bias, rest, o * 16, 0, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint r = 0; r < ROWS; r++)
+            sum[r][o] = coopmat<float, S, 16, 16, gl_MatrixUseAccumulator>(bias);
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        [[unroll]] for (uint tap = 0; tap < 9; tap++) {
+            coopmat<float16_t, S, 16, 16, gl_MatrixUseA> a[ROWS];
+            [[unroll]] for (uint r = 0; r < ROWS; r++)
+                // (left + dx - 1, top + r + dy - 1): the unsigned numbers wrap around, and
+                // the ring's +1 in LAYER wraps them back.
+                coopMatLoad(a[r], src, LAYER(i * 16, left + tap % 3 - 1, top + r + tap / 3 - 1), 16,
+                            gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint o = 0; o < BLOCKS; o++) {
+                coopmat<float16_t, S, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(b, weights, ((tap * 4 + i) * BLOCKS + o) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint r = 0; r < ROWS; r++)
+                    sum[r][o] = coopMatMulAdd(a[r], b, sum[r][o]);
+            }
+        }
+    }
+    [[unroll]] for (uint o = 0; o < BLOCKS; o++) {
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            coopmat<float16_t, S, 16, 16, gl_MatrixUseAccumulator> v =
+                coopmat<float16_t, S, 16, 16, gl_MatrixUseAccumulator>(sum[r][o]);
+            coopMatStore(v, dst, ((top + r) * p.w + left) * 16 * BLOCKS + o * 16, 16 * BLOCKS,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

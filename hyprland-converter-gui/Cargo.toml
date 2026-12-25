@@ -34,6 +34,8 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 webp = { version = "0.3", default-features = false }
 libloading = "0.8"
+# Our own Vulkan engine for the upscaling network (`vulkan`).
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 
 # The kernel of the processor (`upscale_cpu`) is 30 times slower without any
 # optimisation, which made the tests take minutes.

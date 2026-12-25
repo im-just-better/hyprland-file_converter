@@ -840,6 +840,7 @@ mod tests {
             driver_version: 0,
             half: false,
             matrix: false,
+            engine: false,
         }
     }
 

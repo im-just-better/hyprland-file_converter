@@ -1,0 +1,97 @@
+#version 460
+// Blur, enlarge, add, round and pack: the finished samples of the tile, from the
+// source (the base), the residual `r` and the error `e`.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "sample.glsl"
+#ifndef SCALE
+#define SCALE 2
+#endif
+#if SCALE == 2
+#define RN 16u
+#else
+#define RN 48u
+#endif
+#define T 16
+layout(local_size_x = T, local_size_y = T) in;
+layout(binding = 1) readonly buffer Residual { float16_t r[]; };
+// Gray: one sample at a time.
+#if BITS == 8
+layout(binding = 3) writeonly buffer Out { uint8_t out_[]; };
+#else
+layout(binding = 3) writeonly buffer Out { uint16_t out_[]; };
+#endif
+// Color: the SCALE pixels of a row that one invocation makes are stored at once
+// (a store of one byte at a time is 3 times slower): 2x 8-bit: 6 bytes, 2x
+// 16-bit: 12, 4x 8-bit: 12, 4x 16-bit: 24.
+#if SCALE == 2 && BITS == 8
+layout(binding = 3, scalar) writeonly buffer Wide { u16vec3 wide[]; };
+#else
+layout(binding = 3, scalar) writeonly buffer Wide { uvec3 wide[]; };
+#endif
+#include "blur.glsl"
+
+// As `Sample::from_unit`: rounds, clamps, and turns what is not a number into 0.
+uint quantize(float v) {
+    float m = float((1u << BITS) - 1u);
+    v = v * m + 0.5;
+    return v > 0.0 ? uint(min(v, m)) : 0u;
+}
+
+void main() {
+    int bx0 = int(p.left + gl_WorkGroupID.x * T), by0 = int(p.top + gl_WorkGroupID.y * T);
+    blur(bx0, by0);
+    uvec2 l = gl_LocalInvocationID.xy;
+    uvec2 t = gl_GlobalInvocationID.xy;      // pixel of the tile
+    if (t.x >= p.tw || t.y >= p.th) return;
+    int bx = int(p.left + t.x), by = int(p.top + t.y);
+    vec3 base = vec3(source_pixel(bx, by)) * UNIT;
+    uint rat = (uint(by) * p.w + uint(bx)) * RN;
+    uint ow = p.tw * SCALE;
+    if (p.channels == 3u) {
+        [[unroll]] for (uint i = 0; i < SCALE; i++) {
+            uvec3 q[SCALE];
+            [[unroll]] for (uint j = 0; j < SCALE; j++) {
+                uint k = i * SCALE + j;
+                vec3 up = vec3(float(r[rat + k]), float(r[rat + SCALE * SCALE + k]),
+                               float(r[rat + 2 * SCALE * SCALE + k]));
+                vec3 v = up + base + bias_at(l.x, l.y, j, i);
+                q[j] = uvec3(quantize(v.r), quantize(v.g), quantize(v.b));
+            }
+            uint at = (t.y * SCALE + i) * p.tw + t.x;
+#if SCALE == 2 && BITS == 8
+            wide[at] = u16vec3(q[0].r | (q[0].g << 8), q[0].b | (q[1].r << 8), q[1].g | (q[1].b << 8));
+#elif SCALE == 2
+            wide[at] = uvec3(q[0].r | (q[0].g << 16), q[0].b | (q[1].r << 16), q[1].g | (q[1].b << 16));
+#elif BITS == 8
+            wide[at] = uvec3(q[0].r | (q[0].g << 8) | (q[0].b << 16) | (q[1].r << 24),
+                             q[1].g | (q[1].b << 8) | (q[2].r << 16) | (q[2].g << 24),
+                             q[2].b | (q[3].r << 8) | (q[3].g << 16) | (q[3].b << 24));
+#else
+            wide[at * 2u] = uvec3(q[0].r | (q[0].g << 16), q[0].b | (q[1].r << 16), q[1].g | (q[1].b << 16));
+            wide[at * 2u + 1u] = uvec3(q[2].r | (q[2].g << 16), q[2].b | (q[3].r << 16), q[3].g | (q[3].b << 16));
+#endif
+        }
+        return;
+    }
+    [[unroll]] for (uint i = 0; i < SCALE; i++)
+        [[unroll]] for (uint j = 0; j < SCALE; j++) {
+            uint k = i * SCALE + j;
+            vec3 up = vec3(float(r[rat + k]), float(r[rat + SCALE * SCALE + k]),
+                           float(r[rat + 2 * SCALE * SCALE + k]));
+            vec3 v = up + base + bias_at(l.x, l.y, j, i);
+            uint at = (t.y * SCALE + i) * ow + t.x * SCALE + j;
+#if BITS == 8
+            out_[at] = uint8_t(quantize((v.r + v.g + v.b) * (1.0 / 3.0)));
+#else
+            out_[at] = uint16_t(quantize((v.r + v.g + v.b) * (1.0 / 3.0)));
+#endif
+        }
+}

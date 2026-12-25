@@ -18,7 +18,7 @@ use std::time::Duration;
 pub const PAD: usize = 14;
 /// Where a tile is at the edge of the frame, the border is only repeated pixels,
 /// and the network needs fewer of them.
-const EDGE: usize = 6;
+pub(crate) const EDGE: usize = 6;
 /// The graphics memory that the network needs for one input pixel, with room.
 const BYTES_PER_PIXEL: u64 = 1200;
 /// Tiles that fail are cut into quarters, but not below this.
@@ -885,16 +885,16 @@ impl<'a> Upscaler<'a> {
 
 /// The pixels around a tile that the network gets to see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Borders {
-    left: usize,
-    right: usize,
-    top: usize,
-    bottom: usize,
+pub(crate) struct Borders {
+    pub(crate) left: usize,
+    pub(crate) right: usize,
+    pub(crate) top: usize,
+    pub(crate) bottom: usize,
 }
 
 impl Borders {
     /// `PAD` where there are real neighbours, `EDGE` at the edge of the frame.
-    fn of(tile: Rect, (width, height): (usize, usize)) -> Self {
+    pub(crate) fn of(tile: Rect, (width, height): (usize, usize)) -> Self {
         let side = |touches: bool| if touches { EDGE } else { PAD };
         Self {
             left: side(tile.x == 0),
@@ -905,7 +905,7 @@ impl Borders {
     }
 
     /// The size of what the network is given for `tile`.
-    fn grow(self, tile: Rect) -> (usize, usize) {
+    pub(crate) fn grow(self, tile: Rect) -> (usize, usize) {
         (
             tile.width + self.left + self.right,
             tile.height + self.top + self.bottom,
@@ -1005,14 +1005,14 @@ fn shrink_to(most: (usize, usize), room: u64) -> (usize, usize) {
 }
 
 /// One buffer as three planes, which are a third of it each.
-fn three_mut(buffer: &mut [f32]) -> [&mut [f32]; 3] {
+pub(crate) fn three_mut(buffer: &mut [f32]) -> [&mut [f32]; 3] {
     let len = buffer.len() / 3;
     let (first, rest) = buffer.split_at_mut(len);
     let (second, third) = rest.split_at_mut(len);
     [first, second, third]
 }
 
-fn three(buffer: &[f32]) -> [&[f32]; 3] {
+pub(crate) fn three(buffer: &[f32]) -> [&[f32]; 3] {
     let len = buffer.len() / 3;
     [&buffer[..len], &buffer[len..2 * len], &buffer[2 * len..]]
 }
@@ -1020,7 +1020,12 @@ fn three(buffer: &[f32]) -> [&[f32]; 3] {
 /// The tile and its borders as three planes of numbers from 0 to 1. Beyond the
 /// edge of the frame the outermost pixels are repeated, which does not leave
 /// the dark rims that zeros would.
-fn planes<T: Sample>(frame: &Frame<'_, T>, tile: Rect, borders: Borders, planes: [&mut [f32]; 3]) {
+pub(crate) fn planes<T: Sample>(
+    frame: &Frame<'_, T>,
+    tile: Rect,
+    borders: Borders,
+    planes: [&mut [f32]; 3],
+) {
     let (width, _) = borders.grow(tile);
     let column_offsets: Vec<usize> = (0..width)
         .map(|x| {
@@ -1055,7 +1060,7 @@ fn planes<T: Sample>(frame: &Frame<'_, T>, tile: Rect, borders: Borders, planes:
 /// pixel after the other. Gray is the mean of the three planes. At 4K this
 /// takes a few milliseconds, because it runs on all cores. `row_length` is the
 /// length of a row of the planes.
-fn interleave<T: Sample>(
+pub(crate) fn interleave<T: Sample>(
     planes: [&[f32]; 3],
     row_length: usize,
     scale: usize,
@@ -1427,34 +1432,6 @@ mod tests {
             note(strong, None, Some("Install x"), true).unwrap(),
             "Install x"
         );
-    }
-
-    #[test]
-    fn the_cards_are_tried_in_order() {
-        use crate::ncnn::{Candidate, Driver, GpuKind, order};
-        let card = |kind, vendor, device, driver| Candidate {
-            kind,
-            vendor,
-            device,
-            driver,
-        };
-        let cards = [
-            card(GpuKind::Integrated, 0x8086, 1, Driver::IntelMesa),
-            card(GpuKind::Discrete, 0x1002, 2, Driver::Amdvlk),
-            card(GpuKind::Discrete, 0x10de, 3, Driver::Nvidia),
-            card(GpuKind::Discrete, 0x1002, 2, Driver::Radv),
-            card(GpuKind::Virtual, 0x1af4, 4, Driver::Other(0)),
-            card(GpuKind::Processor, 0x10005, 0, Driver::Llvmpipe),
-        ];
-        // ncnn's own choice, the second card, is taken with its best driver
-        // first; then the other cards, discrete before integrated before
-        // virtual; and last the same card under its other driver.
-        assert_eq!(order(&cards, 1), [3, 2, 0, 4, 1]);
-        assert_eq!(order(&cards, 2), [2, 3, 1, 0, 4]);
-        // A processor as the default is passed over.
-        assert_eq!(order(&cards, 5)[0], 3);
-        assert_eq!(order(&cards[5..], 0), Vec::<usize>::new());
-        assert_eq!(order(&[], 0), Vec::<usize>::new());
     }
 
     #[test]

@@ -1,0 +1,30 @@
+#version 460
+// The brightness error of the network, at the size of the source:
+// source - shrink(source + residual) = -(mean of the residual's s*s values).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#ifndef SCALE
+#define SCALE 2
+#endif
+// The residual's values per pixel, as `last.comp` writes them.
+#if SCALE == 2
+#define RN 16u
+#else
+#define RN 48u
+#endif
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer In { float16_t r[]; };
+layout(binding = 1) writeonly buffer Out { vec4 e[]; };
+void main() {
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= p.w || y >= p.h) return;
+    uint at = (y * p.w + x) * RN;
+    vec3 sum = vec3(0.0);
+    [[unroll]] for (uint c = 0; c < 3; c++)
+        [[unroll]] for (uint k = 0; k < SCALE * SCALE; k++)
+            sum[c] += float(r[at + c * SCALE * SCALE + k]);
+    e[y * p.w + x] = vec4(sum * (-1.0 / float(SCALE * SCALE)), 0.0);
+}

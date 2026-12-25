@@ -1,0 +1,112 @@
+#version 460
+// c0 (3 -> 64, 3x3) and PReLU on matrix cores, straight from the packed samples:
+// the 27 values of every pixel's 3x3 patch (padded to 32) times a 64 x 32 matrix.
+// One subgroup makes 16 x ROWS pixels.
+//
+// The values go in as the whole numbers they are (0..255 is exact in a 16-bit
+// float, 16-bit pictures go in as two bytes), the sums are made in 32 bits and
+// scaled afterwards, so the result is as good as with 32-bit inputs. With the
+// values divided by 255 first, the steps in the picture were twice as large.
+//
+// Weights: [input chunk 2][output block 4] 16 x 16, rows = outputs. Rest: 64 bias,
+// 64 slopes. Does not write the ring of the layer buffer (see `ring.comp`).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#pragma use_vulkan_memory_model
+#include "common.glsl"
+#include "sample.glsl"
+#define ROWS 4
+const uint S = gl_ScopeSubgroup;
+layout(local_size_x = 32) in;
+layout(binding = 1) writeonly buffer Out { float16_t dst[]; };
+layout(binding = 2) readonly buffer Weights { float16_t weights[]; };
+layout(binding = 3) readonly buffer Rest { float16_t rest[]; };
+// x[(row * 16 + px) * 32 + tap * 3 + channel], once per byte of a sample
+#if BITS == 8
+#define PARTS 1
+#else
+#define PARTS 2
+#endif
+shared float16_t x[PARTS * ROWS * 16 * 32];
+shared vec3 patch_[ROWS + 2][18];
+
+void main() {
+    const int left = int(gl_WorkGroupID.x * 16);
+    const int top = int(gl_WorkGroupID.y * ROWS);
+    for (uint i = gl_LocalInvocationIndex; i < (ROWS + 2) * 18; i += 32) {
+        int px = left - 1 + int(i % 18), py = top - 1 + int(i / 18);
+        vec3 v = vec3(0.0);
+        // Outside the tile the zeros of the convolution's padding.
+        if (px >= 0 && py >= 0 && px < int(p.w) && py < int(p.h))
+            v = vec3(source_pixel(px, py));
+        patch_[i / 18][i % 18] = v;
+    }
+    barrier();
+    for (uint i = gl_LocalInvocationIndex; i < ROWS * 16 * 32; i += 32) {
+        uint pixel = i / 32, k = i % 32;
+        float v = 0.0;
+        if (k < 27) v = patch_[pixel / 16 + k / 9][pixel % 16 + (k / 3) % 3][k % 3];
+#if BITS == 8
+        x[i] = float16_t(v);
+#else
+        float hi = floor(v / 256.0);
+        x[i] = float16_t(v - hi * 256.0);
+        x[ROWS * 16 * 32 + i] = float16_t(hi);
+#endif
+    }
+    barrier();
+    coopmat<float16_t, S, 16, 16, gl_MatrixUseAccumulator> bias[4], slope[4];
+    [[unroll]] for (uint o = 0; o < 4; o++) {
+        coopMatLoad(bias[o], rest, o * 16, 0, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(slope[o], rest, 64 + o * 16, 0, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+    coopmat<float, S, 16, 16, gl_MatrixUseAccumulator> sum[ROWS][4];
+    [[unroll]] for (uint o = 0; o < 4; o++)
+        [[unroll]] for (uint r = 0; r < ROWS; r++)
+            sum[r][o] = coopmat<float, S, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    // Most significant part first, then the sums are moved up by 8 bits.
+    [[unroll]] for (int part = PARTS - 1; part >= 0; part--) {
+        [[unroll]] for (uint c = 0; c < 2; c++) {
+            coopmat<float16_t, S, 16, 16, gl_MatrixUseB> b[ROWS];
+            [[unroll]] for (uint r = 0; r < ROWS; r++)
+                coopMatLoad(b[r], x, part * ROWS * 16 * 32 + r * 16 * 32 + c * 16, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint o = 0; o < 4; o++) {
+                coopmat<float16_t, S, 16, 16, gl_MatrixUseA> a;
+                coopMatLoad(a, weights, (c * 4 + o) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint r = 0; r < ROWS; r++)
+                    sum[r][o] = coopMatMulAdd(a, b[r], sum[r][o]);
+            }
+        }
+        if (part == 1) {
+            [[unroll]] for (uint o = 0; o < 4; o++)
+                [[unroll]] for (uint r = 0; r < ROWS; r++)
+                    sum[r][o] = sum[r][o] * 256.0;
+        }
+    }
+    [[unroll]] for (uint o = 0; o < 4; o++) {
+        coopmat<float, S, 16, 16, gl_MatrixUseAccumulator> wide =
+            coopmat<float, S, 16, 16, gl_MatrixUseAccumulator>(bias[o]);
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            sum[r][o] = sum[r][o] * UNIT + wide;
+        }
+    }
+    [[unroll]] for (uint o = 0; o < 4; o++) {
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            coopmat<float16_t, S, 16, 16, gl_MatrixUseAccumulator> v =
+                coopmat<float16_t, S, 16, 16, gl_MatrixUseAccumulator>(sum[r][o]);
+            // PReLU as in `middle.comp`.
+            coopmat<float16_t, S, 16, 16, gl_MatrixUseAccumulator> pos = v;
+            [[unroll]] for (uint e = 0; e < pos.length(); e++)
+                pos[e] = max(pos[e], 0.0hf);
+            v = pos + (v - pos) * slope[o];
+            // Matrix: 16 channels (rows) x 16 pixels (columns), so a column is the
+            // 16 contiguous channels of a pixel.
+            coopMatStore(v, dst, LAYER(o * 16, uint(left), uint(top) + r), 16,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+        }
+    }
+}

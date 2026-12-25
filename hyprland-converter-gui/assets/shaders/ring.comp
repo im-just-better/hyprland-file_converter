@@ -1,0 +1,29 @@
+#version 460
+// Zeros in the ring of one pixel around the picture, in all 4 planes of both layer
+// buffers. The passes write only inside it, and a tile of another size moves it.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) writeonly buffer A { uvec4 a[]; };
+layout(binding = 1) writeonly buffer B { uvec4 b[]; };
+void main() {
+    // The invocations are the ring's pixels: the top row, the bottom row, then the
+    // left and the right one of every row between.
+    uint i = gl_GlobalInvocationID.x;
+    uint rows = 2u * p.stride;
+    if (i >= rows + 2u * p.h) return;
+    uint y, x;
+    if (i < p.stride) {
+        y = 0u; x = i;
+    } else if (i < rows) {
+        y = p.h + 1u; x = i - p.stride;
+    } else {
+        y = 1u + (i - rows) / 2u; x = ((i - rows) & 1u) * (p.stride - 1u);
+    }
+    // A pixel of 16 channels is two uvec4.
+    for (uint k = 0u; k < 4u; k++) {
+        uint at = (k * p.plane + y * p.stride + x) * 2u;
+        a[at] = uvec4(0u); a[at + 1u] = uvec4(0u);
+        b[at] = uvec4(0u); b[at + 1u] = uvec4(0u);
+    }
+}

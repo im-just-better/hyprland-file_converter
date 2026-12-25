@@ -122,6 +122,27 @@ pub fn half(bits: u16) -> f32 {
     }
 }
 
+/// The 16-bit float that is nearest to `value`, ties to the even one: what the
+/// weights of our own engine are made of. Too large becomes infinite.
+pub fn to_half(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let magnitude = bits & 0x7fff_ffff;
+    if magnitude > 0x7f80_0000 {
+        return sign | 0x7e00;
+    }
+    // Below the smallest normal number: whole steps of 2^-24.
+    if magnitude < 0x3880_0000 {
+        let steps = (f32::from_bits(magnitude) * 16_777_216.0).round_ties_even();
+        return sign | steps as u16;
+    }
+    // Move the exponent to the new bias, then round off 13 bits. A carry into
+    // the exponent is right; past the largest number it is infinity.
+    let moved = magnitude - 0x3800_0000;
+    let rounded = (moved + 0xfff + ((moved >> 13) & 1)) >> 13;
+    sign | rounded.min(0x7c00) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +201,48 @@ mod tests {
         assert_eq!(half(0xC000), -2.0);
         assert_eq!(half(0x0001), 2f32.powi(-24));
         assert_eq!(half(0x7BFF), 65504.0);
+    }
+
+    #[test]
+    fn half_floats_go_there_and_back() {
+        for bits in 0..=u16::MAX {
+            let value = half(bits);
+            if bits & 0x7fff > 0x7c00 {
+                // Not a number: the infinity formula does not apply.
+                continue;
+            }
+            let back = if bits & 0x7fff == 0x7c00 {
+                to_half(f32::from_bits(0x7f80_0000 | u32::from(bits & 0x8000) << 16))
+            } else {
+                to_half(value)
+            };
+            assert_eq!(back, bits, "{bits:#06x}");
+        }
+        assert_eq!(to_half(f32::NAN) & 0x7fff, 0x7e00);
+    }
+
+    #[test]
+    fn halves_in_between_go_to_the_nearer_and_ties_to_the_even() {
+        for bits in (0..0x7bffu16).chain(0x8000..0xfbff) {
+            // The next number away from zero.
+            let (low, high) = (bits, bits + 1);
+            let middle = (half(low) + half(high)) / 2.0;
+            let even = if low % 2 == 0 { low } else { high };
+            assert_eq!(to_half(middle), even, "{low:#06x}");
+            let beyond = f32::from_bits(middle.to_bits() + 1);
+            let before = f32::from_bits(middle.to_bits() - 1);
+            assert_eq!(to_half(beyond), high, "{low:#06x}");
+            assert_eq!(to_half(before), low, "{low:#06x}");
+        }
+        // Large numbers, tiny ones and signs.
+        assert_eq!(to_half(65504.0), 0x7bff);
+        assert_eq!(to_half(65519.0), 0x7bff);
+        assert_eq!(to_half(65520.0), 0x7c00);
+        assert_eq!(to_half(-1e9), 0xfc00);
+        assert_eq!(to_half(1e-9), 0);
+        assert_eq!(to_half(-1e-9), 0x8000);
+        assert_eq!(to_half(2f32.powi(-25)), 0);
+        assert_eq!(to_half(2f32.powi(-25) * 1.5), 1);
+        assert_eq!(to_half(-0.0), 0x8000);
     }
 }
