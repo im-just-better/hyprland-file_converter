@@ -775,9 +775,14 @@ struct LinkWheelApp {
 
 impl LinkWheelApp {
     fn new() -> Self {
+        Self::with_clipboard(capture::clipboard_text())
+    }
+
+    /// Tests give the text, so that they do not read the user's clipboard.
+    fn with_clipboard(text: Option<String>) -> Self {
         // A copied link is the common case: pre-fill it so the wheel is ready
         // to download as soon as it opens.
-        let url = capture::clipboard_text()
+        let url = text
             .and_then(|text| youtube::normalize_youtube_url(&text))
             .unwrap_or_default();
         Self {
@@ -1099,7 +1104,7 @@ mod tests {
             }],
             ..Default::default()
         });
-        let mut app = LinkWheelApp::new();
+        let mut app = LinkWheelApp::with_clipboard(None);
         app.handle_dropped_files(&ctx);
         let file_app = app.file_app.as_ref().unwrap();
         assert_eq!(file_app.input, photo);
