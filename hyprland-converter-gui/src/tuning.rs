@@ -311,6 +311,24 @@ fn crashed_in(store: &Store, key: &str, name: &str, certain: bool) {
     store.save(key, &entry);
 }
 
+/// Takes back the mark of a test that was ended on purpose.
+pub fn cancelled(key: &str) {
+    cancelled_in(&Store::standard(), key);
+}
+
+fn cancelled_in(store: &Store, key: &str) {
+    // One try: whoever holds the lock now has seen the mark already, and may
+    // be testing for long.
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let Ok(_lock) = store.lock(&|| asked.swap(true, std::sync::atomic::Ordering::SeqCst)) else {
+        return;
+    };
+    let mut entry = store.entry(key);
+    if entry.trying.take().is_some() {
+        store.save(key, &entry);
+    }
+}
+
 /// The names of the settings that crashed the driver of `key` so often that
 /// they are skipped.
 pub fn skipped(key: &str) -> Vec<String> {
@@ -564,9 +582,8 @@ impl Tester {
         if cancelled() {
             bail!("Cancelled");
         }
-        let start = Instant::now();
-        net.run(&input)?;
-        Ok(start.elapsed().as_secs_f64() * 1e9 / (width * height) as f64)
+        let (_, time) = net.run_timed(&input)?;
+        Ok(time.as_secs_f64() * 1e9 / (width * height) as f64)
     }
 
     fn measure(
@@ -591,9 +608,7 @@ impl Tester {
             if cancelled() {
                 bail!("Cancelled");
             }
-            let start = Instant::now();
-            let output = net.run(&input)?;
-            Ok((output, start.elapsed()))
+            net.run_timed(&input)
         };
 
         let (output, warm_up) = timed_run()?;
@@ -1012,6 +1027,26 @@ mod tests {
         // Free again.
         let (outcome, _) = run(&store, "k", (false, false), &[("safe", right(1.0))]);
         assert!(outcome.is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_test_that_was_killed_by_a_cancel_is_no_crash() {
+        let (dir, store) = temp_store("killed");
+        let marked = Entry {
+            trying: Some("safe".into()),
+            crashes: BTreeMap::from([("safe".to_string(), 1)]),
+            ..Entry::default()
+        };
+        store.save("k", &marked);
+        // Held by another: left alone, without waiting.
+        let holder = store.lock(&|| false).unwrap();
+        cancelled_in(&store, "k");
+        assert_eq!(store.entry("k"), marked);
+        drop(holder);
+        cancelled_in(&store, "k");
+        let entry = store.entry("k");
+        assert_eq!((entry.trying, entry.crashes["safe"]), (None, 1));
         let _ = fs::remove_dir_all(&dir);
     }
 

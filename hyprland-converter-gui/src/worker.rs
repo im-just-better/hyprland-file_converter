@@ -464,9 +464,10 @@ fn run_child(job: &Job, mut command: Command, mut on_line: impl FnMut(&Line)) ->
     let mut error = None;
     if let Some(stdout) = running.take_stdout() {
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            // What was said before the end is still read: where the worker was
+            // matters.
             if job.is_cancelled() {
                 running.kill();
-                break;
             }
             let Some(line) = parse(&String::from_utf8_lossy(&line)) else {
                 continue;
@@ -476,7 +477,9 @@ fn run_child(job: &Job, mut command: Command, mut on_line: impl FnMut(&Line)) ->
                 Line::Error(message) => error = Some(message.clone()),
                 _ => {}
             }
-            on_line(&line);
+            if !job.is_cancelled() {
+                on_line(&line);
+            }
         }
     }
     // Whatever the worker started must not outlive it.
@@ -551,6 +554,7 @@ fn upscale_with(
             _ => {}
         })?;
         if job.is_cancelled() {
+            forget_test(&ended.state);
             bail!("Cancelled");
         }
         if ended.status.success() {
@@ -574,7 +578,11 @@ fn upscale_with(
                 Some(key)
             }
             State::Card { setting, key } => {
-                crate::tuning::crashed(key, setting, false);
+                // SIGKILL comes from outside, mostly from a system without
+                // memory: that says nothing about the setting.
+                if ended.status.signal() != Some(nix::libc::SIGKILL) {
+                    crate::tuning::crashed(key, setting, false);
+                }
                 card_crashes += 1;
                 Some(key)
             }
@@ -593,6 +601,14 @@ fn upscale_with(
         notes.show(job);
     }
     bail!("The upscaler stopped unexpectedly.")
+}
+
+/// A worker that was killed in a test by a cancel leaves the mark of the test
+/// behind, which would count as a crash of the driver.
+fn forget_test(state: &State) {
+    if let State::Testing { key, .. } = state {
+        crate::tuning::cancelled(key);
+    }
 }
 
 /// What `--graphics` prints, made in a worker that may crash in a driver. A
@@ -620,7 +636,11 @@ fn graphics_with(program: &Program, job: &Job) -> String {
         let Ok(ended) = ended else {
             break;
         };
-        if job.is_cancelled() || ended.status.success() {
+        if job.is_cancelled() {
+            forget_test(&ended.state);
+            return text;
+        }
+        if ended.status.success() {
             return text;
         }
         match ended.state {

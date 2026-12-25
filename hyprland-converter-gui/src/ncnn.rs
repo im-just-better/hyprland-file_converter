@@ -13,6 +13,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The network wants the whole picture to have this many planes.
 const PLANES: usize = 3;
@@ -828,6 +829,12 @@ impl Net {
 
     /// Makes `input` `scale` times larger. Several threads may call it at once.
     pub fn run(&self, input: &Input) -> Result<Output> {
+        Ok(self.run_timed(input)?.0)
+    }
+
+    /// Like `run`, and says how long the run itself took, without the wait for
+    /// other programs to leave the card.
+    pub fn run_timed(&self, input: &Input) -> Result<(Output, Duration)> {
         // One run at a time on the card, across wheels too. Waiting for it is
         // not counted by the watchdog; the kernel frees the lock when we die.
         let _turn = self.gpu.as_ref().and_then(|_| lock_card());
@@ -840,6 +847,7 @@ impl Net {
         }
         let functions = self.functions;
         let (width, height) = (input.width, input.height);
+        let start = Instant::now();
         // SAFETY: the extractor is destroyed on every path, and the input
         // outlives it.
         unsafe {
@@ -867,7 +875,7 @@ impl Net {
                 bail!("The upscaler failed ({code}).");
             }
             output.check()?;
-            Ok(output)
+            Ok((output, start.elapsed()))
         }
     }
 }
