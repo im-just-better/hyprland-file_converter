@@ -24,6 +24,7 @@ mod model;
 mod ncnn;
 mod notify;
 mod obj;
+mod old_glibc;
 mod picker;
 mod ply;
 mod raster;

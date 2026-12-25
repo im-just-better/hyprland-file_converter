@@ -46,6 +46,33 @@ done
 log() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
+# Warns when the program needs a newer C library than glibc 2.35, which is what
+# the bundled ncnn needs and Ubuntu 22.04 has. Weak symbols do not count: the
+# program starts without them. Only a warning, as the AppImage is built for this
+# computer after every change. Nothing happens where objdump is missing.
+warn_if_glibc_is_too_new() {
+    local limit="2.35" found
+    command -v objdump >/dev/null 2>&1 || return 0
+    found="$(LC_ALL=C objdump -T "$BINARY" 2>/dev/null | awk -v limit="$limit" '
+        function newer(a, b,   x, y, n, i) {
+            n = split(a, x, "."); split(b, y, ".")
+            for (i = 1; i <= n; i++) {
+                if (x[i] + 0 != y[i] + 0) return x[i] + 0 > y[i] + 0
+            }
+            return 0
+        }
+        /\*UND\*/ && !/^[0-9a-f]+ +w / && match($0, /\(GLIBC_[0-9.]+\)/) {
+            version = substr($0, RSTART + 7, RLENGTH - 8)
+            if (newer(version, limit)) print version, $NF
+        }' | sort -uV)" || return 0
+    [[ -n "$found" ]] || return 0
+    printf '\n\033[1;33mwarning:\033[0m the program needs glibc %s, newer than %s:\n' \
+        "$(tail -n 1 <<<"$found" | cut -d' ' -f1)" "$limit" >&2
+    sed 's/^\([^ ]*\) \(.*\)$/    \2 (GLIBC_\1)/' <<<"$found" >&2
+    echo "The AppImage will not start on systems with an older C library." >&2
+    echo "See src/old_glibc.rs for how such functions are kept out." >&2
+}
+
 for tool in cargo curl unzip sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || die "missing build tool: $tool"
 done
@@ -114,3 +141,4 @@ ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" \
 
 log "Done: $OUTPUT ($(du -h "$OUTPUT" | cut -f1))"
 echo "Run it with: $OUTPUT"
+warn_if_glibc_is_too_new
