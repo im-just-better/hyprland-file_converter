@@ -258,7 +258,9 @@ fn choose_rate(declared: Option<(u32, u32)>, average: Option<(u32, u32)>) -> (St
         return (text(declared), value(declared));
     };
     let (declared_fps, average_fps) = (value(declared), value(average));
-    if (average_fps..=average_fps * 1.5).contains(&declared_fps) {
+    // Up to 60 it is a rate that the frames can really come at: a screen
+    // recording with still stretches has a low average, and would lose frames.
+    if declared_fps >= average_fps && (declared_fps <= 60.0 || declared_fps <= average_fps * 1.5) {
         return (text(declared), declared_fps);
     }
     match COMMON_RATES
@@ -485,7 +487,12 @@ fn is_bt2020(info: &VideoInfo) -> bool {
 /// Decodes the first picture stream to PPM files in a pipe, rotated, with
 /// the colors converted to RGB with the right matrix, and at a steady rate.
 fn decoder_command(input: &Path, info: &VideoInfo) -> Command {
-    let mut filters = vec!["setpts=PTS-STARTPTS".to_string()];
+    // A fixed shift, not `PTS-STARTPTS`: ffmpeg builds the filters anew when
+    // the colors or the format of the pictures change on the way, STARTPTS
+    // would be taken again there, and the frames that then seem to be from the
+    // past would be dropped.
+    let start = (info.video_start - info.format_start).max(0.0);
+    let mut filters = vec![format!("setpts=PTS-{start:.6}/TB")];
     if info.interlaced {
         filters.push("bwdif=mode=send_frame:deint=interlaced".into());
     }
@@ -1067,6 +1074,7 @@ mod tests {
         assert_eq!(rate(Some((90000, 1)), Some((29, 1))), "30");
         assert_eq!(rate(Some((90000, 1)), Some((7, 1))), "24");
         assert_eq!(rate(Some((90000, 1)), Some((200, 1))), "200");
+        assert_eq!(rate(Some((60, 1)), Some((14, 1))), "60");
         assert_eq!(rate(None, None), "25");
         assert_eq!(rate(Some((0, 0)), Some((15, 1))), "15");
     }
@@ -1313,6 +1321,39 @@ mod tests {
         let output = dir.join("turned-up.mp4");
         upscale(&up, &turned, &output).unwrap();
         assert_eq!(field(&output, "v:0", "sample_aspect_ratio"), "3:4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colors_that_change_on_the_way_do_not_cut_the_video() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = temp_dir("change");
+        let mut stream = Vec::new();
+        for value in [1, 6] {
+            let part = dir.join(format!("{value}.h264"));
+            make(
+                &format!(
+                    "-f lavfi -i testsrc2=s=64x48:r=25:d=1 -c:v libx264 -pix_fmt yuv420p -bsf:v h264_metadata=colour_primaries={value}:transfer_characteristics={value}:matrix_coefficients={value}"
+                ),
+                &part,
+            );
+            stream.extend(std::fs::read(&part).unwrap());
+        }
+        let joined = dir.join("joined.h264");
+        std::fs::write(&joined, stream).unwrap();
+        let input = dir.join("in.mp4");
+        make(&format!("-r 25 -i {} -c copy", joined.display()), &input);
+        let info = probe(&input).unwrap();
+        let output = decoder_command(&input, &info).output().unwrap();
+        let picture = b"P6\n64 48\n255\n".len() + 64 * 48 * 3;
+        // ffmpeg itself may leave one out at the seam.
+        assert!(
+            output.stdout.len() / picture >= 49,
+            "{}",
+            output.stdout.len() / picture
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
