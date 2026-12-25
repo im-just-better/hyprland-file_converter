@@ -42,6 +42,10 @@ pub fn upscale_picture(input: &Path, output: &Path, scale: Scale, job: &Job) -> 
 /// Refuses what cannot be upscaled. True for a lossy WebP.
 fn prepare(input: &Path, target: &str, scale: Scale) -> Result<bool> {
     check_size(input, target, scale)?;
+    // Only a .gif keeps its frames; a second one is all that is looked for.
+    if target != "gif" && is_gif(input)? && gif_frames(input)?.take(2).count() > 1 {
+        bail!("This is an animated GIF: name it .gif to upscale it.");
+    }
     inspect(input)
 }
 
@@ -1047,6 +1051,12 @@ mod tests {
             "Animated WebP files cannot be upscaled."
         );
         let dir = temp_dir("animated");
+        let disguised = dir.join("gif.png");
+        let frames = [([200, 20, 30], 7), ([20, 200, 30], 3)];
+        write_gif(&disguised, &frames, false, ::gif::Repeat::Infinite);
+        assert!(prepare(&disguised, "png", Scale::Two).is_err());
+        write_gif(&disguised, &frames[..1], false, ::gif::Repeat::Infinite);
+        assert!(prepare(&disguised, "png", Scale::Two).is_ok());
         let path = dir.join("a.png");
         std::fs::write(&path, [&signature[..], &chunk(b"acTL", 8)].concat()).unwrap();
         assert_eq!(
