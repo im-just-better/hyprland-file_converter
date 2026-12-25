@@ -3,11 +3,13 @@
 //! Cards and drivers differ: matrix cores, 16-bit arithmetic and Winograd are
 //! fast on some and slow or wrong on others. So each setting that the card
 //! claims to support is tried on a detailed test picture, its pixels are
-//! compared with the processor's, and the fastest correct one is kept, in
-//! memory and in a file, until the driver or the program changes.
+//! compared with those of our own kernel on the processor (`upscale_cpu`), and
+//! the fastest correct one is kept, in memory and in a file, until the driver or
+//! the program changes.
 
 use crate::ncnn::{self, Gpu, Net, Settings};
 use crate::upscale::Scale;
+use crate::upscale_cpu;
 use anyhow::{Result, bail};
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
@@ -19,7 +21,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Changes when the test or the file changes, so that old results are not used.
-const TEST: u32 = 2;
+/// 3: the processor is compared with since it got a kernel of its own, which is
+/// much faster than what the old results were measured against.
+const TEST: u32 = 3;
 /// Settings that were being tried when the process died this many times (the
 /// driver crashed) are not tried again.
 const CRASHES_ALLOWED: u32 = 2;
@@ -35,8 +39,9 @@ const PROBE: (usize, usize) = (256, 96);
 /// The widest the test picture is made smaller for a slow card.
 const NARROWEST: usize = 512;
 /// A card slower than this (nanoseconds per pixel) is compared with the
-/// processor, and the processor is taken when it is this many times faster.
-const SLOW_CARD: f64 = 1000.0;
+/// processor, and the processor is taken when it is this many times faster. The
+/// processor needs about 600 to 1300 for a pixel, and timing it takes 0.1 s.
+const SLOW_CARD: f64 = 400.0;
 const PROCESSOR_FASTER: f64 = 1.3;
 /// The processor enlarges only this much of the picture's bottom right corner.
 const CROP: usize = 96;
@@ -142,16 +147,15 @@ pub fn choose(
 
 /// The nanoseconds per pixel of the processor on a small picture, best of two.
 fn tester_processor(scale: Scale) -> Result<f64> {
-    let net = Net::load(scale, None)?;
+    let net = upscale_cpu::load(scale)?;
     let (width, height) = (PICTURE_HEIGHT, PICTURE_HEIGHT);
-    let mut input = net.input(width, height)?;
-    for (plane, data) in input.planes().into_iter().zip(picture(width, height)) {
-        plane.copy_from_slice(&data);
-    }
+    let input = picture(width, height).concat();
     let mut best = Duration::MAX;
     for _ in 0..2 {
         let start = Instant::now();
-        net.run(&input)?;
+        if net.run(&input, (width, height), &|_| true).is_none() {
+            bail!("The processor stopped.");
+        }
         best = best.min(start.elapsed());
     }
     Ok(best.as_secs_f64() * 1e9 / (width * height) as f64)
@@ -592,7 +596,7 @@ impl Tester {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Measured> {
         let scale = self.scale;
-        let net = Net::load(scale, Some((self.gpu.clone(), settings)))?;
+        let net = Net::load(scale, self.gpu.clone(), settings)?;
         let probed = Self::probe(&net, cancelled)?;
         let size = *self
             .size
@@ -668,16 +672,19 @@ fn processor_result(
     picture: &[Vec<f32>; 3],
     (width, height): (usize, usize),
 ) -> Result<[Vec<f32>; 3]> {
-    let net = Net::load(scale, None)?;
-    let mut input = net.input(CROP, CROP)?;
-    for (plane, data) in input.planes().into_iter().zip(picture) {
-        for (row, line) in plane.as_chunks_mut::<CROP>().0.iter_mut().enumerate() {
+    let net = upscale_cpu::load(scale)?;
+    let mut input = Vec::with_capacity(3 * CROP * CROP);
+    for data in picture {
+        for row in 0..CROP {
             let from = (height - CROP + row) * width + width - CROP;
-            line.copy_from_slice(&data[from..from + CROP]);
+            input.extend_from_slice(&data[from..from + CROP]);
         }
     }
-    let output = net.run(&input)?;
-    Ok([0, 1, 2].map(|plane| output.plane(plane).to_vec()))
+    let Some(output) = net.run(&input, (CROP, CROP), &|_| true) else {
+        bail!("The processor stopped.");
+    };
+    let side = output.len() / 3;
+    Ok([0, 1, 2].map(|plane| output[plane * side..(plane + 1) * side].to_vec()))
 }
 
 /// Whether the card's result is the processor's, in the bottom right corner,
@@ -1265,8 +1272,11 @@ mod tests {
             (outcome.0, asked.get())
         };
         // A card that is not slow is not compared at all.
-        let (choice, asked) = go("fast", 900.0, Some(10.0));
+        let (choice, asked) = go("fast", 300.0, Some(10.0));
         assert_eq!((choice.settings, asked), (Some(Settings::SAFE), 0));
+        // Above 400 it is: the processor does 600 to 1300 now.
+        let (choice, asked) = go("above", 500.0, Some(10.0));
+        assert_eq!((choice.settings, asked), (None, 1));
         // Slow, and the processor needs 1.3 times less: the processor, for good.
         let (choice, asked) = go("slow", 2600.0, Some(2000.0));
         assert_eq!((choice.settings, choice.why, asked), (None, Why::Slow, 1));
@@ -1316,8 +1326,8 @@ mod tests {
 
     #[test]
     fn the_test_was_changed() {
-        // Results of the old, larger test are not used.
-        assert_eq!(TEST, 2);
+        // Results from before the processor had its own kernel are not used.
+        assert_eq!(TEST, 3);
     }
 
     /// The real thing, on whatever card there is: it must pick something and

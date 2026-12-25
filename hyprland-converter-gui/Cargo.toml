@@ -35,6 +35,11 @@ jpeg-encoder = { version = "0.7", features = ["simd"] }
 webp = { version = "0.3", default-features = false }
 libloading = "0.8"
 
+# The kernel of the processor (`upscale_cpu`) is 30 times slower without any
+# optimisation, which made the tests take minutes.
+[profile.dev]
+opt-level = 1
+
 [profile.release]
 lto = true
 codegen-units = 1

@@ -1,10 +1,12 @@
-//! A thin wrapper around ncnn, the neural network engine behind upscaling.
+//! A thin wrapper around ncnn, which drives the graphics cards for upscaling.
+//! The processor does not use it: it has a kernel of its own (`upscale_cpu`).
 //!
 //! The library is loaded when it is first needed, so the program starts and
 //! converts everything else without it. ncnn has a C interface for networks and
 //! pictures, but the graphics card is only reachable through C++ functions,
 //! which are looked up by their mangled names.
 
+use crate::model;
 use crate::upscale::Scale;
 use anyhow::{Result, anyhow, bail};
 use libloading::Library;
@@ -17,17 +19,6 @@ use std::time::{Duration, Instant};
 
 /// The network wants the whole picture to have this many planes.
 const PLANES: usize = 3;
-
-/// ncnn keeps pointers into the weights, so they must live as long as the
-/// program, and the file format wants them aligned.
-#[repr(C, align(16))]
-struct Aligned<T: ?Sized>(T);
-
-static WEIGHTS_2X: &Aligned<[u8]> = &Aligned(*include_bytes!("../assets/models/upscale-2x.bin"));
-static WEIGHTS_4X: &Aligned<[u8]> = &Aligned(*include_bytes!("../assets/models/upscale-4x.bin"));
-/// The text of a network ends with a zero, as ncnn reads it like a C string.
-static PARAMS_2X: &str = concat!(include_str!("../assets/models/upscale-2x.param"), "\0");
-static PARAMS_4X: &str = concat!(include_str!("../assets/models/upscale-4x.param"), "\0");
 
 type Ptr = *mut c_void;
 
@@ -70,7 +61,6 @@ struct Functions {
     gpu_type: Option<unsafe extern "C" fn(*const c_void) -> c_int>,
     gpu_device: Option<unsafe extern "C" fn(c_int) -> *const c_void>,
     heap_budget: Option<unsafe extern "C" fn(*const c_void) -> u32>,
-    physical_cpu_count: Option<unsafe extern "C" fn() -> c_int>,
     vendor_id: Option<unsafe extern "C" fn(*const c_void) -> u32>,
     device_id: Option<unsafe extern "C" fn(*const c_void) -> u32>,
     device_name: Option<unsafe extern "C" fn(*const c_void) -> *const c_char>,
@@ -139,7 +129,6 @@ impl Functions {
                 gpu_type: optional!("_ZNK4ncnn7GpuInfo4typeEv"),
                 gpu_device: optional!("_ZN4ncnn14get_gpu_deviceEi"),
                 heap_budget: optional!("_ZNK4ncnn12VulkanDevice15get_heap_budgetEv"),
-                physical_cpu_count: optional!("_ZN4ncnn22get_physical_cpu_countEv"),
                 vendor_id: optional!("_ZNK4ncnn7GpuInfo9vendor_idEv"),
                 device_id: optional!("_ZNK4ncnn7GpuInfo9device_idEv"),
                 device_name: optional!("_ZNK4ncnn7GpuInfo11device_nameEv"),
@@ -188,7 +177,8 @@ fn functions() -> Result<&'static Functions> {
             // ordinary C++ initialisation.
             unsafe { Library::new(path).ok() }
         });
-        let library = library.ok_or_else(|| "The upscaler is missing (libncnn).".to_string())?;
+        let library = library
+            .ok_or_else(|| "The part for graphics cards is missing (libncnn).".to_string())?;
         let found = Functions::find(&library).map_err(|err| err.to_string());
         // The functions must stay valid, so the library is never unloaded.
         std::mem::forget(library);
@@ -481,15 +471,18 @@ static INSTANCE: Mutex<Instance> = Mutex::new(Instance {
     usable: Vec::new(),
 });
 
+/// How many `Engine`s hold the graphics instance.
+#[cfg(test)]
+pub fn instance_users() -> usize {
+    INSTANCE.lock().unwrap_or_else(|err| err.into_inner()).users
+}
+
 /// Keeps the graphics instance alive. Everything that uses it holds one, and
 /// has to be gone before the last `Engine` is.
 pub struct Engine {
     functions: &'static Functions,
     cards: Vec<Gpu>,
     usable: Vec<Gpu>,
-    /// Whether this one is counted in `INSTANCE`. The processor needs no
-    /// instance, and must not load a graphics driver at all.
-    counted: bool,
 }
 
 impl Engine {
@@ -517,17 +510,6 @@ impl Engine {
             functions,
             cards: instance.cards.clone(),
             usable: instance.usable.clone(),
-            counted: true,
-        })
-    }
-
-    /// For the processor: no graphics instance, so no graphics driver is loaded.
-    pub fn processor() -> Result<Self> {
-        Ok(Self {
-            functions: functions()?,
-            cards: Vec::new(),
-            usable: Vec::new(),
-            counted: false,
         })
     }
 
@@ -557,7 +539,7 @@ impl Engine {
     /// `gpu` with the graphics memory that may be used filled in.
     pub fn with_memory(&self, gpu: &Gpu) -> Gpu {
         let mut gpu = gpu.clone();
-        if gpu.memory == 0 && self.counted {
+        if gpu.memory == 0 {
             let _watch = crate::worker::watch(crate::worker::Limit::CardStart);
             // SAFETY: the instance is alive, and the index is one that it counted.
             let megabytes = unsafe {
@@ -579,27 +561,10 @@ impl Engine {
     pub fn cards(&self) -> Vec<Gpu> {
         self.cards.clone()
     }
-
-    /// Threads for the processor: as many as it has real cores, since the
-    /// network cannot use the virtual ones.
-    pub fn cpu_threads(&self) -> usize {
-        let cores = self.functions.physical_cpu_count.map_or(0, |count| {
-            // SAFETY: takes nothing.
-            unsafe { count() }
-        });
-        usize::try_from(cores)
-            .ok()
-            .filter(|cores| *cores > 0)
-            .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
-            .unwrap_or(1)
-    }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if !self.counted {
-            return;
-        }
         let mut instance = INSTANCE.lock().unwrap_or_else(|err| err.into_inner());
         instance.users -= 1;
         if instance.users == 0 && instance.created {
@@ -701,9 +666,8 @@ pub struct Net {
     functions: &'static Functions,
     raw: Ptr,
     scale: usize,
-    gpu: Option<Gpu>,
-    /// Memory for the mats, only on the graphics card. After `raw`, which has
-    /// to be destroyed first, and it outlives every mat that came from it.
+    /// Memory for the mats, if ncnn can make it. After `raw`, which has to be
+    /// destroyed first, and it outlives every mat that came from it.
     pool: Option<Arc<Pool>>,
     /// After `raw`, which has to be destroyed first.
     _engine: Engine,
@@ -715,33 +679,19 @@ unsafe impl Send for Net {}
 unsafe impl Sync for Net {}
 
 impl Net {
-    /// Loads the network on `card` with its settings, or on the processor for
-    /// `None`. The caller decides what to do when the card does not work.
-    pub fn load(scale: Scale, card: Option<(Gpu, Settings)>) -> Result<Self> {
-        let engine = match card {
-            Some(_) => Engine::start()?,
-            None => Engine::processor()?,
-        };
+    /// Loads the network on the card `gpu` with its settings. The caller decides
+    /// what to do when the card does not work.
+    pub fn load(scale: Scale, gpu: Gpu, settings: Settings) -> Result<Self> {
+        let engine = Engine::start()?;
         // The instance may have been made again since the card was listed, after
         // a driver reset for example, and the cards numbered anew.
-        let card = match card {
-            Some((gpu, settings)) => {
-                let Some(index) = engine.find(&gpu) else {
-                    bail!("The graphics card is gone.");
-                };
-                Some((Gpu { index, ..gpu }, settings))
-            }
-            None => None,
+        let Some(index) = engine.find(&gpu) else {
+            bail!("The graphics card is gone.");
         };
-        let _watch = card
-            .as_ref()
-            .map(|_| crate::worker::watch(crate::worker::Limit::Load));
+        let gpu = Gpu { index, ..gpu };
+        let _watch = crate::worker::watch(crate::worker::Limit::Load);
         let functions = engine.functions;
-        let (params, weights) = match scale {
-            Scale::Two => (PARAMS_2X, &WEIGHTS_2X.0),
-            Scale::Four => (PARAMS_4X, &WEIGHTS_4X.0),
-        };
-        let gpu = card.as_ref().map(|(gpu, _)| gpu.clone());
+        let (params, weights) = (model::params(scale), model::weights(scale));
         // SAFETY: the pointers come from ncnn and are checked before use. The
         // text and the weights are static.
         unsafe {
@@ -749,39 +699,22 @@ impl Net {
             if raw.is_null() {
                 bail!("The upscaler could not start.");
             }
-            // The idle threads of OpenMP spin, which would steal from the
-            // graphics card's driver thread.
-            let threads = if gpu.is_some() {
-                1
-            } else {
-                engine.cpu_threads()
-            };
-            let pool = gpu
-                .as_ref()
-                .and_then(|_| Pool::new(functions))
-                .map(Arc::new);
+            let pool = Pool::new(functions).map(Arc::new);
             let option = (functions.option_create)();
             if !option.is_null() {
-                (functions.option_set_threads)(option, threads as c_int);
-                (functions.option_set_vulkan)(option, c_int::from(gpu.is_some()));
-                let settings = card.as_ref().map(|(_, settings)| *settings);
-                (functions.option_set_winograd)(
-                    option,
-                    c_int::from(settings.is_none_or(|settings| settings.winograd)),
-                );
-                (functions.option_set_fp16_arithmetic)(
-                    option,
-                    c_int::from(settings.is_some_and(|settings| settings.half)),
-                );
+                // The idle threads of OpenMP spin, which would steal from the
+                // graphics card's driver thread.
+                (functions.option_set_threads)(option, 1);
+                (functions.option_set_vulkan)(option, 1);
+                (functions.option_set_winograd)(option, c_int::from(settings.winograd));
+                (functions.option_set_fp16_arithmetic)(option, c_int::from(settings.half));
                 if let Some(pool) = &pool {
                     (functions.option_set_blob_allocator)(option, pool.raw);
                 }
                 (functions.net_set_option)(raw, option);
                 (functions.option_destroy)(option);
             }
-            if let Some(gpu) = &gpu {
-                (functions.net_set_vulkan_device)(raw, gpu.index);
-            }
+            (functions.net_set_vulkan_device)(raw, gpu.index);
             let loaded = (functions.net_load_param)(raw, params.as_ptr().cast()) == 0
                 && (functions.net_load_model)(raw, weights.as_ptr()) != 0;
             if !loaded {
@@ -792,17 +725,10 @@ impl Net {
                 functions,
                 raw,
                 scale: scale.factor(),
-                gpu,
                 pool,
                 _engine: engine,
             })
         }
-    }
-
-    /// The graphics card that runs the network, `None` for the processor.
-    #[cfg(test)]
-    pub fn gpu(&self) -> Option<Gpu> {
-        self.gpu.clone()
     }
 
     /// A mat for a picture of this size, to be filled before `run`.
@@ -837,14 +763,9 @@ impl Net {
     pub fn run_timed(&self, input: &Input) -> Result<(Output, Duration)> {
         // One run at a time on the card, across wheels too. Waiting for it is
         // not counted by the watchdog; the kernel frees the lock when we die.
-        let _turn = self.gpu.as_ref().and_then(|_| lock_card());
-        let _watch = self
-            .gpu
-            .as_ref()
-            .map(|_| crate::worker::watch(crate::worker::Limit::Run));
-        if self.gpu.is_some() {
-            crate::worker::on_run()?;
-        }
+        let _turn = lock_card();
+        let _watch = crate::worker::watch(crate::worker::Limit::Run);
+        crate::worker::on_run()?;
         let functions = self.functions;
         let (width, height) = (input.width, input.height);
         let start = Instant::now();
@@ -984,10 +905,7 @@ impl Drop for Input {
 impl Drop for Net {
     fn drop(&mut self) {
         // A driver that lost its card may hang here.
-        let _watch = self
-            .gpu
-            .as_ref()
-            .map(|_| crate::worker::watch(crate::worker::Limit::CardStart));
+        let _watch = crate::worker::watch(crate::worker::Limit::CardStart);
         // SAFETY: the network is not used any more. The graphics instance goes
         // later, when `_engine` is dropped.
         unsafe { (self.functions.net_destroy)(self.raw) };
@@ -1070,28 +988,5 @@ mod tests {
         // A file that cannot be opened is no reason to stop.
         assert!(lock_file(&dir.join("missing").join("card")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_processor_loads_no_graphics_driver() {
-        let Some(_turn) = crate::upscale::testing::take_turn() else {
-            return;
-        };
-        let net = Net::load(Scale::Two, None).unwrap();
-        {
-            let instance = INSTANCE.lock().unwrap_or_else(|err| err.into_inner());
-            assert_eq!(instance.users, 0);
-            assert!(!instance.created);
-        }
-        // It still works, and leaves nothing to destroy.
-        let mut input = net.input(8, 8).unwrap();
-        for plane in input.planes() {
-            plane.fill(0.5);
-        }
-        assert_eq!(net.run(&input).unwrap().width, 16);
-        drop(net);
-        let instance = INSTANCE.lock().unwrap_or_else(|err| err.into_inner());
-        assert_eq!(instance.users, 0);
-        assert!(Engine::processor().unwrap().usable().is_empty());
     }
 }

@@ -6,7 +6,7 @@
 
 use crate::job::Job;
 use crate::ncnn::{Engine, Gpu, GpuKind, Net, Settings};
-use crate::{graphics, tuning};
+use crate::{graphics, tuning, upscale_cpu};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -206,7 +206,8 @@ pub fn paste<T: Copy>(canvas: &mut [T], width: usize, channels: usize, rect: Rec
 pub struct Hooks<'a> {
     /// Gets how much is done, from 0 to 1, and is called from several threads.
     pub progress: &'a (dyn Fn(f32) + Sync),
-    /// Asked between tiles. A run that returns true ends with an error.
+    /// Asked between tiles, and on the processor inside them. A run that returns
+    /// true ends with an error.
     pub cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -221,11 +222,18 @@ impl Hooks<'_> {
     }
 }
 
+/// Where the network runs: ncnn on a graphics card, or our own kernel on the
+/// processor.
+enum Network {
+    Card(Net),
+    Processor(upscale_cpu::Network),
+}
+
 /// The network, and how much it can take at once.
 pub struct Upscaler<'a> {
     /// Replaced when the card was lost. A tile holds the read lock until it is
-    /// done with its result, which belongs to the network.
-    net: RwLock<Option<Net>>,
+    /// done with its result, which may belong to the network.
+    net: RwLock<Option<Network>>,
     /// Counts the times that the network was loaded again.
     generation: AtomicUsize,
     /// Loaded again without a tile that worked since.
@@ -352,8 +360,9 @@ fn failed_card_note(failed: u32, used: u32) -> String {
     }
 }
 
-/// What the processor works on: it has no memory to speak of, and is slow.
-const PROCESSOR_TILE: (usize, usize) = (512, 512);
+/// What the processor works on, as much as a card: the kernel cuts it up itself,
+/// and small tiles cost 1.5 times the time, for their borders.
+const PROCESSOR_TILE: (usize, usize) = (1920, 1088);
 
 /// Set in the worker that was told to keep to the processor.
 static PROCESSOR_ONLY: AtomicBool = AtomicBool::new(false);
@@ -387,8 +396,8 @@ impl<'a> Upscaler<'a> {
         }
     }
 
-    /// The processor only. It is slow: about 8 s for a 1080p picture. No
-    /// graphics driver is loaded for it.
+    /// The processor only: about 1.2 s for a 1080p picture at 2x. ncnn is not
+    /// used for it, so no graphics driver is loaded.
     #[cfg(test)]
     pub fn on_cpu(scale: Scale) -> Result<Self> {
         Self::open(scale, Start::Processor)
@@ -411,18 +420,24 @@ impl<'a> Upscaler<'a> {
                 job.note(text.map(str::to_string));
             }
         };
+        // Without the library there is no card, and the processor goes on.
         let engine = if processor {
-            Engine::processor()?
+            None
         } else {
-            Engine::start()?
+            Engine::start()
+                .map_err(|err| note(Some(&slow_on_processor(&err.to_string()))))
+                .ok()
         };
         // The first card of the list that has settings that are right and not
         // slower than the processor. The others are told apart by why they
         // failed: (vendor, whether the processor is simply faster).
         let mut found: Option<(Net, Gpu, Settings, f64)> = None;
         let mut failures: Vec<(u32, bool)> = Vec::new();
-        for candidate in engine.usable() {
-            let gpu = engine.with_memory(&candidate);
+        // The memory of a card is only asked for when it comes to its turn.
+        let cards = engine
+            .iter()
+            .flat_map(|engine| (engine.usable().into_iter()).map(|card| engine.with_memory(&card)));
+        for gpu in cards {
             let (chosen, slow);
             match start {
                 #[cfg(test)]
@@ -441,7 +456,7 @@ impl<'a> Upscaler<'a> {
             }
             // A card that cannot even load the network is as good as none.
             let net = chosen.and_then(|(settings, nanoseconds)| {
-                let net = Net::load(scale, Some((gpu.clone(), settings))).ok()?;
+                let net = Net::load(scale, gpu.clone(), settings).ok()?;
                 Some((net, gpu.clone(), settings, nanoseconds))
             });
             if net.is_some() {
@@ -450,7 +465,7 @@ impl<'a> Upscaler<'a> {
             }
             failures.push((gpu.vendor, slow));
         }
-        if job.is_some() && !processor {
+        if let Some(engine) = engine.as_ref().filter(|_| job.is_some()) {
             let first_failed = failures.first().filter(|(_, slow)| !slow);
             let all_slow = !failures.is_empty() && failures.iter().all(|(_, slow)| *slow);
             let used = found.as_ref().map(|(_, gpu, _, _)| gpu);
@@ -473,9 +488,14 @@ impl<'a> Upscaler<'a> {
             Some((net, gpu, settings, nanoseconds)) => {
                 crate::worker::on_card(Some((settings.name(), &tuning::key(scale, &gpu))));
                 let tile = limit_run(card_tile(&gpu), nanoseconds);
-                (net, Some((gpu, settings)), tile, 2)
+                (Network::Card(net), Some((gpu, settings)), tile, 2)
             }
-            None => (Net::load(scale, None)?, None, PROCESSOR_TILE, 1),
+            None => (
+                Network::Processor(upscale_cpu::load(scale)?),
+                None,
+                PROCESSOR_TILE,
+                1,
+            ),
         };
         // One run at a time on the card. Two at once made the graphics driver fail
         // on an RTX 3060 in about one test run in seven (Xid 13, device lost; none
@@ -533,7 +553,7 @@ impl<'a> Upscaler<'a> {
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .as_ref()
-            .is_some_and(|net| net.gpu().is_some())
+            .is_some_and(|net| matches!(net, Network::Card(_)))
     }
 
     #[cfg(test)]
@@ -590,7 +610,7 @@ impl<'a> Upscaler<'a> {
             if (hooks.cancelled)() {
                 bail!("Cancelled");
             }
-            if let Ok(pixels) = self.run_tile(frame, tile) {
+            if let Ok(pixels) = self.run_tile(frame, tile, hooks) {
                 (hooks.progress)(1.0);
                 return Ok(pixels);
             }
@@ -626,7 +646,14 @@ impl<'a> Upscaler<'a> {
                         let Some(&tile) = tiles.get(next.fetch_add(1, Ordering::SeqCst)) else {
                             break;
                         };
-                        match self.tile(frame, tile, &sink, hooks.cancelled, &stop) {
+                        // Only the processor reports inside a tile, and one tile is
+                        // on it at a time, so its share starts where the last ended.
+                        let before = done.load(Ordering::SeqCst) as f32 / total;
+                        let to = before + tile.pixels() as f32 / total;
+                        let result = hooks.within(before, to, |hooks| {
+                            self.tile(frame, tile, &sink, hooks, &stop)
+                        });
+                        match result {
                             Ok(()) => {
                                 let finished =
                                     done.fetch_add(tile.pixels(), Ordering::SeqCst) + tile.pixels();
@@ -654,9 +681,15 @@ impl<'a> Upscaler<'a> {
         frame: &Frame<'_, T>,
         tile: Rect,
         sink: &Sink<T>,
-        cancelled: &(dyn Fn() -> bool + Sync),
+        hooks: Hooks<'_>,
         stop: &AtomicBool,
     ) -> Result<()> {
+        let cancelled = hooks.cancelled;
+        // The quarters of a tile do not report their progress one by one.
+        let quarters = Hooks {
+            progress: &|_| {},
+            cancelled,
+        };
         if cancelled() {
             bail!("Cancelled");
         }
@@ -673,10 +706,10 @@ impl<'a> Upscaler<'a> {
         {
             return tile
                 .quarters()
-                .try_for_each(|part| self.tile(frame, part, sink, cancelled, stop));
+                .try_for_each(|part| self.tile(frame, part, sink, quarters, stop));
         }
         let seen = self.generation.load(Ordering::SeqCst);
-        match self.run_tile(frame, tile) {
+        match self.run_tile(frame, tile, hooks) {
             Ok(pixels) => {
                 sink.put(tile, &pixels);
                 Ok(())
@@ -686,7 +719,7 @@ impl<'a> Upscaler<'a> {
                 // everything again, or go on the processor, and then this tile
                 // once more.
                 if self.recover(seen, cancelled) {
-                    return self.tile(frame, tile, sink, cancelled, stop);
+                    return self.tile(frame, tile, sink, hooks, stop);
                 }
                 if cancelled() {
                     bail!("Cancelled");
@@ -695,7 +728,7 @@ impl<'a> Upscaler<'a> {
             }
             Err(_) => {
                 tile.quarters()
-                    .try_for_each(|part| self.tile(frame, part, sink, cancelled, stop))?;
+                    .try_for_each(|part| self.tile(frame, part, sink, quarters, stop))?;
                 // The quarters worked and the whole did not: for want of
                 // memory, so the others need not try that again. Not so after
                 // the card was loaded again, which was not for the memory, nor
@@ -710,39 +743,86 @@ impl<'a> Upscaler<'a> {
         }
     }
 
-    fn run_tile<T: Sample>(&self, frame: &Frame<'_, T>, tile: Rect) -> Result<Vec<T>> {
+    /// Makes `tile` larger. On the processor `hooks` hear how far it is, and a
+    /// cancel ends the run with the error "Cancelled".
+    fn run_tile<T: Sample>(
+        &self,
+        frame: &Frame<'_, T>,
+        tile: Rect,
+        hooks: Hooks<'_>,
+    ) -> Result<Vec<T>> {
         let borders = Borders::of(tile, (frame.width, frame.height));
         let (width, height) = borders.grow(tile);
-        // Kept until the result is used: it lives in memory of the network.
+        let scale = self.scale.factor();
+        // Kept until the result is used: it may live in memory of the network.
         let net = self.net.read().unwrap_or_else(|err| err.into_inner());
         let net = net.as_ref().context("The upscaler is not loaded.")?;
         // Filled before the slot is taken, so the other worker can run meanwhile.
-        let mut input = net.input(width, height)?;
-        planes(frame, tile, borders, &mut input);
+        match net {
+            Network::Card(net) => {
+                let mut input = net.input(width, height)?;
+                planes(frame, tile, borders, input.planes());
+                self.check_for_tests(true, width * height)?;
+                let output = {
+                    let _slot = self.slots.take();
+                    net.run(&input)?
+                };
+                self.strikes.store(0, Ordering::SeqCst);
+                let planes = [output.plane(0), output.plane(1), output.plane(2)];
+                Ok(interleave(
+                    planes,
+                    output.width,
+                    scale,
+                    tile,
+                    borders,
+                    frame.channels,
+                ))
+            }
+            Network::Processor(net) => {
+                let mut input = vec![0_f32; 3 * width * height];
+                planes(frame, tile, borders, three_mut(&mut input));
+                self.check_for_tests(false, width * height)?;
+                let part = |share: f32| {
+                    (hooks.progress)(share);
+                    !(hooks.cancelled)()
+                };
+                let output = {
+                    let _slot = self.slots.take();
+                    net.run(&input, (width, height), &part)
+                };
+                let Some(output) = output else {
+                    bail!("Cancelled");
+                };
+                self.strikes.store(0, Ordering::SeqCst);
+                Ok(interleave(
+                    three(&output),
+                    width * scale,
+                    scale,
+                    tile,
+                    borders,
+                    frame.channels,
+                ))
+            }
+        }
+    }
+
+    /// For tests: fails the way a card that is out of memory or lost does.
+    fn check_for_tests(&self, card: bool, pixels: usize) -> Result<()> {
         #[cfg(test)]
         {
             let too_big = self.fail_above.load(Ordering::SeqCst);
-            if too_big != 0 && width * height > too_big {
+            if too_big != 0 && pixels > too_big {
                 self.failed_runs.fetch_add(1, Ordering::SeqCst);
                 bail!("The upscaler failed (-3).");
             }
-            if self.broken.load(Ordering::SeqCst) != 0 && net.gpu().is_some() {
+            if self.broken.load(Ordering::SeqCst) != 0 && card {
                 bail!("The upscaler failed (-4).");
             }
             self.made_runs.fetch_add(1, Ordering::SeqCst);
         }
-        let output = {
-            let _slot = self.slots.take();
-            net.run(&input)?
-        };
-        self.strikes.store(0, Ordering::SeqCst);
-        Ok(interleave(
-            &output,
-            self.scale.factor(),
-            tile,
-            borders,
-            frame.channels,
-        ))
+        #[cfg(not(test))]
+        let _ = (card, pixels);
+        Ok(())
     }
 
     /// Loads the network and the graphics instance again, after a pause, for the
@@ -777,7 +857,9 @@ impl<'a> Upscaler<'a> {
             // The old network goes first, so that the last user of the graphics
             // instance destroys it, and the new one starts a fresh one.
             drop(net.take());
-            *net = Net::load(self.scale, Some(target.clone())).ok();
+            *net = Net::load(self.scale, target.0.clone(), target.1)
+                .ok()
+                .map(Network::Card);
             #[cfg(test)]
             self.broken
                 .compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
@@ -789,7 +871,7 @@ impl<'a> Upscaler<'a> {
         }
         // The card does not come back: the processor does the rest.
         drop(net.take());
-        *net = Net::load(self.scale, None).ok();
+        *net = upscale_cpu::load(self.scale).ok().map(Network::Processor);
         *self.target.lock().unwrap_or_else(|err| err.into_inner()) = None;
         self.lower_tile(PROCESSOR_TILE);
         if let Some(job) = self.job {
@@ -922,15 +1004,23 @@ fn shrink_to(most: (usize, usize), room: u64) -> (usize, usize) {
     (side(most.0), side(most.1))
 }
 
+/// One buffer as three planes, which are a third of it each.
+fn three_mut(buffer: &mut [f32]) -> [&mut [f32]; 3] {
+    let len = buffer.len() / 3;
+    let (first, rest) = buffer.split_at_mut(len);
+    let (second, third) = rest.split_at_mut(len);
+    [first, second, third]
+}
+
+fn three(buffer: &[f32]) -> [&[f32]; 3] {
+    let len = buffer.len() / 3;
+    [&buffer[..len], &buffer[len..2 * len], &buffer[2 * len..]]
+}
+
 /// The tile and its borders as three planes of numbers from 0 to 1. Beyond the
 /// edge of the frame the outermost pixels are repeated, which does not leave
 /// the dark rims that zeros would.
-fn planes<T: Sample>(
-    frame: &Frame<'_, T>,
-    tile: Rect,
-    borders: Borders,
-    input: &mut crate::ncnn::Input,
-) {
+fn planes<T: Sample>(frame: &Frame<'_, T>, tile: Rect, borders: Borders, planes: [&mut [f32]; 3]) {
     let (width, _) = borders.grow(tile);
     let column_offsets: Vec<usize> = (0..width)
         .map(|x| {
@@ -940,9 +1030,8 @@ fn planes<T: Sample>(
                 * frame.step
         })
         .collect();
-    // The mat is not cleared: every element of every row is written here.
-    input
-        .planes()
+    // The planes are not cleared: every element of every row is written here.
+    planes
         .into_par_iter()
         .enumerate()
         .for_each(|(plane, data)| {
@@ -964,9 +1053,11 @@ fn planes<T: Sample>(
 
 /// Cuts the border off the result and writes what is left as whole numbers, a
 /// pixel after the other. Gray is the mean of the three planes. At 4K this
-/// takes a few milliseconds, because it runs on all cores.
+/// takes a few milliseconds, because it runs on all cores. `row_length` is the
+/// length of a row of the planes.
 fn interleave<T: Sample>(
-    output: &crate::ncnn::Output,
+    planes: [&[f32]; 3],
+    row_length: usize,
     scale: usize,
     tile: Rect,
     borders: Borders,
@@ -974,8 +1065,6 @@ fn interleave<T: Sample>(
 ) -> Vec<T> {
     let (width, height) = (tile.width * scale, tile.height * scale);
     let (left, top) = (borders.left * scale, borders.top * scale);
-    let row_length = output.width;
-    let planes = [output.plane(0), output.plane(1), output.plane(2)];
     let mut pixels = vec![T::default(); width * height * channels];
     pixels
         .par_chunks_mut(width * channels)
@@ -1004,9 +1093,9 @@ pub mod testing {
     use super::*;
     use std::sync::MutexGuard;
 
-    /// The network, or nothing where the library is not installed. Tests take
-    /// turns with it: several networks started and stopped at the same time
-    /// have made the graphics driver fail.
+    /// The network on the card, or nothing where the library is not installed.
+    /// Tests take turns with it: several networks started and stopped at the
+    /// same time have made the graphics driver fail.
     pub fn engine(scale: Scale) -> Option<(MutexGuard<'static, ()>, Upscaler<'static>)> {
         engine_on(scale, true)
     }
@@ -1015,7 +1104,8 @@ pub mod testing {
         scale: Scale,
         gpu: bool,
     ) -> Option<(MutexGuard<'static, ()>, Upscaler<'static>)> {
-        let turn = take_turn()?;
+        // The processor needs no library.
+        let turn = if gpu { take_turn()? } else { turn() };
         let up = if gpu {
             Upscaler::new(scale)
         } else {
@@ -1024,9 +1114,14 @@ pub mod testing {
         Some((turn, up.unwrap()))
     }
 
+    /// For tests that need a card: nothing where the library is not installed.
     pub fn take_turn() -> Option<MutexGuard<'static, ()>> {
+        crate::ncnn::available().then(turn)
+    }
+
+    pub fn turn() -> MutexGuard<'static, ()> {
         static TURN: Mutex<()> = Mutex::new(());
-        crate::ncnn::available().then(|| TURN.lock().unwrap_or_else(|err| err.into_inner()))
+        TURN.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -1197,14 +1292,95 @@ mod tests {
             channels: 3,
             buffer: Mutex::new(vec![0_u8; width * height * 4 * 3]),
         };
-        // The processor takes 512 x 512; this one is smaller still.
+        // The processor takes as much as a card; this one is smaller still.
         up.lower_tile((100, 75));
         up.made_runs.store(0, Ordering::SeqCst);
         let stop = AtomicBool::new(false);
-        up.tile(&frame, Rect::whole(width, height), &sink, &|| false, &stop)
+        // The quarters do not report their progress one by one.
+        let heard = AtomicUsize::new(0);
+        let counting = Hooks {
+            progress: &|_| {
+                heard.fetch_add(1, Ordering::SeqCst);
+            },
+            cancelled: &|| false,
+        };
+        up.tile(&frame, Rect::whole(width, height), &sink, counting, &stop)
             .unwrap();
         assert_eq!(up.made_runs.load(Ordering::SeqCst), 4);
+        assert_eq!(heard.load(Ordering::SeqCst), 0);
         assert!(sink.buffer.lock().unwrap().iter().any(|value| *value != 0));
+    }
+
+    /// A picture that the kernel cuts into two rectangles, which one thread does
+    /// one after the other.
+    fn wide_frame(samples: &[u8]) -> Frame<'_, u8> {
+        Frame {
+            samples,
+            width: 200,
+            height: 3,
+            step: 3,
+            channels: 3,
+        }
+    }
+
+    fn one_thread() -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_processor_needs_no_graphics_driver_and_reports_its_progress() {
+        use super::testing::engine_on;
+        // Not even the library: this runs where there is none.
+        let Some((_turn, up)) = engine_on(Scale::Two, false) else {
+            return;
+        };
+        assert!(!up.on_gpu());
+        assert_eq!(crate::ncnn::instance_users(), 0);
+        let samples = noise(200, 3);
+        let heard = Mutex::new(Vec::new());
+        let hooks = Hooks {
+            progress: &|share| heard.lock().unwrap().push(share),
+            cancelled: &|| false,
+        };
+        let rect = Rect::whole(200, 3);
+        let pixels = one_thread()
+            .install(|| up.upscale_rect(&wide_frame(&samples), rect, hooks))
+            .unwrap();
+        assert_eq!(pixels.len(), 400 * 6 * 3);
+        assert_eq!(crate::ncnn::instance_users(), 0);
+        // One tile of two rectangles: half, all (the kernel), and all again.
+        let heard = heard.into_inner().unwrap();
+        assert!(heard.len() >= 3, "{heard:?}");
+        assert!(heard.windows(2).all(|pair| pair[0] <= pair[1]), "{heard:?}");
+        assert!(heard[0] > 0.0 && heard[0] < 1.0, "{heard:?}");
+        assert_eq!(heard.last(), Some(&1.0));
+    }
+
+    #[test]
+    fn a_cancel_stops_the_processor_inside_a_tile() {
+        use super::testing::engine_on;
+        let Some((_turn, up)) = engine_on(Scale::Two, false) else {
+            return;
+        };
+        let samples = noise(200, 3);
+        let stop = AtomicBool::new(false);
+        let heard = AtomicUsize::new(0);
+        // The user cancels while the first rectangle is done.
+        let hooks = Hooks {
+            progress: &|_| {
+                heard.fetch_add(1, Ordering::SeqCst);
+                stop.store(true, Ordering::SeqCst);
+            },
+            cancelled: &|| stop.load(Ordering::SeqCst),
+        };
+        let result = one_thread()
+            .install(|| up.upscale_rect(&wide_frame(&samples), Rect::whole(200, 3), hooks));
+        assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+        // The second rectangle was skipped: only the first one reported.
+        assert_eq!(heard.load(Ordering::SeqCst), 1);
     }
 
     #[test]
