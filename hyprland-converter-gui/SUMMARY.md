@@ -74,9 +74,10 @@ It ships as a self-contained AppImage.
 - `gif`, `color_quant`, `rayon`: GIF encoding on all cores
 - `ksni` 0.3: KDE/freedesktop StatusNotifier tray icon (blocking API,
   `async-io` runtime)
-- `libloading`: loads the upscaling engine, ncnn, at run time
-- `ncnn` (bundled in the AppImage, loaded when first needed, Vulkan): runs the
-  upscaling networks; the two models are embedded in the program
+- `ash`: Vulkan, for our own upscaling engine; the driver is loaded at run time
+- `ncnn` (bundled in the AppImage, loaded with `libloading` when it is needed): runs the
+  upscaling networks on graphics cards without matrix cores; the two models are embedded
+  in the program
 - `anyhow`: error reporting
 - `gltf`, `serde_json`: glTF/GLB loading and writing
 - `ffmpeg` (system binary): audio and video conversion
@@ -102,8 +103,12 @@ It ships as a self-contained AppImage.
 | `picker.rs` | the *Convert a file…* dialog |
 | `convert.rs`, `gif.rs`, `mesh.rs`, `obj.rs`, `ply.rs`, `stl.rs`, `youtube.rs` | conversions and downloads |
 | `job.rs` | running ffmpeg and yt-dlp: progress, errors, cancelling, several programs at once |
-| `ncnn.rs` | the thin wrapper around the ncnn library: graphics instance, network, one run |
-| `tuning.rs` | finds the fastest settings that are right on this graphics card |
+| `gpu.rs` | what is known of a graphics card, which one to use, and the turn on it |
+| `vulkan.rs`, `assets/shaders/` | our own upscaling engine for cards with matrix cores |
+| `ncnn.rs` | the thin wrapper around the ncnn library, for the other cards |
+| `upscale_cpu.rs` | our own upscaling kernel for the processor |
+| `model.rs` | reads the numbers of the networks from the embedded files |
+| `tuning.rs` | finds the fastest way that is right on this graphics card |
 | `graphics.rs` | cards and drivers of the system, hints, `--graphics` |
 | `worker.rs` | the process that upscaling runs in, and what to do when it crashes |
 | `upscale.rs` | tiles, borders, number formats, recovery from a lost graphics card, changed areas |
@@ -113,47 +118,83 @@ It ships as a self-contained AppImage.
 
 ### Upscaling
 
-- **Engine.** Two small SRVGGNetCompact networks (CC-BY-4.0, in
+- **Networks.** Two small SRVGGNetCompact networks (CC-BY-4.0, in
   `assets/models/`, see its README): `2xNomosUni_compact_multijpg` for 2× and
-  `4xLSDIRCompactC3` for 4×. They are a few megabytes each and fast enough for
-  video; other models of the same families were compared while developing, and
-  larger ones are slower. ncnn runs them on any Vulkan
-  card; it is loaded with `dlopen` (`ncnn.rs`), so the program starts and converts
-  without it, and the AppImage carries it in `usr/lib`.
-- **Tiles.** A picture is cut into near-equal tiles of at most 1920 × 1088 pixels
-  (512 × 512 on the processor), also limited so that the
-  tiles in flight use at most half of the graphics memory. Each tile gets `PAD` = 14 pixels of real neighbours, or
-  `EDGE` = 6 where it only repeats the edge of the picture, which is cut off again.
-  A tile that fails is tried in quarters down to 64 pixels, and when the quarters
-  work (too little memory) the tiles after it are smaller at once.
+  `4xLSDIRCompactC3` for 4×. They are 18 convolutions of 3×3 with 64 channels, a few
+  megabytes each and fast enough for video; other models of the same families were
+  compared while developing, and larger ones are slower.
+- **Three ways to run them.** They make the same picture, within 1 to 3 of 255:
+
+  | Way | Where | One run, for a pixel of the source, 2× / 4× |
+  |---|---|---|
+  | our own engine, `vulkan.rs` | cards with matrix cores: NVIDIA RTX, AMD RX 7000 and newer with RADV | 27 / 31 ns (RTX 3060) |
+  | ncnn, `ncnn.rs` | the other cards with Vulkan | 86 / 111 ns (RTX 3060) |
+  | our own kernel, `upscale_cpu.rs` | no card, or one that fails | about 600 ns (8 cores, AVX-512) |
+
+- **The engine** (`vulkan.rs`, shaders in `assets/shaders/`) uses
+  `VK_KHR_cooperative_matrix` with matrices of 16×16 in 16 bits. The 16 middle layers
+  are one pass each, convolution and PReLU together, and a subgroup makes 16×8 pixels
+  at once (16×4 on AMD, whose compiler runs out of registers with 8 rows). The first and
+  last passes read and write the packed samples of the picture, so nothing is converted
+  on the processor. The order of the loops in `middle.comp` is what NVIDIA's compiler fits
+  in registers: change it and the pass takes three times as long. Only a card that lists
+  exactly the matrices, limits and features that the shaders use gets it (`fit`), so an
+  unknown one keeps ncnn. The SPIR-V is committed; `assets/shaders/build.sh` makes it again
+  (needs glslc), and a test fails when that was forgotten. A pipeline takes 0.7 to 3 s to
+  compile, so the compiled ones are kept in
+  `~/.cache/hyprland-converter/pipelines-<card>.bin`.
+- **The processor's kernel** (`upscale_cpu.rs`) is Winograd F(4×4, 3×3) in AVX-512, AVX2
+  or plain Rust, chosen at run time. Each thread takes a rectangle through all the layers in
+  bands of four rows, which stay in the cache. It is six times as fast as ncnn on the
+  processor, needs no library, and is the judge of the cards: their results are compared
+  with its result.
+- **ncnn** is loaded with `dlopen` when a card needs it, so the program starts and
+  converts without it, and the AppImage carries it in `usr/lib`. The layers after the last
+  convolution have `31=1` in the `.param` files, which keeps them at 32 bits: coordinates
+  in 16 bits drew stripes. (The engine has its own shaders for that part and calculates it
+  in 32 bits.)
+- **Tiles.** A picture is cut into near-equal tiles of at most 1920 × 1088 pixels, also
+  limited so that they use at most half of the graphics memory. Each tile gets `PAD` = 14
+  pixels of real neighbours, or `EDGE` = 6 where it only repeats the edge of the picture,
+  which is cut off again. The engine's shaders need multiples of 16 × 8, so its tiles get
+  more where that is missing, always from inside one fixed area of the whole frame (`sides`
+  in `vulkan.rs`): what the network sees at an edge must not depend on the tile, or the edge
+  of a video would flicker. A tile that fails is tried in quarters down to 64 pixels, and
+  when the quarters work (too little memory) the tiles after it are smaller at once.
 - **One run at a time.** Two runs on the card at once made the graphics driver
-  fail now and then; the second thread only prepares the next tile. It costs
-  10 to 15% of the speed. A lock on `$XDG_RUNTIME_DIR/hyprland-converter.card`
-  makes other wheels take turns too.
+  fail now and then; the second thread only prepares the next tile. The card still works
+  96 to 99% of the time. A lock on `$XDG_RUNTIME_DIR/hyprland-converter.card`
+  makes other wheels take turns too, and whoever waits holds `hyprland-converter.next`, so
+  that a long video cannot take the card again and again before a picture gets it.
 - **A process of its own** (`worker.rs`). A driver that crashes takes its process
   with it, so upscaling runs in `--upscale-worker`, which reports its progress, the
   notes and what it is doing on the card, a line each. A crash in a test skips that
-  setting, the first crash at work tries the card once more, and the next one, or one
-  while the driver starts, goes to the processor, where no driver is loaded at all.
+  way. A crash at work is tried once more; when the engine crashes a second time, ncnn takes
+  over on the card, and when that does, or when the driver crashes while it starts, the
+  processor, where no driver is loaded at all.
   A watchdog ends a worker whose driver does not answer (30 s to start, 120 s to load,
   60 s for a run). The worker and its ffmpegs share a process group and die with the
   wheel, whatever ends it. `--graphics` works the same way.
-- **Settings per card** (`tuning.rs`). Which way of calculating is fast and right
-  depends on the card and driver, so each one that the card claims to support is tried
-  on it at the first use: `safe` (Winograd, 32 bits), `half` (Winograd, 16 bits) and
-  `matrix` (no Winograd, 16 bits, on the matrix cores of NVIDIA RTX and AMD RX 7000
-  and newer). The result is compared with the processor's, far from the origin where
-  errors of coordinates show. The fastest right one is kept in
-  `~/.cache/hyprland-converter/graphics.json` until the driver, ncnn or the test
-  changes. Nothing right means the next card, if there is one, and then the processor. A
-  card that needs more than 1000 ns a pixel is compared with the processor, which is
-  taken when it is 1.3 times faster. A small first run makes the test picture fit slow
-  cards. A setting that crashed the driver in the test, or twice at work, is skipped.
-- **`31=1`.** The layers after the last convolution have it in the `.param` files,
-  which keeps them at 32 bits: coordinates in 16 bits drew stripes.
+- **Ways per card** (`tuning.rs`). What is fast and right depends on the card and driver, so
+  each way that the card claims to support is tried on it at the first use: the engine
+  and ncnn's `safe` (Winograd, 32 bits), `half` (Winograd, 16 bits) and `matrix` (no
+  Winograd, 16 bits, on matrix cores). The result is compared with the processor's, and
+  the engine's also with itself. The fastest right one is kept in
+  `~/.cache/hyprland-converter/graphics.json` until the driver, ncnn, the shaders or the test
+  change. With NVIDIA's driver the engine is tried first and taken at once when it is right,
+  as nothing of ncnn comes near it; with the others it comes last and has to win. An error
+  (a game has all the memory) is not remembered until it came twice in a row. Nothing right
+  means the next card, if there is one, and then the processor. A card that needs more than
+  400 ns a pixel is compared with the processor, which is taken when it is 1.3 times faster.
+  A small first run makes the test picture fit slow cards. A way that crashed the driver in
+  the test, or twice at work, is skipped.
+- **NVIDIA's shader analysis.** The driver analyses a hot shader that it finds in its own disk
+  cache in the background, and for five runs ours works with counters in it, up to 29 times
+  as slow: every job longer than 5 s lost 1.2 (360p) to 4.5 s (1080p). So while the engine
+  is in use the worker gets `__GL_SHADER_DISK_CACHE=0`, unless you have set it yourself.
 - **Time limit.** The measured speed also limits the tile, so that one run takes
   at most 0.4 s: amdgpu resets a card that is busy for too long.
-- **Drivers** (`ncnn.rs`, `graphics.rs`). Of several drivers for one AMD card RADV is
+- **Drivers** (`gpu.rs`, `graphics.rs`). Of several drivers for one AMD card RADV is
   taken, then AMDVLK, then AMDGPU-PRO. Software drivers are never used. The cards in `/sys/bus/pci/devices` are compared
   with those that Vulkan shows, which tells what is missing: the wheel and the
   notification name the package to install, or say that the user may not open the
@@ -165,20 +206,21 @@ It ships as a self-contained AppImage.
 - **Testing without the card.** Mesa's `amdgpu_noop_drm_shim` (`-Dtools=drm-shim`,
   `AMDGPU_GPU_ID=navi31`) lets the real RADV run without an AMD card. It compiles the
   shaders but calculates nothing. Intel's is `intel_noop_drm_shim` (`INTEL_STUB_GPU_PLATFORM=dg2`). llvmpipe
-  calculates, with `HYPRLAND_CONVERTER_SOFTWARE_CARD=1` in a debug build.
+  calculates, with `HYPRLAND_CONVERTER_SOFTWARE_CARD=1` in a debug build, but only ncnn's ways.
 - **Breaking it on purpose** (debug builds). `--upscale 2|4 <file>` does what the
-  wheel does, and `HYPRLAND_CONVERTER_BREAK` is one of `start`, `test-half`,
+  wheel does, and `HYPRLAND_CONVERTER_BREAK` is one of `start`, `test-engine`, `test-half`,
   `test-matrix`, `run:N`, `once:run:N` (with a new file in
   `HYPRLAND_CONVERTER_BREAK_ONCE`), `lost:N` and `hang` (with
   `HYPRLAND_CONVERTER_WATCHDOG=4`). Set `XDG_CACHE_HOME` too, or your real card is
   marked as crashing.
-- **Reused memory.** The input is written straight into memory of ncnn, which a pool
-  keeps for the next frame. New pages cost 10 ms per 1080p frame at 2×, 35 ms at 4×.
-- **What is left.** The card is busy for about 90% of a video's time, nearly all of
-  it in the convolutions. `bench_upscale` in `upscale_video.rs` measures whole files.
+- **What is left.** The card is busy all the time, nearly all of it in the 16 middle layers,
+  and at 170 W the RTX 3060 lowers its clock from 1980 to about 1780 MHz. Winograd on
+  the matrix cores, other shapes of matrices and more passes at once were tried and are
+  not faster. `bench_upscale` in `upscale_video.rs` measures whole files.
 - **A lost card** (suspend, driver reset): when even the smallest tile fails, the
-  network and the graphics instance are destroyed and loaded again after a pause
+  network and the graphics instance are made again after a pause
   of 1, 3 and 10 seconds, at most three times without a tile that worked. After that the processor does the rest, from the same frame on.
+  A card that is lost is never cleaned up, as the driver may hang in it.
 - **Color.** 8 and 16 bit samples; alpha is made larger as a gray picture after
   the hidden color of transparent pixels was spread to its neighbours; GIFs keep
   the palette of the original frames and dither each frame as soon as it is made.
@@ -188,6 +230,13 @@ It ships as a self-contained AppImage.
   from the source. Only the rectangle of a frame that differs from the one before
   is made again. Nothing goes through a file, the queues are short, and the
   memory stays flat.
+- **Encoders.** The card is so fast that the encoder can hold it up. x264 `faster` crf 18 and
+  x265 `superfast` crf 18 are used where the processor keeps up (`holds_up`, from the
+  measured speed of the card and the number of threads), and NVIDIA's encoder where it would
+  not: at 4×, and at 2× with fewer threads. Its constant QP 21 (H.264) and 23 (HEVC) give at
+  least the quality of the processor's (VMAF, SSIM), in files up to 1.6 times as large. HDR10
+  always goes to x265, which writes its numbers. If the card's encoder fails, the video starts
+  again with the processor's.
 - **Background.** The window is destroyed, the process waits for the job and
   updates one notification (at most every 2 seconds) that has a *Cancel*
   action.
@@ -293,7 +342,9 @@ focused terminal. The wheel then uses a file the user has copied.
     clip.
 13. **AppImage packaging.** The program only needs the C library, so the AppImage
     contains just the binary, ncnn in `usr/lib`, the icon and the desktop entry. `ffmpeg` and
-    `yt-dlp` are intentionally left as system dependencies.
+    `yt-dlp` are intentionally left as system dependencies. It starts with glibc 2.35 and
+    newer (Ubuntu 22.04, Debian 12): `old_glibc.rs` has the two functions that a newer glibc
+    would ask for, and `build-appimage.sh` warns when another one comes.
 
 ## Building and using
 
@@ -304,7 +355,9 @@ the [usage guide](USAGE.md) for everything else.
 
 `cargo test` covers upscaling (sizes, formats, 16 bits, transparency, GIFs, seams
 between tiles, a lost card, video with sound, subtitles, HDR and rotation,
-cancelling), crashes of the worker (with a script in its place), the notifications against a private bus with a fake service, the
+cancelling), the processor's kernels against the plain calculation, the engine against
+the processor (only where a card can run it), what a card must be able to do (with
+descriptions of cards that nobody here has), crashes of the worker (with a script in its place), the notifications against a private bus with a fake service, the
 texts and buttons of the wheel, and file type detection, image conversion (every pixel type to
 every format, transparency, camera rotation), unusual videos and songs, 3D round-trips (OBJ → OBJ/STL/PLY/GLB), video → GIF, video → audio,
 URI-list parsing, wheel format/output naming, YouTube URL normalization,

@@ -4,6 +4,10 @@
 
 ### Option A: AppImage (no install)
 
+Download it from the
+[releases](https://github.com/im-just-better/hyprland-file_converter/releases), or
+build it with `./build-appimage.sh`.
+
 ```bash
 chmod +x HyprlandConverter-x86_64.AppImage
 ./HyprlandConverter-x86_64.AppImage
@@ -103,14 +107,18 @@ original is never touched.
 - **Videos** become MP4 (MKV and WebM become MKV), with the sound, the subtitles
   and the chapters of the original. They are encoded again (H.264, or HEVC
   above 4096 pixels and for 10-bit video, which stays 10-bit with its HDR
-  tags). Variable frame rates and pictures that are stored sideways are
+  tags), by the processor, or by the encoder of an NVIDIA card where the processor
+  would be the slower one. Those files are up to 1.6 times as large, and look at least
+  as good. Variable frame rates and pictures that are stored sideways are
   handled; only the part of a frame that changed is made again.
 - **Speed.** The graphics card does the work. On an RTX 3060, 2× makes about
-  43 frames per second of a 640 × 360 video, 10 of 1280 × 720 and 4.5 of
-  1920 × 1080, so a ten-minute 1080p clip at 30 frames per second takes a bit
-  over an hour; a picture of 12 megapixels takes about two seconds. 4× is slower.
+  124 frames per second of a 640 × 360 video, 34 of 1280 × 720 and 16 of
+  1920 × 1080, so a ten-minute 1080p clip at 30 frames per second takes about
+  20 minutes; a picture of 12 megapixels takes about 0.6 s. 4× is a little slower
+  (103, 30 and 13).
 - **Graphics cards.** AMD, NVIDIA and Intel cards work, with their Vulkan
-  driver. The first upscale of each size takes a few seconds longer, because the
+  driver. The fastest are those with matrix (AI) cores: NVIDIA RTX, and AMD RX 7000 and
+  newer. The first upscale of each size takes a few seconds longer, because the
   card is tested for the fastest way that gives a correct picture; a driver
   update tests it again. If a driver is missing the wheel names the package,
   such as `vulkan-radeon` (Arch) or `mesa-vulkan-drivers` (Debian, Ubuntu,
@@ -119,9 +127,9 @@ original is never touched.
 - **When the card does not work.** The upscale goes on with the processor, and the
   wheel and the notification say that it will be slow and why: no card or driver, a driver that crashes,
   hangs or gives wrong pictures, no access to the card, or an NVIDIA update that
-  needs a restart. The processor is slow: about eight seconds for a 1080p picture,
-  and for every frame of a 1080p video, so a minute of it takes hours; the wheel shows
-  the time left, and you can let it go on in the background. A slow integrated card
+  needs a restart. The processor is slow: about 1.5 s for a 1080p picture with eight
+  cores, and for every frame of a 1080p video, so a minute of it takes about 45 minutes;
+  the wheel shows the time left, and you can let it go on in the background. A slow integrated card
   is announced too. A card that only stopped for a moment, as
   after suspend, is tried again first.
 - **Progress and time.** The center shows the percentage, and once a few
@@ -362,6 +370,8 @@ echo "$WAYLAND_DISPLAY" "$DISPLAY"
 - If FUSE is unavailable, run it with
   `APPIMAGE_EXTRACT_AND_RUN=1 ./HyprlandConverter-x86_64.AppImage`.
 - The AppImage starts silently in the tray; there is no main window by design.
+- ``version `GLIBC_2.35' not found``: the system is too old. It needs glibc 2.35 or
+  newer (Ubuntu 22.04, Debian 12, Fedora 36).
 
 ### "ffmpeg is not installed"
 

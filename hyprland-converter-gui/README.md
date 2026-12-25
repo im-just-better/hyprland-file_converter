@@ -30,8 +30,9 @@ system tray, and its only UI is the radial wheel.
 - **GIF length menu**: picking GIF for a video turns the ring into the clip
   lengths (3 seconds to 1 minute) before converting
 - **Upscaling**: the last segment for pictures and videos makes them 2× or 4×
-  larger with a neural network on the graphics card (Vulkan), and the job can go
-  on in the background with a desktop notification
+  larger with a neural network on the graphics card (Vulkan; fastest on NVIDIA RTX and
+  AMD RX 7000 and newer), and the job can go on in the background with a desktop
+  notification
 - **Live progress**: the wheel center shows a progress bar for conversions and
   downloads; **Esc** cancels a conversion and removes the unfinished file
 - **Clean light theme**: a white backdrop with layered grey surfaces, smoothly
@@ -143,7 +144,9 @@ that, bind two keys of your choice to `hyprland-converter --trigger` and
 
 ## Quick start (AppImage)
 
-A prebuilt AppImage is produced at `dist/HyprlandConverter-x86_64.AppImage`:
+Download `HyprlandConverter-x86_64.AppImage` from the
+[releases](https://github.com/im-just-better/hyprland-file_converter/releases), or build
+it (see below); then it is in `dist/`.
 
 ```bash
 chmod +x HyprlandConverter-x86_64.AppImage
@@ -151,8 +154,14 @@ chmod +x HyprlandConverter-x86_64.AppImage
 ./HyprlandConverter-x86_64.AppImage photo.png  # wheel for one file
 ```
 
-`ffmpeg` and `yt-dlp` are **not** bundled; install them on the target machine for audio/video conversion
-and YouTube downloads.
+It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). `ffmpeg` and `yt-dlp`
+are **not** bundled; install them for audio/video conversion and YouTube downloads. The Alt
+gestures come with [`install-integration.sh`](#install-autostart-and-the-alt-gestures), which
+is in this repository:
+
+```bash
+./install-integration.sh /path/to/HyprlandConverter-x86_64.AppImage
+```
 
 ## Build from source
 

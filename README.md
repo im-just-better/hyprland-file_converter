@@ -45,22 +45,32 @@ Details are in the [usage guide](hyprland-converter-gui/USAGE.md#desktop-support
 
 ## Quick start
 
+Download `HyprlandConverter-x86_64.AppImage` from the
+[releases](https://github.com/im-just-better/hyprland-file_converter/releases):
+
 ```bash
-cd hyprland-converter-gui
-
-# Portable AppImage (recommended)
-./build-appimage.sh
-./dist/HyprlandConverter-x86_64.AppImage   # adds a tray icon
-
-# Or build and run from source
-cargo run --release                        # tray only
-cargo run --release -- path/to/file.png    # wheel for one file
+chmod +x HyprlandConverter-x86_64.AppImage
+./HyprlandConverter-x86_64.AppImage        # adds a tray icon
 ```
 
-Install the Alt hotkeys, the tray autostart and the app launcher:
+Install the Alt hotkeys, the tray autostart and the app launcher with the script of this
+repository. The AppImage must stay where it is afterwards:
 
 ```bash
+git clone https://github.com/im-just-better/hyprland-file_converter.git
+cd hyprland-file_converter/hyprland-converter-gui
+./install-integration.sh /path/to/HyprlandConverter-x86_64.AppImage
+```
+
+Or build it yourself:
+
+```bash
+cd hyprland-converter-gui
+./build-appimage.sh                        # dist/HyprlandConverter-x86_64.AppImage
 ./install-integration.sh
+
+cargo run --release                        # or run it from source: tray only
+cargo run --release -- path/to/file.png    # wheel for one file
 ```
 
 Run it inside the desktop you want to set up. It writes a wrapper in
@@ -83,6 +93,7 @@ and lists anything left for you to do.
 
 ## Runtime requirements
 
+- glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36) for the AppImage
 - `ffmpeg` for audio and video conversion
 - `yt-dlp` for YouTube downloads
 - `wl-clipboard`, only where the compositor has no data-control protocol (GNOME):
