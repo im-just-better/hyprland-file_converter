@@ -146,12 +146,10 @@ pub fn reserve_first(candidates: impl Iterator<Item = PathBuf>) -> std::io::Resu
         {
             Ok(_) => return Ok(candidate),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(err).with_context(|| format!("Cannot write to {}", dir.display()));
-            }
+            Err(err) => return Err(err),
         }
     }
-    unreachable!("the counter does not end")
+    unreachable!("the candidates do not end")
 }
 
 // ---------------------------------------------------------------------------
@@ -526,29 +524,46 @@ fn write_jpeg(image: &RgbImage, profile: Option<&[u8]>, quality: u8, output: &Pa
 }
 
 fn convert_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
-    let streams = matches!(target, "aac" | "m4a" | "ogg")
+    let streams = matches!(target, "aac" | "m4a" | "ogg" | "wav")
         .then(|| probe(input))
-        .flatten();
-    let copy = streams.is_some_and(|streams| streams.audio_fits(target));
+        .flatten()
+        .unwrap_or_default();
+    let copy = streams.audio_fits(target);
     with_encoding_fallback(copy, job, |copy| {
         let mut command = ffmpeg(&[], input);
+        // Ogg keeps the tags with the sound, where ffmpeg does not look for them.
+        if extension_of(input) == "ogg" {
+            command.args(["-map_metadata", "0:s:a:0"]);
+        }
         // Cover art is a video stream. Only these formats get it right by
         // default; others fail or turn the picture into a video.
         if !matches!(target, "mp3" | "flac") {
             command.arg("-vn");
         }
         add_audio_codec(&mut command, target, copy);
+        add_wav_depth(&mut command, target, streams.bits);
         run_ffmpeg(command, input, output, job)
     })
 }
 
+/// ffmpeg writes WAV with 16 bits unless it is told to keep more.
+fn add_wav_depth(command: &mut Command, target: &str, bits: u32) {
+    match bits {
+        17..=24 if target == "wav" => command.args(["-c:a", "pcm_s24le"]),
+        25.. if target == "wav" => command.args(["-c:a", "pcm_s32le"]),
+        _ => command,
+    };
+}
+
 /// Extracts the first audio stream from a video.
 fn extract_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
-    let copy = target != "wav" && probe(input).is_some_and(|streams| streams.audio_fits(target));
+    let streams = probe(input).unwrap_or_default();
+    let copy = target != "wav" && streams.audio_fits(target);
     with_encoding_fallback(copy, job, |copy| {
         let mut command = ffmpeg(&[], input);
         command.args(["-vn", "-map", "0:a:0"]);
         add_audio_codec(&mut command, target, copy);
+        add_wav_depth(&mut command, target, streams.bits);
         run_ffmpeg(command, input, output, job)
     })
 }
@@ -658,6 +673,8 @@ struct Streams {
     /// and players skip it.
     trimmed: bool,
     audio: String,
+    /// Bits of a sample of lossless sound, or 0.
+    bits: u32,
 }
 
 impl Streams {
@@ -695,7 +712,7 @@ fn probe(input: &Path) -> Option<Streams> {
         .args(["-v", "error", "-of", "json"])
         .args(["-read_intervals", "%+#20", "-show_entries"])
         .arg(
-            "stream=codec_type,codec_name,pix_fmt:stream_side_data=rotation\
+            "stream=codec_type,codec_name,pix_fmt,bits_per_raw_sample:stream_side_data=rotation\
              :stream_disposition=attached_pic:packet=codec_type,pts_time",
         )
         .arg(input)
@@ -748,6 +765,7 @@ fn parse_streams(json: &[u8]) -> Option<Streams> {
                 time.is_some_and(|time: f64| time < start)
             }),
         audio: text(audio, "codec_name"),
+        bits: text(audio, "bits_per_raw_sample").parse().unwrap_or(0),
     })
 }
 
@@ -1023,6 +1041,50 @@ mod tests {
         let two = br#"{"streams": [{"codec_type": "audio", "codec_name": "aac"},
             {"codec_type": "audio", "codec_name": "aac"}]}"#;
         assert_eq!(parse_streams(two).unwrap(), Streams::default());
+    }
+
+    #[test]
+    fn keeps_ogg_tags_and_more_than_16_bits() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = temp_dir("tags-and-bits");
+        let make = |args: &[&str], name: &str| {
+            let path = dir.join(name);
+            let made = Command::new("ffmpeg")
+                .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=1"])
+                .args(args)
+                .arg(&path)
+                .status();
+            assert!(made.unwrap().success());
+            path
+        };
+        let value = |path: &Path, entry: &str| {
+            let output = Command::new("ffprobe")
+                .args(["-v", "error", "-of", "default=nw=1:nk=1", "-show_entries"])
+                .arg(entry)
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let convert = |input: &Path, name: &str| {
+            let output = dir.join(name);
+            convert_file(input, &output, ConvertOptions::default(), &Job::default()).unwrap();
+            output
+        };
+
+        let ogg = make(&["-metadata", "title=Song", "-c:a", "libopus"], "a.ogg");
+        let mp3 = convert(&ogg, "a.mp3");
+        assert_eq!(value(&mp3, "format_tags=title"), "Song");
+
+        let flac = make(
+            &["-sample_fmt", "s32", "-bits_per_raw_sample", "24"],
+            "b.flac",
+        );
+        let wav = convert(&flac, "b.wav");
+        assert_eq!(value(&wav, "stream=codec_name"), "pcm_s24le");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
