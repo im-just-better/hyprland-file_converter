@@ -7,12 +7,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
+use zbus::blocking::connection::Builder;
 use zbus::zvariant::Value;
 
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 /// Notifications are not a progress bar: more often than this is a flicker.
 const UPDATE_EVERY: Duration = Duration::from_secs(2);
+/// A notification service that hangs must not hold up the job for good. This is
+/// what most programs on the bus wait.
+const ANSWER_WITHIN: Duration = Duration::from_secs(25);
 
 /// File manager actions have no terminal, so the error also goes to the
 /// desktop. Gives up after a second when no notification service answers.
@@ -60,6 +64,11 @@ fn call_notify(
     reply.body().deserialize()
 }
 
+/// A connection on which every call ends `within` this time.
+fn connection(bus: zbus::Result<Builder<'_>>, within: Duration) -> Option<Connection> {
+    bus.and_then(|bus| bus.method_timeout(within).build()).ok()
+}
+
 /// The notification of a job that runs without a window. It shows the progress,
 /// has a button that cancels the job, and in the end says how it went. Without
 /// a notification service every call does nothing, and the work goes on.
@@ -76,7 +85,8 @@ pub struct Notifier {
 impl Notifier {
     /// Shows the first state, and cancels `job` when the user presses Cancel.
     pub fn start(title: &str, percent: i32, job: Arc<Job>) -> Self {
-        Self::connect(Connection::session().ok(), title, percent, job)
+        let connection = connection(Builder::session(), ANSWER_WITHIN);
+        Self::connect(connection, title, percent, job)
     }
 
     pub(crate) fn connect(
@@ -313,11 +323,12 @@ pub mod testing {
             Some(Self(child, address.trim().to_string()))
         }
 
+        pub fn builder(&self) -> zbus::Result<Builder<'_>> {
+            Builder::address(self.1.as_str())
+        }
+
         pub fn connect(&self) -> Connection {
-            zbus::blocking::connection::Builder::address(self.1.as_str())
-                .unwrap()
-                .build()
-                .unwrap()
+            self.builder().unwrap().build().unwrap()
         }
     }
 
@@ -348,12 +359,14 @@ pub mod testing {
     pub fn service() -> Option<(PrivateBus, Connection, Log)> {
         let bus = PrivateBus::start()?;
         let log = Arc::new(Mutex::new(Vec::new()));
-        let connection = bus.connect();
-        connection
-            .object_server()
-            .at(PATH, Fake(log.clone()))
+        // The builder has the service listen before it takes the name: added to
+        // a finished connection, it now and then missed the first call.
+        let connection = bus
+            .builder()
+            .and_then(|builder| builder.serve_at(PATH, Fake(log.clone())))
+            .and_then(|builder| builder.name(NAME))
+            .and_then(|builder| builder.build())
             .ok()?;
-        connection.request_name(NAME).ok()?;
         Some((bus, connection, log))
     }
 }
@@ -519,6 +532,24 @@ mod tests {
             bodies,
             ["0%", "The graphics card failed: using the processor", ""]
         );
+    }
+
+    #[test]
+    fn a_service_that_does_not_answer_holds_nothing_up() {
+        let Some(bus) = PrivateBus::start() else {
+            return;
+        };
+        // It has the name, but nothing behind it replies.
+        let silent = bus.connect();
+        silent.request_name(NAME).unwrap();
+        let connection = connection(bus.builder(), Duration::from_millis(200));
+        assert!(connection.is_some());
+        let start = Instant::now();
+        let job = Arc::new(Job::default());
+        let mut notifier = Notifier::connect(connection, "Upscaling clip.mp4", 0, job);
+        notifier.finish("Saved x", None);
+        assert!(notifier.connection.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
