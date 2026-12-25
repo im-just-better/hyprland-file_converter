@@ -132,6 +132,12 @@ pub fn reserve_output(input: &Path, ext: &str, suffix: Option<&str>) -> Result<P
     let suffix = suffix.unwrap_or("_converted");
     let numbered = (1..).map(|counter| named(&format!("{suffix}-{counter}")));
     let candidates = first.into_iter().chain([named(suffix)]).chain(numbered);
+    reserve_first(candidates).with_context(|| format!("Cannot write to {}", dir.display()))
+}
+
+/// Creates the first of `candidates`, which never end, that does not exist: an
+/// empty file.
+pub fn reserve_first(candidates: impl Iterator<Item = PathBuf>) -> std::io::Result<PathBuf> {
     for candidate in candidates {
         match OpenOptions::new()
             .write(true)

@@ -68,9 +68,13 @@ fn download_to(dir: &Path, action: LinkAction, url: &str, job: &Job) -> Result<P
         "hyprland-converter-download-{}.path",
         std::process::id()
     ));
-    // Cancelled and failed downloads leave their `.part` files here.
+    // yt-dlp only sees this folder: in the download folder it takes a file that
+    // has the name already for its own, and converts and deletes it, or
+    // replaces it. Cancelled and failed downloads leave their files here too.
     let temp = dir.join(format!(".hyprland-converter-{}", std::process::id()));
-    let mut command = ytdlp_command(dir, &temp, &print_file, action, url);
+    let done = temp.join("done");
+    let _ = std::fs::remove_dir_all(&done);
+    let mut command = ytdlp_command(&done, &temp, &print_file, action, url);
 
     let result = job.run(&mut command, parse_download_progress);
     let saved = std::fs::read_to_string(&print_file).ok().and_then(|text| {
@@ -78,15 +82,63 @@ fn download_to(dir: &Path, action: LinkAction, url: &str, job: &Job) -> Result<P
         Some(PathBuf::from(line.trim()))
     });
     let _ = std::fs::remove_file(&print_file);
-    // The program has ended, so nothing writes there any more.
-    let _ = std::fs::remove_dir_all(&temp);
+    let kept = matches!(result, Ok(Ok(()))).then(|| keep(&done, dir, saved.as_deref()));
+    // The program has ended, so nothing writes there any more. A file that
+    // could not be moved stays, because it is the only copy.
+    if !matches!(kept, Some(Err(_))) {
+        let _ = std::fs::remove_dir_all(&temp);
+    }
 
     match result {
-        Ok(Ok(())) => Ok(saved.unwrap_or_else(|| dir.to_path_buf())),
+        Ok(Ok(())) => match kept.expect("set for a success") {
+            Ok(path) => Ok(path.unwrap_or_else(|| dir.to_path_buf())),
+            Err(err) => Err(format!("Cannot save into {}: {err}", dir.display())),
+        },
         Ok(Err(errors)) => Err(download_error(&errors)),
         Err(err) if err.kind() == ErrorKind::NotFound => Err("yt-dlp is not installed.".into()),
         Err(err) => Err(format!("Cannot run yt-dlp: {err}")),
     }
+}
+
+/// Moves what was downloaded into `dir` under names that are free, and returns
+/// the new path of `saved`.
+fn keep(done: &Path, dir: &Path, saved: Option<&Path>) -> std::io::Result<Option<PathBuf>> {
+    let entries = match std::fs::read_dir(done) {
+        Ok(entries) => entries,
+        // yt-dlp saved nothing.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut kept = None;
+    for entry in entries {
+        let file = entry?.path();
+        let target = free_name(dir, &file)?;
+        if let Err(err) = std::fs::rename(&file, &target) {
+            let _ = std::fs::remove_file(&target);
+            return Err(err);
+        }
+        // Without a path from yt-dlp any of the files will do.
+        if kept.is_none() || saved.and_then(Path::file_name) == file.file_name() {
+            kept = Some(target);
+        }
+    }
+    Ok(kept)
+}
+
+/// Creates an empty `dir/name`, or `dir/name-1` and so on when that exists.
+fn free_name(dir: &Path, file: &Path) -> std::io::Result<PathBuf> {
+    let stem = file.file_stem().unwrap_or_default();
+    crate::convert::reserve_first((0..).map(|number| {
+        let mut name = stem.to_os_string();
+        if number > 0 {
+            name.push(format!("-{number}"));
+        }
+        if let Some(ext) = file.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        dir.join(name)
+    }))
 }
 
 /// The yt-dlp call. The folders are options rather than part of the output
@@ -357,6 +409,22 @@ mod tests {
         assert_eq!(paths[0], "home:/home/me/100% Videos");
         assert_eq!(paths[1], "temp:/home/me/100% Videos/.hyprland-converter-1");
         assert_eq!(args[args.len() - 2..], ["--", "https://u"]);
+    }
+
+    #[test]
+    fn a_download_never_replaces_a_file() {
+        let dir = temp_dir("keep");
+        let done = dir.join("done");
+        fs::create_dir_all(&done).unwrap();
+        fs::write(dir.join("a [id].mp3"), "mine").unwrap();
+        fs::write(done.join("a [id].mp3"), "new").unwrap();
+
+        let saved = keep(&done, &dir, Some(&done.join("a [id].mp3"))).unwrap();
+        assert_eq!(saved, Some(dir.join("a [id]-1.mp3")));
+        assert_eq!(fs::read_to_string(dir.join("a [id].mp3")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(saved.unwrap()).unwrap(), "new");
+        assert_eq!(keep(&dir.join("none"), &dir, None).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

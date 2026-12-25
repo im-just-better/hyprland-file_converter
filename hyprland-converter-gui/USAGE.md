@@ -235,7 +235,8 @@ map C shell -f hyprland-converter %f
 3. Pick a ring format: **MP3** (audio), **MP4** (up to 1080p), or **MP4 720p**.
 4. The center shows download progress. Finished files go to your
    download folder (`XDG_DOWNLOAD_DIR`, usually `~/Downloads`) as
-   `<title> [<video-id>].<ext>`.
+   `<title> [<video-id>].<ext>`. A file that has the name already is left alone:
+   the new one gets `-1`, `-2` and so on.
 
 You can also **drag a file from Thunar onto the link wheel**. It switches to the
 format ring for that file, so double-tap Alt works for both files and links.
