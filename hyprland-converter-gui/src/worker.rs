@@ -442,8 +442,19 @@ impl Program {
     }
 
     fn command(&self, args: &[&OsStr]) -> Command {
+        let user_set = std::env::var_os("VK_LOADER_LAYERS_DISABLE").is_some();
+        self.command_with(args, user_set)
+    }
+
+    /// `user_set`: the user has said which Vulkan layers to load.
+    fn command_with(&self, args: &[&OsStr], user_set: bool) -> Command {
         let mut command = Command::new(&self.path);
         command.args(&self.args).args(args);
+        // Overlays, recorders and Mesa's reordering of the cards have no place in
+        // a worker, which chooses its card itself.
+        if !user_set {
+            command.env("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+        }
         command
     }
 }
@@ -1042,5 +1053,20 @@ echo 'text Graphics cards'; echo 'text  none found'"#,
         let job = Arc::new(Job::default());
         let result = pump_progress(&job, Duration::from_secs(3600), || 7);
         assert_eq!(result, 7);
+    }
+
+    #[test]
+    fn a_worker_loads_no_implicit_vulkan_layers_unless_the_user_says_so() {
+        let value = |command: &Command| {
+            command
+                .get_envs()
+                .find(|(name, _)| *name == "VK_LOADER_LAYERS_DISABLE")
+                .map(|(_, value)| value.map(OsStr::to_owned))
+        };
+        let program = Program::this();
+        let command = program.command_with(&[], false);
+        assert_eq!(value(&command), Some(Some("~implicit~".into())));
+        // The user's own setting reaches it as it is, from the environment.
+        assert_eq!(value(&program.command_with(&[], true)), None);
     }
 }

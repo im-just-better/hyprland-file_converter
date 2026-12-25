@@ -1,15 +1,18 @@
-//! Which settings ncnn should use on this card, found by trying them on it.
+//! How the network should run on this card (our own engine, or ncnn with some
+//! settings), found by trying the ways on it.
 //!
 //! Cards and drivers differ: matrix cores, 16-bit arithmetic and Winograd are
-//! fast on some and slow or wrong on others. So each setting that the card
-//! claims to support is tried on a detailed test picture, its pixels are
-//! compared with those of our own kernel on the processor (`upscale_cpu`), and
-//! the fastest correct one is kept, in memory and in a file, until the driver or
-//! the program changes.
+//! fast on some and slow or wrong on others. So each way that the card claims to
+//! support is tried on a detailed test picture, its pixels are compared with
+//! those of our own kernel on the processor (`upscale_cpu`), and the fastest
+//! correct one is kept, in memory and in a file, until the driver or the program
+//! changes.
 
-use crate::ncnn::{self, Gpu, Net, Settings};
-use crate::upscale::Scale;
+use crate::gpu::{Driver, Gpu};
+use crate::ncnn::{self, Net, Settings};
+use crate::upscale::{Frame, Rect, Sample, Scale};
 use crate::upscale_cpu;
+use crate::vulkan::{self, Vulkan};
 use anyhow::{Result, bail};
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
@@ -17,14 +20,19 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Changes when the test or the file changes, so that old results are not used.
-/// 3: the processor is compared with since it got a kernel of its own, which is
-/// much faster than what the old results were measured against.
-const TEST: u32 = 3;
-/// Settings that were being tried when the process died this many times (the
+/// 4: our own engine is one of the ways, and the key has its version.
+const TEST: u32 = 4;
+/// A way that gave an error in the test this many times in a row is no longer
+/// given another chance: its error counts as an answer.
+const ERRORS_ALLOWED: u32 = 2;
+/// The test of the engine runs at least this many times and this long.
+const ENGINE_RUNS: usize = 3;
+const ENGINE_TIME: Duration = Duration::from_millis(150);
+/// Ways that were being tried when the process died this many times (the
 /// driver crashed) are not tried again.
 const CRASHES_ALLOWED: u32 = 2;
 /// A less safe setting has to be this much faster than the best so far.
@@ -60,11 +68,56 @@ pub enum Why {
     Slow,
 }
 
+/// A way to run the network on a card. Which one is right and fastest is found
+/// by trying.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Way {
+    /// Our own engine (`vulkan`).
+    Engine,
+    /// ncnn with these settings.
+    Ncnn(Settings),
+}
+
+impl Way {
+    /// How it is written in the file and in the worker's lines.
+    pub fn name(self) -> &'static str {
+        match self {
+            Way::Engine => "engine",
+            Way::Ncnn(settings) => settings.name(),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "engine" => Some(Way::Engine),
+            _ => Settings::from_name(name).map(Way::Ncnn),
+        }
+    }
+}
+
+/// The ways that a card may be tried with, in the order of the test. With
+/// NVIDIA's own driver the engine is the first: nothing of ncnn comes near it
+/// there (3 to 4 times as fast). With any other driver it is the last, as the
+/// least known, and has to be faster than the others (`pick`).
+fn ways(gpu: &Gpu) -> Vec<Way> {
+    let mut ways = vec![Way::Ncnn(Settings::SAFE)];
+    ways.extend(gpu.half.then_some(Way::Ncnn(Settings::HALF)));
+    ways.extend(gpu.matrix.then_some(Way::Ncnn(Settings::MATRIX)));
+    if gpu.engine {
+        if gpu.driver == Driver::Nvidia {
+            ways.insert(0, Way::Engine);
+        } else {
+            ways.push(Way::Engine);
+        }
+    }
+    ways
+}
+
 /// What to use on the card, and how fast it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Choice {
     /// `None` when the processor is better, or the only one that is right.
-    pub settings: Option<Settings>,
+    pub way: Option<Way>,
     /// Per input pixel, 0 if unknown.
     pub nanoseconds: f64,
     /// For the processor: the reason.
@@ -73,14 +126,14 @@ pub struct Choice {
 
 impl Choice {
     const PROCESSOR: Self = Self {
-        settings: None,
+        way: None,
         nanoseconds: 0.0,
         why: Why::Wrong,
     };
 
-    pub fn on_card(settings: Settings, nanoseconds: f64) -> Self {
+    pub fn on_card(way: Way, nanoseconds: f64) -> Self {
         Self {
-            settings: Some(settings),
+            way: Some(way),
             nanoseconds,
             why: Why::Wrong,
         }
@@ -88,22 +141,23 @@ impl Choice {
 
     /// The card would be right but the processor is faster.
     pub fn slow(&self) -> bool {
-        self.settings.is_none() && self.why == Why::Slow
+        self.way.is_none() && self.why == Why::Slow
     }
 }
 
-/// What one try of one setting came to.
+/// What one try of one way came to.
 #[derive(Clone, Copy, Debug)]
 pub struct Measured {
     pub nanoseconds: f64,
     pub correct: bool,
 }
 
-/// The settings for `gpu` at this `scale`. `tile` is the size of what the
-/// program gives the card at once; the test picture is as wide. `testing` is
-/// called once, when a test that takes a while really starts.
+/// The way for `gpu` at this `scale`. `tile` is the size of what the program
+/// gives the card at once; the test picture is as wide. `testing` is called
+/// once, when a test that takes a while really starts.
 pub fn choose(
     scale: Scale,
+    vulkan: &Arc<Vulkan>,
     gpu: &Gpu,
     tile: (usize, usize),
     cancelled: &(dyn Fn() -> bool + Sync),
@@ -118,19 +172,24 @@ pub fn choose(
     if let Some(choice) = remembered(&MEMO) {
         return Ok(choice);
     }
-    let mut tester = Tester::new(scale, tile, gpu.clone());
+    // Without the library of ncnn only the engine can be tried.
+    let mut ways = ways(gpu);
+    if ncnn::missing().is_some() {
+        ways.retain(|way| *way == Way::Engine);
+    }
+    let mut tester = Tester::new(scale, tile, vulkan.clone(), gpu.clone());
     let _scope = crate::worker::tuning_scope();
     let (choice, certain) = resolve(
         &Store::standard(),
         &key,
-        (gpu.half, gpu.matrix),
+        &ways,
         cancelled,
         testing,
-        &mut |settings| {
-            // The parent learns which setting a crash happened in.
-            crate::worker::testing(settings.name(), &key);
-            crate::worker::break_at(&format!("test-{}", settings.name()));
-            let measured = tester.measure(settings, cancelled);
+        &mut |way| {
+            // The parent learns which way a crash happened in.
+            crate::worker::testing(way.name(), &key);
+            crate::worker::break_at(&format!("test-{}", way.name()));
+            let measured = tester.measure(way, cancelled);
             crate::worker::tested();
             measured
         },
@@ -165,26 +224,27 @@ fn tester_processor(scale: Scale) -> Result<f64> {
 /// the parent of a worker names the card that crashed.
 pub fn key(scale: Scale, gpu: &Gpu) -> String {
     format!(
-        "{:04x}:{:04x}|{}|{}|{}|ncnn {}|{}x|test {TEST}",
+        "{:04x}:{:04x}|{}|{}|{}|ncnn {}|engine {}|{}x|test {TEST}",
         gpu.vendor,
         gpu.device,
         gpu.name,
         gpu.driver,
         gpu.version_text(),
         ncnn::version(),
+        vulkan::version(),
         scale.factor(),
     )
 }
 
-/// The fastest setting that was right, as `choose` wants it. The second value
-/// is false when the result is not certain and must not be remembered.
+/// The fastest way that was right, as `choose` wants it. The second value is
+/// false when the result is not certain and must not be remembered.
 fn resolve(
     store: &Store,
     key: &str,
-    (half, matrix): (bool, bool),
+    ways: &[Way],
     cancelled: &(dyn Fn() -> bool + Sync),
     testing: &dyn Fn(),
-    run: &mut dyn FnMut(Settings) -> Result<Measured>,
+    run: &mut dyn FnMut(Way) -> Result<Measured>,
     processor: &mut dyn FnMut() -> Result<f64>,
 ) -> Result<(Choice, bool)> {
     if let Some(choice) = store.entry(key).choice {
@@ -202,15 +262,12 @@ fn resolve(
         store.save(key, &entry);
     }
 
-    let mut candidates = vec![Settings::SAFE];
-    candidates.extend(half.then_some(Settings::HALF));
-    candidates.extend(matrix.then_some(Settings::MATRIX));
-    let (mut results, mut errors, mut announced) = (Vec::new(), false, false);
-    for settings in candidates {
+    let (mut results, mut failed, mut announced) = (Vec::new(), Vec::new(), false);
+    for &way in ways {
         if cancelled() {
             bail!("Cancelled");
         }
-        let name = settings.name().to_string();
+        let name = way.name().to_string();
         if entry
             .crashes
             .get(&name)
@@ -218,12 +275,12 @@ fn resolve(
         {
             continue;
         }
-        entry.trying = Some(name);
+        entry.trying = Some(name.clone());
         store.save(key, &entry);
         if !std::mem::replace(&mut announced, true) {
             testing();
         }
-        let outcome = run(settings);
+        let outcome = run(way);
         entry.trying = None;
         store.save(key, &entry);
         // Nothing is kept of a test that was cancelled.
@@ -231,37 +288,55 @@ fn resolve(
             bail!("Cancelled");
         }
         match outcome {
-            Ok(measured) => results.push((settings, measured)),
-            Err(_) => errors = true,
+            Ok(measured) => {
+                entry.errors.remove(&name);
+                let right = measured.correct;
+                results.push((way, measured));
+                // Nothing of ncnn is as fast as the engine, so what it is first
+                // for (NVIDIA) is no use to try when it is right.
+                if way == Way::Engine && right {
+                    break;
+                }
+            }
+            Err(_) => {
+                *entry.errors.entry(name.clone()).or_default() += 1;
+                failed.push(name);
+            }
         }
     }
+    // An error (no memory because a game runs, a card that is lost) must not
+    // decide for good: the engine is 3 to 4 times as fast. A choice is only
+    // remembered when every way that failed now has failed twice in a row.
+    let steady = failed
+        .iter()
+        .all(|name| entry.errors.get(name).is_some_and(|n| *n >= ERRORS_ALLOWED));
 
     let (choice, certain) = match pick(&results) {
-        Some((settings, nanoseconds)) => {
-            let choice = Choice::on_card(settings, nanoseconds);
+        Some((way, nanoseconds)) => {
+            let choice = Choice::on_card(way, nanoseconds);
             if nanoseconds > SLOW_CARD
                 && !cancelled()
                 && faster_on_processor(nanoseconds, processor)
             {
                 (
                     Choice {
-                        settings: None,
+                        way: None,
                         nanoseconds: 0.0,
                         why: Why::Slow,
                     },
-                    true,
+                    steady,
                 )
             } else {
-                (choice, true)
+                (choice, steady)
             }
         }
         // Errors say nothing about the pixels: try again another time.
-        None => (Choice::PROCESSOR, !errors),
+        None => (Choice::PROCESSOR, failed.is_empty()),
     };
     if certain {
         entry.choice = Some(choice);
-        store.save(key, &entry);
     }
+    store.save(key, &entry);
     Ok((choice, certain))
 }
 
@@ -273,12 +348,12 @@ fn faster_on_processor(nanoseconds: f64, processor: &mut dyn FnMut() -> Result<f
 
 /// The fastest of the correct ones. Later ones are less safe, and must be at
 /// least 5% faster than the best before them.
-fn pick(results: &[(Settings, Measured)]) -> Option<(Settings, f64)> {
-    let mut best: Option<(Settings, f64)> = None;
-    for (settings, measured) in results.iter().filter(|(_, measured)| measured.correct) {
+fn pick(results: &[(Way, Measured)]) -> Option<(Way, f64)> {
+    let mut best: Option<(Way, f64)> = None;
+    for (way, measured) in results.iter().filter(|(_, measured)| measured.correct) {
         let better = best.is_none_or(|(_, so_far)| measured.nanoseconds <= so_far * FASTER);
         if better {
-            best = Some((*settings, measured.nanoseconds));
+            best = Some((*way, measured.nanoseconds));
         }
     }
     best
@@ -289,7 +364,7 @@ fn pick(results: &[(Settings, Measured)]) -> Option<(Settings, f64)> {
 // ---------------------------------------------------------------------------
 
 /// Records that the program died while `name` was in use on the card `key`
-/// (a driver crash). When it is `certain` that this setting did it (it was
+/// (a driver crash). When it is `certain` that this way did it (it was
 /// being tested), it is skipped at once; else it takes two. A choice that has
 /// crashed too often is dropped, so that the next start tests again without it.
 pub fn crashed(key: &str, name: &str, certain: bool) {
@@ -305,10 +380,7 @@ fn crashed_in(store: &Store, key: &str, name: &str, certain: bool) {
     let count = *count;
     // The test is over, so the leftover mark must not count again.
     entry.trying = None;
-    let chosen = entry
-        .choice
-        .and_then(|choice| choice.settings)
-        .map(Settings::name);
+    let chosen = entry.choice.and_then(|choice| choice.way).map(Way::name);
     if count >= CRASHES_ALLOWED && chosen == Some(name) {
         entry.choice = None;
     }
@@ -333,7 +405,7 @@ fn cancelled_in(store: &Store, key: &str) {
     }
 }
 
-/// The names of the settings that crashed the driver of `key` so often that
+/// The names of the ways that crashed the driver of `key` so often that
 /// they are skipped.
 pub fn skipped(key: &str) -> Vec<String> {
     Store::standard()
@@ -349,9 +421,11 @@ pub fn skipped(key: &str) -> Vec<String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Entry {
     choice: Option<Choice>,
-    /// Set while a setting is being tried.
+    /// Set while a way is being tried.
     trying: Option<String>,
     crashes: BTreeMap<String, u32>,
+    /// How often in a row a way failed in the test.
+    errors: BTreeMap<String, u32>,
 }
 
 impl Entry {
@@ -368,33 +442,32 @@ impl Entry {
                 },
                 ..Choice::PROCESSOR
             }),
-            Some(name) => {
-                Settings::from_name(name).map(|settings| Choice::on_card(settings, nanoseconds))
-            }
+            Some(name) => Way::from_name(name).map(|way| Choice::on_card(way, nanoseconds)),
             None => None,
         };
-        let crashes = value["crashes"]
-            .as_object()
-            .map_or_else(BTreeMap::new, |map| {
+        let counts = |field: &str| -> BTreeMap<String, u32> {
+            value[field].as_object().map_or_else(BTreeMap::new, |map| {
                 map.iter()
                     .filter_map(|(name, count)| {
                         Some((name.clone(), u32::try_from(count.as_u64()?).ok()?))
                     })
                     .collect()
-            });
+            })
+        };
         Self {
             choice,
             trying: value["trying"].as_str().map(str::to_string),
-            crashes,
+            crashes: counts("crashes"),
+            errors: counts("errors"),
         }
     }
 
     fn to_value(&self) -> Value {
         let mut map = Map::new();
         if let Some(choice) = self.choice {
-            let name = choice.settings.map_or("processor", Settings::name);
+            let name = choice.way.map_or("processor", Way::name);
             map.insert("choice".into(), json!(name));
-            if choice.settings.is_none() {
+            if choice.way.is_none() {
                 let why = if choice.why == Why::Slow {
                     "slow"
                 } else {
@@ -410,6 +483,9 @@ impl Entry {
         }
         if !self.crashes.is_empty() {
             map.insert("crashes".into(), json!(self.crashes));
+        }
+        if !self.errors.is_empty() {
+            map.insert("errors".into(), json!(self.errors));
         }
         Value::Object(map)
     }
@@ -529,15 +605,19 @@ fn cache_file(
 /// Runs the test picture on the card and compares it with the processor.
 struct Tester {
     scale: Scale,
+    vulkan: Arc<Vulkan>,
     gpu: Gpu,
     /// The most that the card is given at once, which the test picture follows.
     tile: (usize, usize),
-    /// Chosen by the first probe, and the same for every setting, so that the
+    /// Chosen by the first probe, and the same for every way, so that the
     /// processor's result can be reused.
     size: Option<(usize, usize)>,
     picture: Option<[Vec<f32>; 3]>,
     /// What the processor made of the bottom right corner of the picture.
     reference: Option<[Vec<f32>; 3]>,
+    /// What the processor made of the whole picture, as 8-bit samples, with the
+    /// borders that the engine gives the tile.
+    engine_reference: Option<Vec<u8>>,
 }
 
 /// The size of the test picture for a card that needs `nanoseconds` a pixel
@@ -564,14 +644,23 @@ fn test_size(tile: (usize, usize), nanoseconds: f64) -> (usize, usize) {
 }
 
 impl Tester {
-    fn new(scale: Scale, tile: (usize, usize), gpu: Gpu) -> Self {
+    fn new(scale: Scale, tile: (usize, usize), vulkan: Arc<Vulkan>, gpu: Gpu) -> Self {
         Self {
             scale,
+            vulkan,
             gpu,
             tile,
             size: None,
             picture: None,
             reference: None,
+            engine_reference: None,
+        }
+    }
+
+    fn measure(&mut self, way: Way, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Measured> {
+        match way {
+            Way::Engine => self.measure_engine(cancelled),
+            Way::Ncnn(settings) => self.measure_ncnn(settings, cancelled),
         }
     }
 
@@ -590,7 +679,7 @@ impl Tester {
         Ok(time.as_secs_f64() * 1e9 / (width * height) as f64)
     }
 
-    fn measure(
+    fn measure_ncnn(
         &mut self,
         settings: Settings,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -642,6 +731,84 @@ impl Tester {
             correct,
         })
     }
+
+    /// The engine takes and gives packed samples. A small picture with 16 bits
+    /// first: it warms the card up, tells the speed for `test_size`, and runs the
+    /// shaders for 16 bits. Then the test picture with 8 bits, several times: it
+    /// is right when the whole result is the processor's (with the borders that
+    /// the engine gives it) and every run gave the same bytes. A driver that is
+    /// right most of the time is as wrong as one that never is.
+    fn measure_engine(&mut self, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Measured> {
+        let scale = self.scale;
+        let engine = vulkan::Engine::load(&self.vulkan, &self.gpu, scale)?;
+        let (width, height) = PROBE;
+        let small: Vec<u16> = samples(&picture(width, height));
+        let frame = Frame {
+            samples: &small,
+            width,
+            height,
+            step: 3,
+            channels: 3,
+        };
+        if cancelled() {
+            bail!("Cancelled");
+        }
+        let (_, time) = engine.run_timed(&frame, Rect::whole(width, height))?;
+        let probed = time.as_secs_f64() * 1e9 / (width * height) as f64;
+
+        let size = *self
+            .size
+            .get_or_insert_with(|| test_size(self.tile, probed));
+        let (width, height) = size;
+        let picture = self.picture.get_or_insert_with(|| picture(width, height));
+        let pixels: Vec<u8> = samples(picture);
+        let frame = Frame {
+            samples: &pixels,
+            width,
+            height,
+            step: 3,
+            channels: 3,
+        };
+        let tile = Rect::whole(width, height);
+        let reference = match &self.engine_reference {
+            Some(reference) => reference,
+            None => {
+                let net = upscale_cpu::load(scale)?;
+                self.engine_reference
+                    .insert(vulkan::judge(&net, &frame, tile, scale)?)
+            }
+        };
+        let (mut best, mut first, mut correct) = (Duration::MAX, None::<Vec<u8>>, true);
+        let (start, mut runs) = (Instant::now(), 0);
+        while correct && (runs < ENGINE_RUNS || start.elapsed() < ENGINE_TIME) {
+            if cancelled() {
+                bail!("Cancelled");
+            }
+            let (result, time) = engine.run_timed(&frame, tile)?;
+            runs += 1;
+            best = best.min(time);
+            correct = match &first {
+                Some(first) => *first == result,
+                None => agrees_bytes(&result, reference),
+            };
+            first.get_or_insert(result);
+            // A first run that takes long is not repeated.
+            if time > WARM_UP_LIMIT {
+                break;
+            }
+        }
+        Ok(Measured {
+            nanoseconds: best.as_secs_f64() * 1e9 / (width * height) as f64,
+            correct,
+        })
+    }
+}
+
+/// The test picture as interleaved samples of 8 or 16 bits.
+fn samples<T: Sample>(planes: &[Vec<f32>; 3]) -> Vec<T> {
+    (0..planes[0].len())
+        .flat_map(|i| planes.each_ref().map(|plane| T::from_unit(plane[i])))
+        .collect()
 }
 
 /// A detailed picture that is the same every time: gradients, hard edges and
@@ -714,6 +881,21 @@ fn agrees(card: [&[f32]; 3], size: (usize, usize), cpu: [&[f32]; 3], scale: usiz
     (sum / count as f64) < MEAN_LIMIT && worst < MAX_LIMIT
 }
 
+/// Whether the engine's whole result is the processor's: the same limits as for
+/// ncnn, for samples of 8 bits.
+fn agrees_bytes(got: &[u8], want: &[u8]) -> bool {
+    if got.len() != want.len() || got.is_empty() {
+        return false;
+    }
+    let (mut sum, mut worst) = (0.0_f64, 0.0_f64);
+    for (a, b) in got.iter().zip(want) {
+        let diff = f64::from(a.abs_diff(*b)) / 255.0;
+        sum += diff;
+        worst = worst.max(diff);
+    }
+    (sum / got.len() as f64) < MEAN_LIMIT && worst < MAX_LIMIT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,7 +926,15 @@ mod tests {
         })
     }
 
-    /// Runs `resolve` with a fake card. `results` answers for each setting by
+    /// The ways of a card of ncnn's: safe, and half and matrix as it says.
+    fn ncnn_ways((half, matrix): (bool, bool)) -> Vec<Way> {
+        let mut ways = vec![Way::Ncnn(Settings::SAFE)];
+        ways.extend(half.then_some(Way::Ncnn(Settings::HALF)));
+        ways.extend(matrix.then_some(Way::Ncnn(Settings::MATRIX)));
+        ways
+    }
+
+    /// Runs `resolve` with a fake card. `results` answers for each way by
     /// name; those that are not named fail. Returns what ran.
     fn run(
         store: &Store,
@@ -752,16 +942,25 @@ mod tests {
         caps: (bool, bool),
         results: &[(&str, Result<Measured>)],
     ) -> (Result<(Choice, bool)>, Vec<&'static str>) {
+        run_ways(store, key, &ncnn_ways(caps), results)
+    }
+
+    fn run_ways(
+        store: &Store,
+        key: &str,
+        ways: &[Way],
+        results: &[(&str, Result<Measured>)],
+    ) -> (Result<(Choice, bool)>, Vec<&'static str>) {
         let ran = RefCell::new(Vec::new());
         let outcome = resolve(
             store,
             key,
-            caps,
+            ways,
             &|| false,
             &|| {},
-            &mut |settings| {
-                ran.borrow_mut().push(settings.name());
-                match results.iter().find(|(name, _)| *name == settings.name()) {
+            &mut |way| {
+                ran.borrow_mut().push(way.name());
+                match results.iter().find(|(name, _)| *name == way.name()) {
                     Some((_, Ok(measured))) => Ok(*measured),
                     _ => bail!("fails"),
                 }
@@ -773,7 +972,7 @@ mod tests {
 
     fn picked(outcome: &Result<(Choice, bool)>) -> (Option<&'static str>, bool) {
         let (choice, certain) = outcome.as_ref().unwrap();
-        (choice.settings.map(Settings::name), *certain)
+        (choice.way.map(Way::name), *certain)
     }
 
     #[test]
@@ -839,7 +1038,11 @@ mod tests {
         )
         .0;
         assert_eq!(picked(&outcome), (Some("half"), true));
-        // One that fails to run does not spoil the others.
+        // One that fails to run does not spoil the others, but nothing is
+        // remembered until it has failed twice.
+        let outcome = run(&store, "c", (true, false), &[("safe", right(100.0))]).0;
+        assert_eq!(picked(&outcome), (Some("safe"), false));
+        assert!(store.entry("c").choice.is_none());
         let outcome = run(&store, "c", (true, false), &[("safe", right(100.0))]).0;
         assert_eq!(picked(&outcome), (Some("safe"), true));
         assert!(store.entry("c").choice.is_some());
@@ -877,7 +1080,7 @@ mod tests {
             resolve(
                 &store,
                 key,
-                (true, true),
+                &ncnn_ways((true, true)),
                 &|| false,
                 &|| testing.set(testing.get() + 1),
                 &mut |_| {
@@ -967,8 +1170,8 @@ mod tests {
             assert_eq!(picked(&outcome), (Some("safe"), true));
             // And the file is good again.
             assert_eq!(
-                store.entry("k").choice.unwrap().settings,
-                Some(Settings::SAFE)
+                store.entry("k").choice.unwrap().way,
+                Some(Way::Ncnn(Settings::SAFE))
             );
         }
         let _ = fs::remove_dir_all(&dir);
@@ -981,7 +1184,7 @@ mod tests {
         let outcome = resolve(
             &store,
             "k",
-            (true, true),
+            &ncnn_ways((true, true)),
             &|| stop.load(Ordering::SeqCst),
             &|| {},
             &mut |_| {
@@ -998,7 +1201,7 @@ mod tests {
         let outcome = resolve(
             &store,
             "k",
-            (true, true),
+            &ncnn_ways((true, true)),
             &|| true,
             &|| {},
             &mut |_| panic!("must not run"),
@@ -1022,7 +1225,7 @@ mod tests {
         let outcome = resolve(
             &store,
             "k",
-            (false, false),
+            &ncnn_ways((false, false)),
             &|| asked.fetch_add(1, Ordering::SeqCst) >= 3,
             &|| {},
             &mut |_| panic!("must not run"),
@@ -1086,15 +1289,26 @@ mod tests {
     #[test]
     fn entries_survive_a_round_trip() {
         let entry = Entry {
-            choice: Some(Choice::on_card(Settings::HALF, 131.2)),
+            choice: Some(Choice::on_card(Way::Ncnn(Settings::HALF), 131.2)),
             trying: Some("matrix".into()),
             crashes: BTreeMap::from([("matrix".to_string(), 1)]),
+            errors: BTreeMap::from([("engine".to_string(), 2)]),
         };
         let value = entry.to_value();
         assert_eq!(
             value,
-            json!({"choice": "half", "nanoseconds": 131.2, "trying": "matrix", "crashes": {"matrix": 1}})
+            json!({"choice": "half", "nanoseconds": 131.2, "trying": "matrix", "crashes": {"matrix": 1}, "errors": {"engine": 2}})
         );
+        // The engine is a choice of its own, and no errors are no word.
+        let engine = Entry {
+            choice: Some(Choice::on_card(Way::Engine, 27.0)),
+            ..Entry::default()
+        };
+        assert_eq!(
+            engine.to_value(),
+            json!({"choice": "engine", "nanoseconds": 27.0})
+        );
+        assert_eq!(Entry::from_value(&engine.to_value()), engine);
         assert_eq!(Entry::from_value(&value), entry);
         assert_eq!(Entry::from_value(&json!(null)), Entry::default());
     }
@@ -1194,7 +1408,7 @@ mod tests {
         let (dir, store) = temp_store("crashed");
         // The stored choice crashed in real work: once is not enough.
         let chosen = Entry {
-            choice: Some(Choice::on_card(Settings::HALF, 50.0)),
+            choice: Some(Choice::on_card(Way::Ncnn(Settings::HALF), 50.0)),
             ..Entry::default()
         };
         store.save("k", &chosen);
@@ -1242,7 +1456,7 @@ mod tests {
 
         // Another setting's crash leaves the choice alone, and files are kept.
         let other = Entry {
-            choice: Some(Choice::on_card(Settings::SAFE, 10.0)),
+            choice: Some(Choice::on_card(Way::Ncnn(Settings::SAFE), 10.0)),
             ..Entry::default()
         };
         store.save("o", &other);
@@ -1259,7 +1473,7 @@ mod tests {
             let outcome = resolve(
                 &store,
                 key,
-                (false, false),
+                &ncnn_ways((false, false)),
                 &|| false,
                 &|| {},
                 &mut |_| right(card),
@@ -1273,18 +1487,18 @@ mod tests {
         };
         // A card that is not slow is not compared at all.
         let (choice, asked) = go("fast", 300.0, Some(10.0));
-        assert_eq!((choice.settings, asked), (Some(Settings::SAFE), 0));
+        assert_eq!((choice.way, asked), (Some(Way::Ncnn(Settings::SAFE)), 0));
         // Above 400 it is: the processor does 600 to 1300 now.
         let (choice, asked) = go("above", 500.0, Some(10.0));
-        assert_eq!((choice.settings, asked), (None, 1));
+        assert_eq!((choice.way, asked), (None, 1));
         // Slow, and the processor needs 1.3 times less: the processor, for good.
         let (choice, asked) = go("slow", 2600.0, Some(2000.0));
-        assert_eq!((choice.settings, choice.why, asked), (None, Why::Slow, 1));
+        assert_eq!((choice.way, choice.why, asked), (None, Why::Slow, 1));
         assert!(choice.slow());
         assert_eq!(store.entry("slow").choice, Some(choice));
         // Not clearly faster, or not measurable: the card.
-        assert!(go("close", 2600.0, Some(2100.0)).0.settings.is_some());
-        assert!(go("unknown", 2600.0, None).0.settings.is_some());
+        assert!(go("close", 2600.0, Some(2100.0)).0.way.is_some());
+        assert!(go("unknown", 2600.0, None).0.way.is_some());
         // The file says why, and the reason survives a round trip.
         let text = fs::read_to_string(dir.join("graphics.json")).unwrap();
         let file: Value = serde_json::from_str(&text).unwrap();
@@ -1294,7 +1508,7 @@ mod tests {
         // Nothing right is a processor of the other kind.
         let (outcome, _) = run(&store, "wrong", (false, false), &[("safe", wrong(1.0))]);
         let (choice, _) = outcome.unwrap();
-        assert_eq!((choice.settings, choice.why), (None, Why::Wrong));
+        assert_eq!((choice.way, choice.why), (None, Why::Wrong));
         assert!(!choice.slow());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1326,8 +1540,8 @@ mod tests {
 
     #[test]
     fn the_test_was_changed() {
-        // Results from before the processor had its own kernel are not used.
-        assert_eq!(TEST, 3);
+        // Results from before the engine was one of the ways are not used.
+        assert_eq!(TEST, 4);
     }
 
     /// The real thing, on whatever card there is: it must pick something and
@@ -1337,27 +1551,250 @@ mod tests {
         let Some(_turn) = crate::upscale::testing::take_turn() else {
             return;
         };
-        let Ok(engine) = ncnn::Engine::start() else {
+        let Ok(vulkan) = Vulkan::start() else {
             return;
         };
-        let Some(gpu) = engine.gpu() else {
+        let Some(gpu) = vulkan.usable().first().map(|gpu| vulkan.with_memory(gpu)) else {
             return;
         };
         let testing = AtomicUsize::new(0);
-        let choice = choose(Scale::Two, &gpu, (512, 512), &|| false, &|| {
-            testing.fetch_add(1, Ordering::SeqCst);
-        })
-        .unwrap();
+        let go = || {
+            choose(Scale::Two, &vulkan, &gpu, (512, 512), &|| false, &|| {
+                testing.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap()
+        };
+        let choice = go();
         eprintln!("{} -> {choice:?}", gpu.name);
-        let again = choose(Scale::Two, &gpu, (512, 512), &|| false, &|| {
-            testing.fetch_add(1, Ordering::SeqCst);
-        })
-        .unwrap();
+        let again = go();
         assert_eq!(choice, again);
         assert!(testing.load(Ordering::SeqCst) <= 1);
-        if let Some(settings) = choice.settings {
-            assert!(settings == Settings::SAFE || gpu.half);
+        if let Some(way) = choice.way {
+            assert!(
+                way == Way::Ncnn(Settings::SAFE) || gpu.half || gpu.engine,
+                "{way:?}"
+            );
             assert!(choice.nanoseconds > 0.0);
         }
+    }
+
+    fn card(driver: Driver, half: bool, matrix: bool, engine: bool) -> Gpu {
+        Gpu {
+            index: 0,
+            kind: crate::gpu::GpuKind::Discrete,
+            memory: 0,
+            vendor: 0x10de,
+            device: 1,
+            name: "card".into(),
+            driver,
+            driver_version: 0,
+            half,
+            matrix,
+            engine,
+        }
+    }
+
+    fn names(ways: Vec<Way>) -> Vec<&'static str> {
+        ways.into_iter().map(Way::name).collect()
+    }
+
+    #[test]
+    fn the_ways_of_a_card_follow_what_it_says_and_its_driver() {
+        // NVIDIA's own driver: the engine first, nothing of ncnn comes near it.
+        let rtx = card(Driver::Nvidia, true, true, true);
+        assert_eq!(names(ways(&rtx)), ["engine", "safe", "half", "matrix"]);
+        // Any other driver: the engine last, as the least known.
+        let radv = card(Driver::Radv, true, true, true);
+        assert_eq!(names(ways(&radv)), ["safe", "half", "matrix", "engine"]);
+        // No matrix cores, so no engine: ncnn as before.
+        let old = card(Driver::Nvidia, true, false, false);
+        assert_eq!(names(ways(&old)), ["safe", "half"]);
+        // Not even 16 bits.
+        let plain = card(Driver::IntelMesa, false, false, false);
+        assert_eq!(names(ways(&plain)), ["safe"]);
+    }
+
+    #[test]
+    fn the_names_of_the_ways_are_the_words_of_the_file() {
+        for way in [
+            Way::Engine,
+            Way::Ncnn(Settings::SAFE),
+            Way::Ncnn(Settings::HALF),
+            Way::Ncnn(Settings::MATRIX),
+        ] {
+            assert_eq!(Way::from_name(way.name()), Some(way));
+        }
+        assert_eq!(Way::from_name("nonsense"), None);
+    }
+
+    #[test]
+    fn the_key_has_both_versions() {
+        let key = key(Scale::Two, &card(Driver::Nvidia, true, true, true));
+        assert!(
+            key.contains(&format!("engine {}", vulkan::version())),
+            "{key}"
+        );
+        assert!(key.contains("ncnn "), "{key}");
+        assert!(key.ends_with(&format!("test {TEST}")), "{key}");
+    }
+
+    const ALL: [Way; 4] = [
+        Way::Engine,
+        Way::Ncnn(Settings::SAFE),
+        Way::Ncnn(Settings::HALF),
+        Way::Ncnn(Settings::MATRIX),
+    ];
+
+    #[test]
+    fn an_engine_that_is_right_ends_the_test() {
+        let (dir, store) = temp_store("engine-first");
+        let all = [
+            ("engine", right(27.0)),
+            ("safe", right(100.0)),
+            ("matrix", right(80.0)),
+        ];
+        let (outcome, ran) = run_ways(&store, "a", &ALL, &all);
+        assert_eq!(ran, ["engine"]);
+        assert_eq!(picked(&outcome), (Some("engine"), true));
+        assert_eq!(store.entry("a").choice.unwrap().way, Some(Way::Engine));
+        // Wrong, failing or crashed twice: the ones of ncnn follow, and the best
+        // is taken.
+        let (outcome, ran) = run_ways(
+            &store,
+            "b",
+            &ALL,
+            &[
+                ("engine", wrong(20.0)),
+                ("safe", right(100.0)),
+                ("half", right(120.0)),
+                ("matrix", right(80.0)),
+            ],
+        );
+        assert_eq!(ran, ["engine", "safe", "half", "matrix"]);
+        assert_eq!(picked(&outcome), (Some("matrix"), true));
+        let (outcome, ran) = run_ways(&store, "c", &ALL, &[("safe", right(100.0))]);
+        assert_eq!(ran, ["engine", "safe", "half", "matrix"]);
+        assert_eq!(picked(&outcome), (Some("safe"), false));
+        fs::write(
+            dir.join("graphics.json"),
+            json!({"d": {"crashes": {"engine": 2}}}).to_string(),
+        )
+        .unwrap();
+        let (outcome, ran) = run_ways(
+            &store,
+            "d",
+            &ALL,
+            &[
+                ("engine", right(1.0)),
+                ("safe", right(100.0)),
+                ("half", right(120.0)),
+                ("matrix", right(130.0)),
+            ],
+        );
+        assert_eq!(ran, ["safe", "half", "matrix"]);
+        assert_eq!(picked(&outcome), (Some("safe"), true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_another_driver_the_engine_has_to_be_five_percent_faster() {
+        let (dir, store) = temp_store("engine-last");
+        let ways = [
+            Way::Ncnn(Settings::SAFE),
+            Way::Ncnn(Settings::MATRIX),
+            Way::Engine,
+        ];
+        let times = |engine| {
+            [
+                ("safe", right(100.0)),
+                ("matrix", right(60.0)),
+                ("engine", right(engine)),
+            ]
+        };
+        let (outcome, ran) = run_ways(&store, "close", &ways, &times(58.0));
+        assert_eq!(ran, ["safe", "matrix", "engine"]);
+        assert_eq!(picked(&outcome), (Some("matrix"), true));
+        let (outcome, _) = run_ways(&store, "faster", &ways, &times(50.0));
+        assert_eq!(picked(&outcome), (Some("engine"), true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_error_decides_for_good_only_when_it_comes_twice() {
+        let (dir, store) = temp_store("errors");
+        let others = [
+            ("matrix", right(80.0)),
+            ("half", right(120.0)),
+            ("safe", right(100.0)),
+        ];
+        // The engine fails once (no memory because a game runs): the matrix
+        // cores are used now, and nothing is remembered.
+        let (outcome, _) = run_ways(&store, "k", &ALL, &others);
+        assert_eq!(picked(&outcome), (Some("matrix"), false));
+        let entry = store.entry("k");
+        assert_eq!((entry.choice, entry.errors["engine"]), (None, 1));
+        // The next time the engine works: it is used, and remembered.
+        let works = [("engine", right(27.0))];
+        let (outcome, _) = run_ways(&store, "k", &ALL, &works);
+        assert_eq!(picked(&outcome), (Some("engine"), true));
+        assert!(store.entry("k").errors.is_empty());
+        // Another card: it fails again the next time, so it is for good.
+        let (_, _) = run_ways(&store, "j", &ALL, &others);
+        let (outcome, _) = run_ways(&store, "j", &ALL, &others);
+        assert_eq!(picked(&outcome), (Some("matrix"), true));
+        let entry = store.entry("j");
+        assert_eq!(entry.errors["engine"], 2);
+        assert_eq!(entry.choice.unwrap().way, Some(Way::Ncnn(Settings::MATRIX)));
+        // It is in the file, and only when there are errors.
+        let file: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("graphics.json")).unwrap()).unwrap();
+        assert_eq!(file["j"]["errors"]["engine"], 2);
+        assert!(file["k"].get("errors").is_none());
+        // Nothing right and an error stays never remembered.
+        let (outcome, _) = run_ways(&store, "n", &ALL, &[("safe", wrong(10.0))]);
+        assert_eq!(picked(&outcome), (None, false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A picture of stripes and a square: a pixel off by one shows.
+    fn bytes(width: usize, height: usize) -> Vec<u8> {
+        (0..width * height * 3)
+            .map(|i| {
+                let (x, y) = ((i / 3) % width, (i / 3) / width);
+                ((x * 7 + y * 3 + i % 3 * 40) % 251) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_bytes_of_the_engine_are_compared_with_the_processors() {
+        let (width, height) = (200, 120);
+        let want = bytes(width, height);
+        assert!(agrees_bytes(&want, &want));
+        // A little off everywhere: right.
+        let off: Vec<u8> = want
+            .iter()
+            .enumerate()
+            .map(|(i, b)| if i % 2 == 0 { b.saturating_add(1) } else { *b })
+            .collect();
+        assert!(agrees_bytes(&off, &want));
+        // More than a code off on the whole: wrong.
+        let more: Vec<u8> = want.iter().map(|b| b.saturating_add(3)).collect();
+        assert!(!agrees_bytes(&more, &want));
+        // Shifted by a pixel.
+        let mut shifted = want.clone();
+        shifted.rotate_right(3);
+        assert!(!agrees_bytes(&shifted, &want));
+        // One wrong tile of 16 x 16 pixels.
+        let mut tile = want.clone();
+        for y in 40..56 {
+            for x in 80..96 {
+                tile[(y * width + x) * 3] = tile[(y * width + x) * 3].wrapping_add(100);
+            }
+        }
+        assert!(!agrees_bytes(&tile, &want));
+        // Not the same size, or nothing.
+        assert!(!agrees_bytes(&want[1..], &want));
+        assert!(!agrees_bytes(&[], &[]));
     }
 }

@@ -9,10 +9,12 @@
 //! uploaded once, the buffers are made for the largest tile and kept, and the
 //! picture crosses the bus as the packed samples that it is.
 
-use crate::gpu::{Candidate, Driver, Gpu, GpuKind, order};
+use crate::gpu::{Candidate, Driver, Gpu, GpuKind, lock_card, order};
 use crate::model::{self, Layer};
-use crate::ncnn::lock_card;
-use crate::upscale::{Borders, EDGE, Frame, PAD, Rect, Sample, Scale};
+use crate::upscale::{
+    Borders, EDGE, Frame, PAD, Rect, Sample, Scale, interleave, planes, three, three_mut,
+};
+use crate::upscale_cpu;
 use crate::worker::{self, Limit};
 use anyhow::{Context, Result, anyhow, bail};
 use ash::vk;
@@ -397,8 +399,7 @@ impl Vulkan {
     /// The cards to try, best first, without their memory (see `with_memory`).
     pub fn usable(&self) -> Vec<Gpu> {
         let candidates: Vec<Candidate> = self.cards.iter().map(|c| c.gpu.candidate()).collect();
-        // There is no default card: an index that is not in the list.
-        order(&candidates, candidates.len())
+        order(&candidates)
             .into_iter()
             .map(|index| self.cards[index].gpu.clone())
             .collect()
@@ -411,6 +412,12 @@ impl Vulkan {
             gpu.memory = room(&self.instance, card.physical, card.budget);
         }
         gpu
+    }
+
+    /// `gpu` as it is now, after the instance was made again: it may have another
+    /// place in the list.
+    pub fn same_card(&self, gpu: &Gpu) -> Option<Gpu> {
+        self.find(gpu).map(|card| card.gpu.clone())
     }
 
     /// The card that `gpu` is now: its old place if that is still the same card,
@@ -1624,6 +1631,34 @@ struct Step {
     groups: [u32; 2],
 }
 
+/// What the processor's kernel makes of the tile when it is given the same
+/// borders as the engine: the network in 32-bit numbers, so that only the
+/// numbers differ. The program's own processor path has borders of its own. The
+/// tests of the engine and the test of the card (`tuning`) use this.
+pub fn judge<T: Sample>(
+    net: &upscale_cpu::Network,
+    frame: &Frame<'_, T>,
+    tile: Rect,
+    scale: Scale,
+) -> Result<Vec<T>> {
+    let borders = grown(tile, (frame.width, frame.height));
+    let (width, height) = borders.grow(tile);
+    let mut input = vec![0.0; 3 * width * height];
+    planes(frame, tile, borders, three_mut(&mut input));
+    let Some(output) = net.run(&input, (width, height), &|_| true) else {
+        bail!("The processor stopped.");
+    };
+    let s = scale.factor();
+    Ok(interleave(
+        three(&output),
+        width * s,
+        s,
+        tile,
+        borders,
+        frame.channels,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // One run: where the tile is, and what is sent
 // ---------------------------------------------------------------------------
@@ -1816,8 +1851,7 @@ unsafe fn read_samples<T: Sample>(from: *const u8, count: usize) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upscale::{Hooks, Upscaler, interleave, planes, testing, three, three_mut};
-    use crate::upscale_cpu;
+    use crate::upscale::{Hooks, Upscaler, testing};
 
     fn rect(x: usize, y: usize, width: usize, height: usize) -> Rect {
         Rect {
@@ -2409,24 +2443,6 @@ mod tests {
         (largest, (sum / got.len().max(1) as f64) as f32)
     }
 
-    /// What the processor's kernel makes of the tile when it is given the same
-    /// borders as the engine: the network in 32-bit numbers, so that only the
-    /// numbers differ. (The program's own processor path has borders of its own.)
-    fn judge<T: Sample>(
-        net: &upscale_cpu::Network,
-        frame: &Frame<'_, T>,
-        tile: Rect,
-        scale: Scale,
-    ) -> Vec<T> {
-        let borders = grown(tile, (frame.width, frame.height));
-        let (width, height) = borders.grow(tile);
-        let mut input = vec![0.0; 3 * width * height];
-        planes(frame, tile, borders, three_mut(&mut input));
-        let output = net.run(&input, (width, height), &|_| true).unwrap();
-        let s = scale.factor();
-        interleave(three(&output), width * s, s, tile, borders, frame.channels)
-    }
-
     /// The engine against the processor's kernel, on a whole picture.
     fn agrees<T: Sample>(
         setup: &Setup,
@@ -2438,8 +2454,10 @@ mod tests {
         let frame = frame(&samples, width, height, step, channels);
         let tile = Rect::whole(width, height);
         let got = setup.engine.run(&frame, tile).unwrap();
-        let (largest, mean) =
-            difference(&got, &judge(&setup.net, &frame, tile, setup.engine.scale));
+        let (largest, mean) = difference(
+            &got,
+            &judge(&setup.net, &frame, tile, setup.engine.scale).unwrap(),
+        );
         let what = format!(
             "{width}x{height}, {channels} of {step}, {} bits: {largest} {mean}",
             8 * size_of::<T>()
@@ -2623,8 +2641,8 @@ mod tests {
         let (tile_a, tile_b) = (Rect::whole(120, 90), Rect::whole(77, 140));
         let scale = setup.engine.scale;
         let (want_a, want_b) = (
-            judge(&setup.net, &frame_a, tile_a, scale),
-            judge(&setup.net, &frame_b, tile_b, scale),
+            judge(&setup.net, &frame_a, tile_a, scale).unwrap(),
+            judge(&setup.net, &frame_b, tile_b, scale).unwrap(),
         );
         std::thread::scope(|scope| {
             let engine = &setup.engine;
@@ -2784,13 +2802,16 @@ mod tests {
     #[ignore = "measures"]
     fn bench_ncnn() {
         use crate::ncnn::{self, Settings};
-        let turn = testing::turn();
-        let Ok(started) = ncnn::Engine::start() else {
+        let Some((_turn, _vulkan, gpu)) = card() else {
             return;
         };
-        let Some(gpu) = started.gpu() else { return };
-        for scale in [Scale::Two, Scale::Four] {
-            let net = ncnn::Net::load(scale, gpu.clone(), Settings::MATRIX).unwrap();
+        for (scale, settings) in [
+            (Scale::Two, Settings::SAFE),
+            (Scale::Two, Settings::MATRIX),
+            (Scale::Four, Settings::SAFE),
+            (Scale::Four, Settings::MATRIX),
+        ] {
+            let net = ncnn::Net::load(scale, gpu.clone(), settings).unwrap();
             // The tile as the program gives it: with 14 pixels of border.
             let (width, height) = (1920 + 28, 1080 + 28);
             let mut input = net.input(width, height).unwrap();
@@ -2811,13 +2832,13 @@ mod tests {
                 .collect();
             times.sort_by(f64::total_cmp);
             println!(
-                "ncnn {}x 1920x1080: best {:.1} ns, median {:.1} ns per pixel",
+                "ncnn {} {}x 1920x1080: best {:.1} ns, median {:.1} ns per pixel",
+                settings.name(),
                 scale.factor(),
                 times[0],
                 times[15]
             );
         }
-        drop(turn);
     }
 
     /// The driver bug behind `31=1` made ncnn draw stripes now and then: the

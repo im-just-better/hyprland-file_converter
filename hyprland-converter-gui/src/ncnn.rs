@@ -6,15 +6,13 @@
 //! pictures, but the graphics card is only reachable through C++ functions,
 //! which are looked up by their mangled names.
 
-pub use crate::gpu::{Candidate, Driver, Gpu, GpuKind, order};
+use crate::gpu::{Driver, Gpu, GpuKind, lock_card};
 use crate::model;
 use crate::upscale::Scale;
 use anyhow::{Result, anyhow, bail};
 use libloading::Library;
-use nix::fcntl::{Flock, FlockArg};
 use std::ffi::{c_char, c_int, c_void};
-use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,6 +35,8 @@ struct Functions {
     option_set_vulkan: unsafe extern "C" fn(Ptr, c_int),
     option_set_fp16_arithmetic: unsafe extern "C" fn(Ptr, c_int),
     option_set_winograd: unsafe extern "C" fn(Ptr, c_int),
+    // Not in every version of the library.
+    option_set_cooperative_matrix: Option<unsafe extern "C" fn(Ptr, c_int)>,
     option_set_blob_allocator: unsafe extern "C" fn(Ptr, Ptr),
     allocator_create_pool: unsafe extern "C" fn() -> Ptr,
     allocator_destroy: unsafe extern "C" fn(Ptr),
@@ -57,18 +57,12 @@ struct Functions {
     create_gpu_instance: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
     destroy_gpu_instance: Option<unsafe extern "C" fn()>,
     gpu_count: Option<unsafe extern "C" fn() -> c_int>,
-    default_gpu_index: Option<unsafe extern "C" fn() -> c_int>,
     gpu_info: Option<unsafe extern "C" fn(c_int) -> *const c_void>,
     gpu_type: Option<unsafe extern "C" fn(*const c_void) -> c_int>,
-    gpu_device: Option<unsafe extern "C" fn(c_int) -> *const c_void>,
-    heap_budget: Option<unsafe extern "C" fn(*const c_void) -> u32>,
     vendor_id: Option<unsafe extern "C" fn(*const c_void) -> u32>,
     device_id: Option<unsafe extern "C" fn(*const c_void) -> u32>,
     device_name: Option<unsafe extern "C" fn(*const c_void) -> *const c_char>,
     driver_id: Option<unsafe extern "C" fn(*const c_void) -> u32>,
-    driver_version: Option<unsafe extern "C" fn(*const c_void) -> u32>,
-    fp16_arithmetic: Option<unsafe extern "C" fn(*const c_void) -> bool>,
-    cooperative_matrix: Option<unsafe extern "C" fn(*const c_void) -> bool>,
     version: Option<unsafe extern "C" fn() -> *const c_char>,
     pool_size_drop_threshold: Option<unsafe extern "C" fn(Ptr, usize)>,
 }
@@ -106,6 +100,7 @@ impl Functions {
                 option_set_vulkan: need!("ncnn_option_set_use_vulkan_compute"),
                 option_set_fp16_arithmetic: need!("ncnn_option_set_use_fp16_arithmetic"),
                 option_set_winograd: need!("ncnn_option_set_use_winograd_convolution"),
+                option_set_cooperative_matrix: optional!("ncnn_option_set_use_cooperative_matrix"),
                 option_set_blob_allocator: need!("ncnn_option_set_blob_allocator"),
                 allocator_create_pool: need!("ncnn_allocator_create_pool_allocator"),
                 allocator_destroy: need!("ncnn_allocator_destroy"),
@@ -125,18 +120,12 @@ impl Functions {
                 create_gpu_instance: optional!("_ZN4ncnn19create_gpu_instanceEPKc"),
                 destroy_gpu_instance: optional!("_ZN4ncnn20destroy_gpu_instanceEv"),
                 gpu_count: optional!("_ZN4ncnn13get_gpu_countEv"),
-                default_gpu_index: optional!("_ZN4ncnn21get_default_gpu_indexEv"),
                 gpu_info: optional!("_ZN4ncnn12get_gpu_infoEi"),
                 gpu_type: optional!("_ZNK4ncnn7GpuInfo4typeEv"),
-                gpu_device: optional!("_ZN4ncnn14get_gpu_deviceEi"),
-                heap_budget: optional!("_ZNK4ncnn12VulkanDevice15get_heap_budgetEv"),
                 vendor_id: optional!("_ZNK4ncnn7GpuInfo9vendor_idEv"),
                 device_id: optional!("_ZNK4ncnn7GpuInfo9device_idEv"),
                 device_name: optional!("_ZNK4ncnn7GpuInfo11device_nameEv"),
                 driver_id: optional!("_ZNK4ncnn7GpuInfo9driver_idEv"),
-                driver_version: optional!("_ZNK4ncnn7GpuInfo14driver_versionEv"),
-                fp16_arithmetic: optional!("_ZNK4ncnn7GpuInfo23support_fp16_arithmeticEv"),
-                cooperative_matrix: optional!("_ZNK4ncnn7GpuInfo26support_cooperative_matrixEv"),
                 version: optional!("ncnn_version"),
                 pool_size_drop_threshold: optional!(
                     "_ZN4ncnn13PoolAllocator23set_size_drop_thresholdEm"
@@ -189,10 +178,9 @@ fn functions() -> Result<&'static Functions> {
     loaded.as_ref().map_err(|message| anyhow!("{message}"))
 }
 
-/// Whether the engine can be loaded at all.
-#[cfg(test)]
-pub fn available() -> bool {
-    functions().is_ok()
+/// Why ncnn cannot be used, `None` when it can.
+pub fn missing() -> Option<String> {
+    functions().err().map(|err| err.to_string())
 }
 
 /// How ncnn is told to calculate on the card. Which one is right depends on the
@@ -242,79 +230,60 @@ impl Settings {
 
 /// The graphics instance of ncnn is shared by everything in the process and has
 /// to be destroyed before the process ends, or the drivers crash while exiting.
-/// So it is counted: the last `Engine` to go destroys it.
+/// So it is counted: the last `Session` to go destroys it.
 struct Instance {
     users: usize,
     created: bool,
-    /// Every Vulkan device, processors too.
+    /// Every Vulkan device, processors too, as ncnn numbers them.
     cards: Vec<Gpu>,
-    /// The ones to try, best first, without their memory.
-    usable: Vec<Gpu>,
 }
 
 static INSTANCE: Mutex<Instance> = Mutex::new(Instance {
     users: 0,
     created: false,
     cards: Vec::new(),
-    usable: Vec::new(),
 });
 
-/// How many `Engine`s hold the graphics instance.
+/// How many `Session`s hold the graphics instance.
 #[cfg(test)]
 pub fn instance_users() -> usize {
     INSTANCE.lock().unwrap_or_else(|err| err.into_inner()).users
 }
 
-/// Keeps the graphics instance alive. Everything that uses it holds one, and
-/// has to be gone before the last `Engine` is.
-pub struct Engine {
+/// Keeps ncnn's graphics instance alive. It is only made when one of ncnn's
+/// settings is tested or used: the cards of the program are listed by `vulkan`.
+/// Everything that uses it holds one, and has to be gone before the last is.
+struct Session {
     functions: &'static Functions,
     cards: Vec<Gpu>,
-    usable: Vec<Gpu>,
 }
 
-impl Engine {
-    pub fn start() -> Result<Self> {
+impl Session {
+    fn start() -> Result<Self> {
         let functions = functions()?;
         let mut instance = INSTANCE.lock().unwrap_or_else(|err| err.into_inner());
         if instance.users == 0 {
-            instance.usable.clear();
             instance.cards.clear();
             instance.created = false;
             if let Some(create) = functions.create_gpu_instance {
                 let _watch = crate::worker::watch(crate::worker::Limit::CardStart);
-                crate::worker::break_at("start");
                 // SAFETY: a null path means the standard driver.
                 instance.created = unsafe { create(std::ptr::null()) } == 0;
             }
             if instance.created {
                 let _watch = crate::worker::watch(crate::worker::Limit::CardStart);
                 instance.cards = all_cards(functions);
-                instance.usable = usable_cards(functions, &instance.cards);
             }
         }
         instance.users += 1;
         Ok(Self {
             functions,
             cards: instance.cards.clone(),
-            usable: instance.usable.clone(),
         })
     }
 
-    /// The graphics card to use, with its memory. `None` when there is none
-    /// that is better than the processor.
-    pub fn gpu(&self) -> Option<Gpu> {
-        self.usable.first().map(|gpu| self.with_memory(gpu))
-    }
-
-    /// The cards that may be tried, best first, without their memory (which
-    /// opens the device): see `with_memory`.
-    pub fn usable(&self) -> Vec<Gpu> {
-        self.usable.clone()
-    }
-
-    /// The number that `gpu` has now: its old one when that is still the same
-    /// card, as there may be two of a kind.
+    /// The number that `gpu` has in ncnn: its old one when that is still the
+    /// same card, as there may be two of a kind.
     fn find(&self, gpu: &Gpu) -> Option<c_int> {
         let same = |other: &&Gpu| other.candidate() == gpu.candidate() && other.name == gpu.name;
         let mut alike = self.cards.iter().filter(same).map(|other| other.index);
@@ -323,41 +292,14 @@ impl Engine {
             .find(|index| *index == gpu.index)
             .or_else(|| alike.next())
     }
-
-    /// `gpu` with the graphics memory that may be used filled in.
-    pub fn with_memory(&self, gpu: &Gpu) -> Gpu {
-        let mut gpu = gpu.clone();
-        if gpu.memory == 0 {
-            let _watch = crate::worker::watch(crate::worker::Limit::CardStart);
-            // SAFETY: the instance is alive, and the index is one that it counted.
-            let megabytes = unsafe {
-                let device = self
-                    .functions
-                    .gpu_device
-                    .map_or(std::ptr::null(), |device| device(gpu.index));
-                match self.functions.heap_budget {
-                    Some(budget) if !device.is_null() => budget(device),
-                    _ => 0,
-                }
-            };
-            gpu.memory = u64::from(megabytes) << 20;
-        }
-        gpu
-    }
-
-    /// Every Vulkan device, also those that are not used.
-    pub fn cards(&self) -> Vec<Gpu> {
-        self.cards.clone()
-    }
 }
 
-impl Drop for Engine {
+impl Drop for Session {
     fn drop(&mut self) {
         let mut instance = INSTANCE.lock().unwrap_or_else(|err| err.into_inner());
         instance.users -= 1;
         if instance.users == 0 && instance.created {
             instance.created = false;
-            instance.usable.clear();
             instance.cards.clear();
             if let Some(destroy) = self.functions.destroy_gpu_instance {
                 let _watch = crate::worker::watch(crate::worker::Limit::CardStart);
@@ -389,8 +331,8 @@ fn text(pointer: *const c_char) -> String {
         .into_owned()
 }
 
-/// What ncnn knows of every device. Missing functions only mean that less is
-/// known of them, never that the card is missing.
+/// What ncnn knows of every device: enough to find it again. Missing functions
+/// only mean that less is known of them, never that the card is missing.
 fn all_cards(functions: &Functions) -> Vec<Gpu> {
     // SAFETY: the functions are only called after the instance was created, with
     // indexes that the library counts.
@@ -413,10 +355,6 @@ fn all_cards(functions: &Functions) -> Vec<Gpu> {
                 let number = |read: Option<unsafe extern "C" fn(*const c_void) -> u32>| {
                     read.map_or(0, |read| read(info))
                 };
-                let flag = |read: Option<unsafe extern "C" fn(*const c_void) -> bool>| {
-                    read.is_some_and(|read| read(info))
-                };
-                let half = flag(functions.fp16_arithmetic);
                 Some(Gpu {
                     index,
                     kind,
@@ -427,27 +365,14 @@ fn all_cards(functions: &Functions) -> Vec<Gpu> {
                         .device_name
                         .map_or_else(String::new, |name| text(name(info))),
                     driver: Driver::from_id(number(functions.driver_id)),
-                    driver_version: number(functions.driver_version),
-                    half,
-                    matrix: half && flag(functions.cooperative_matrix),
+                    driver_version: 0,
+                    half: false,
+                    matrix: false,
                     engine: false,
                 })
             })
             .collect()
     }
-}
-
-/// The cards to try, in order, without their memory.
-fn usable_cards(functions: &Functions, cards: &[Gpu]) -> Vec<Gpu> {
-    // SAFETY: as above.
-    let default = functions
-        .default_gpu_index
-        .map_or(0, |index| unsafe { index() });
-    let candidates: Vec<Candidate> = cards.iter().map(Gpu::candidate).collect();
-    order(&candidates, usize::try_from(default).unwrap_or(0))
-        .into_iter()
-        .map(|index| cards[index].clone())
-        .collect()
 }
 
 /// A network that makes a picture larger.
@@ -459,7 +384,7 @@ pub struct Net {
     /// destroyed first, and it outlives every mat that came from it.
     pool: Option<Arc<Pool>>,
     /// After `raw`, which has to be destroyed first.
-    _engine: Engine,
+    _session: Session,
 }
 
 // SAFETY: ncnn is built for several threads to run one network, each with an
@@ -471,15 +396,15 @@ impl Net {
     /// Loads the network on the card `gpu` with its settings. The caller decides
     /// what to do when the card does not work.
     pub fn load(scale: Scale, gpu: Gpu, settings: Settings) -> Result<Self> {
-        let engine = Engine::start()?;
+        let session = Session::start()?;
         // The instance may have been made again since the card was listed, after
         // a driver reset for example, and the cards numbered anew.
-        let Some(index) = engine.find(&gpu) else {
+        let Some(index) = session.find(&gpu) else {
             bail!("The graphics card is gone.");
         };
         let gpu = Gpu { index, ..gpu };
         let _watch = crate::worker::watch(crate::worker::Limit::Load);
-        let functions = engine.functions;
+        let functions = session.functions;
         let (params, weights) = (model::params(scale), model::weights(scale));
         // SAFETY: the pointers come from ncnn and are checked before use. The
         // text and the weights are static.
@@ -496,6 +421,14 @@ impl Net {
                 (functions.option_set_threads)(option, 1);
                 (functions.option_set_vulkan)(option, 1);
                 (functions.option_set_winograd)(option, c_int::from(settings.winograd));
+                // The matrix cores are the business of `matrix`: the safe setting
+                // must not depend on them, as ncnn uses them by itself otherwise.
+                if let (Some(set), true) = (
+                    functions.option_set_cooperative_matrix,
+                    settings == Settings::SAFE,
+                ) {
+                    set(option, 0);
+                }
                 (functions.option_set_fp16_arithmetic)(option, c_int::from(settings.half));
                 if let Some(pool) = &pool {
                     (functions.option_set_blob_allocator)(option, pool.raw);
@@ -515,7 +448,7 @@ impl Net {
                 raw,
                 scale: scale.factor(),
                 pool,
-                _engine: engine,
+                _session: session,
             })
         }
     }
@@ -586,32 +519,6 @@ impl Net {
             }
             output.check()?;
             Ok((output, start.elapsed()))
-        }
-    }
-}
-
-/// Waits for the turn on the graphics card among all the programs of the user.
-/// `None` where the file cannot be had: the work goes on without.
-pub(crate) fn lock_card() -> Option<Flock<File>> {
-    // The tests must not wait for, or hold up, the user's own wheels.
-    if cfg!(test) {
-        return None;
-    }
-    lock_file(&crate::daemon::runtime_dir().join("hyprland-converter.card"))
-}
-
-fn lock_file(path: &Path) -> Option<Flock<File>> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .ok()?;
-    loop {
-        match Flock::lock(file, FlockArg::LockExclusive) {
-            Ok(lock) => return Some(lock),
-            Err((back, nix::errno::Errno::EINTR)) => file = back,
-            Err(_) => return None,
         }
     }
 }
@@ -752,30 +659,5 @@ impl Drop for Output {
             // SAFETY: the mat is owned by this value.
             unsafe { (self.functions.mat_destroy)(self.mat) };
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_card_is_used_by_one_program_at_a_time() {
-        let dir = std::env::temp_dir().join(format!("ncnn-lock-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("card");
-        let held = lock_file(&path).unwrap();
-        // Another open of the file, as another program has it, has to wait.
-        let other = || OpenOptions::new().write(true).open(&path).unwrap();
-        assert!(matches!(
-            Flock::lock(other(), FlockArg::LockExclusiveNonblock),
-            Err((_, nix::errno::Errno::EWOULDBLOCK))
-        ));
-        drop(held);
-        assert!(Flock::lock(other(), FlockArg::LockExclusiveNonblock).is_ok());
-        // A file that cannot be opened is no reason to stop.
-        assert!(lock_file(&dir.join("missing").join("card")).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

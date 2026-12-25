@@ -1,7 +1,10 @@
 //! What the program knows of a graphics card, whoever drives it: ncnn or our
-//! own engine (`vulkan`).
+//! own engine (`vulkan`), and the turn on the card that they share.
 
+use nix::fcntl::{Flock, FlockArg};
 use std::ffi::c_int;
+use std::fs::{File, OpenOptions};
+use std::path::Path;
 
 /// What kind of graphics card it is. The memory of an integrated one is shared
 /// with the processor, and it is much slower. A processor that pretends to be a
@@ -94,7 +97,6 @@ pub struct Gpu {
     /// Has cooperative matrices (and 16-bit arithmetic to use them with).
     pub matrix: bool,
     /// Our own engine (`vulkan`) can run on it. ncnn's list never says so.
-    #[allow(dead_code)] // Read from the next step on.
     pub engine: bool,
 }
 
@@ -129,11 +131,11 @@ fn software_allowed() -> bool {
         && std::env::var_os("HYPRLAND_CONVERTER_SOFTWARE_CARD").is_some_and(|value| value == "1")
 }
 
-/// Which of the cards to use, by its place in the list. ncnn's own choice
-/// (`default`) unless that is a processor; then the best of the others:
-/// discrete, integrated, virtual. A card that several drivers show (AMD with
-/// RADV and AMDVLK installed) goes to the best driver.
-pub fn choose(cards: &[Candidate], default: usize) -> Option<usize> {
+/// Which of the cards to use, by its place in the list: the best by kind
+/// (discrete, integrated, virtual), the first of them if there are several. A
+/// card that several drivers show (AMD with RADV and AMDVLK installed) goes to
+/// the best driver.
+pub fn choose(cards: &[Candidate]) -> Option<usize> {
     let allowed = |card: &Candidate| card.kind != GpuKind::Processor || software_allowed();
     let rank = |card: &Candidate| match card.kind {
         GpuKind::Discrete => 0,
@@ -141,15 +143,9 @@ pub fn choose(cards: &[Candidate], default: usize) -> Option<usize> {
         GpuKind::Virtual => 2,
         GpuKind::Processor => 3,
     };
-    let start = cards
-        .get(default)
-        .filter(|card| allowed(card))
-        .map(|_| default)
-        .or_else(|| {
-            (0..cards.len())
-                .filter(|index| allowed(&cards[*index]))
-                .min_by_key(|index| (rank(&cards[*index]), *index))
-        })?;
+    let start = (0..cards.len())
+        .filter(|index| allowed(&cards[*index]))
+        .min_by_key(|index| (rank(&cards[*index]), *index))?;
     let first = cards[start];
     let driver_rank = |driver: Driver| match driver {
         Driver::Radv => 0,
@@ -177,8 +173,8 @@ pub fn choose(cards: &[Candidate], default: usize) -> Option<usize> {
 /// Every card that may be tried, best first: the one `choose` takes, then the
 /// other cards (discrete before integrated before virtual), then the same card
 /// under its other drivers. For when the first one does not work.
-pub fn order(cards: &[Candidate], default: usize) -> Vec<usize> {
-    let Some(first) = choose(cards, default) else {
+pub fn order(cards: &[Candidate]) -> Vec<usize> {
+    let Some(first) = choose(cards) else {
         return Vec::new();
     };
     let allowed = |card: &Candidate| card.kind != GpuKind::Processor || software_allowed();
@@ -219,6 +215,45 @@ pub fn order(cards: &[Candidate], default: usize) -> Vec<usize> {
     list
 }
 
+/// Waits for the turn on the graphics card among all the programs of the user.
+/// `None` where the files cannot be had: the work goes on without. The kernel
+/// frees the lock when we die.
+pub fn lock_card() -> Option<Flock<File>> {
+    // The tests must not wait for, or hold up, the user's own wheels.
+    if cfg!(test) {
+        return None;
+    }
+    lock_in(&crate::daemon::runtime_dir())
+}
+
+/// `flock` wakes the one that waits, but the program that let go asks again
+/// before the other is awake: a long video would starve a picture that the user
+/// wants meanwhile. So there is a turnstile: whoever waits for the card holds the
+/// second file, and the one that comes back has to queue for it. The card's file
+/// is the same as before, so that an older program that still runs respects it.
+fn lock_in(folder: &Path) -> Option<Flock<File>> {
+    let turnstile = lock_file(&folder.join("hyprland-converter.next"));
+    let card = lock_file(&folder.join("hyprland-converter.card"));
+    drop(turnstile);
+    card
+}
+
+fn lock_file(path: &Path) -> Option<Flock<File>> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    loop {
+        match Flock::lock(file, FlockArg::LockExclusive) {
+            Ok(lock) => return Some(lock),
+            Err((back, nix::errno::Errno::EINTR)) => file = back,
+            Err(_) => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,14 +274,73 @@ mod tests {
             card(GpuKind::Virtual, 0x1af4, 4, Driver::Other(0)),
             card(GpuKind::Processor, 0x10005, 0, Driver::Llvmpipe),
         ];
-        // ncnn's own choice, the second card, is taken with its best driver
-        // first; then the other cards, discrete before integrated before
-        // virtual; and last the same card under its other driver.
-        assert_eq!(order(&cards, 1), [3, 2, 0, 4, 1]);
-        assert_eq!(order(&cards, 2), [2, 3, 1, 0, 4]);
-        // A processor as the default is passed over.
-        assert_eq!(order(&cards, 5)[0], 3);
-        assert_eq!(order(&cards[5..], 0), Vec::<usize>::new());
-        assert_eq!(order(&[], 0), Vec::<usize>::new());
+        // The first discrete card is taken with its best driver first; then the
+        // other cards, discrete before integrated before virtual; and last the
+        // same card under its other driver.
+        assert_eq!(order(&cards), [3, 2, 0, 4, 1]);
+        // Without the AMD card the NVIDIA one is first, and an integrated card
+        // that is listed before it does not matter.
+        let without = [cards[0], cards[2], cards[4]];
+        assert_eq!(order(&without), [1, 0, 2]);
+        // A processor alone, or nothing, is no card.
+        assert_eq!(order(&cards[5..]), Vec::<usize>::new());
+        assert_eq!(order(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn the_card_is_used_by_one_program_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("gpu-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("card");
+        let held = lock_file(&path).unwrap();
+        // Another open of the file, as another program has it, has to wait.
+        let other = || OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(matches!(
+            Flock::lock(other(), FlockArg::LockExclusiveNonblock),
+            Err((_, nix::errno::Errno::EWOULDBLOCK))
+        ));
+        drop(held);
+        assert!(Flock::lock(other(), FlockArg::LockExclusiveNonblock).is_ok());
+        // A file that cannot be opened is no reason to stop.
+        assert!(lock_file(&dir.join("missing").join("card")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_program_that_comes_back_queues_behind_the_one_that_waits() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("gpu-fair-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (turns, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let mut most = 0;
+        std::thread::scope(|scope| {
+            // A long video: the turn again and again, 2 ms each, nothing between.
+            scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let turn = lock_in(&dir);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    drop(turn);
+                    turns.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // A picture, which asks 20 times.
+            for _ in 0..20 {
+                let before = turns.load(Ordering::SeqCst);
+                let turn = lock_in(&dir);
+                most = most.max(turns.load(Ordering::SeqCst) - before);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                drop(turn);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            most <= 3,
+            "the video had {most} turns while the picture waited"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

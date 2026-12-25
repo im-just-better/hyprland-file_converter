@@ -35,7 +35,6 @@ mod upscale;
 mod upscale_cpu;
 mod upscale_image;
 mod upscale_video;
-#[allow(dead_code)] // The program uses it from the next step on.
 mod vulkan;
 mod wayland;
 mod wheel;

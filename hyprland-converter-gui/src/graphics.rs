@@ -1,13 +1,15 @@
 //! What graphics hardware and drivers the system has, a hint for what is
 //! missing, and the text of `--graphics`.
 //!
-//! ncnn only sees the cards that have a Vulkan driver. The kernel knows about
+//! Vulkan only sees the cards that have a driver. The kernel knows about
 //! all of them, so comparing the two tells the user what to install.
 
+use crate::gpu::{Gpu, GpuKind};
 use crate::job::Job;
-use crate::ncnn::{self, Gpu, GpuKind};
-use crate::tuning;
-use crate::upscale::{Scale, card_tile};
+use crate::ncnn::{self, Settings};
+use crate::tuning::{self, Way};
+use crate::upscale::{Scale, test_tile};
+use crate::vulkan::Vulkan;
 use std::cell::Cell;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -456,16 +458,16 @@ pub fn report(job: &Job) -> String {
     cards_section(&mut text, &facts);
 
     text.push_str("Vulkan drivers\n");
-    let engine = match ncnn::Engine::start() {
-        Ok(engine) => engine,
+    let started = match Vulkan::start() {
+        Ok(started) => started,
         Err(err) => {
             let _ = writeln!(text, "  {err}");
             return text;
         }
     };
-    let (vulkan, chosen) = (engine.cards(), engine.gpu());
+    let (vulkan, usable) = (started.cards(), started.usable());
     for gpu in &vulkan {
-        let used = chosen.as_ref().is_some_and(|used| used.index == gpu.index);
+        let used = usable.first().is_some_and(|used| used.index == gpu.index);
         let _ = writeln!(
             text,
             "  {}: {} {}{}",
@@ -480,22 +482,32 @@ pub fn report(job: &Job) -> String {
     text.push_str("Upscaling\n");
     let (mut used, mut all_slow) = (None, true);
     let announced = Cell::new(false);
-    let usable = engine.usable();
+    // Some cards can only be driven by ncnn.
+    if let Some(why) = ncnn::missing().filter(|_| usable.iter().any(|gpu| !gpu.engine)) {
+        let _ = writeln!(text, "  {why}");
+    }
     for scale in [Scale::Two, Scale::Four] {
         let mut line = "on the processor".to_string();
         let mut skipped = Vec::new();
         for (place, candidate) in usable.iter().enumerate() {
-            let gpu = engine.with_memory(candidate);
+            let gpu = started.with_memory(candidate);
             let testing = || {
                 if !announced.replace(true) && !crate::worker::is_worker() {
                     eprintln!("Testing the graphics card…");
                 }
             };
-            let tile = card_tile(&gpu);
-            let result = tuning::choose(scale, &gpu, tile, &|| job.is_cancelled(), &testing);
+            let tile = test_tile(&gpu);
+            let result = tuning::choose(
+                scale,
+                &started,
+                &gpu,
+                tile,
+                &|| job.is_cancelled(),
+                &testing,
+            );
             skipped.extend(tuning::skipped(&tuning::key(scale, &gpu)));
             match result {
-                Ok(choice) if choice.settings.is_some() => {
+                Ok(choice) if choice.way.is_some() => {
                     line = describe(&choice);
                     if place > 0 {
                         let _ = write!(line, " ({})", gpu.name);
@@ -518,11 +530,7 @@ pub fn report(job: &Job) -> String {
         }
         let _ = writeln!(text, "  {}x: {line}", scale.factor());
         for name in skipped {
-            let how = match ncnn::Settings::from_name(&name) {
-                Some(ncnn::Settings::MATRIX) => "matrix cores",
-                Some(ncnn::Settings::HALF) => "16-bit",
-                _ => "32-bit",
-            };
+            let how = way_in_words(Way::from_name(&name));
             let _ = writeln!(text, "  {how} crashed the driver and is skipped");
         }
     }
@@ -546,20 +554,26 @@ fn none_found(text: &mut String, none: bool) {
     }
 }
 
+/// How a way is called to the user.
+fn way_in_words(way: Option<Way>) -> &'static str {
+    match way {
+        Some(Way::Engine) => "own engine",
+        Some(Way::Ncnn(Settings::MATRIX)) => "matrix cores",
+        Some(Way::Ncnn(Settings::HALF)) => "16-bit",
+        _ => "32-bit",
+    }
+}
+
 /// "on the graphics card, matrix cores, 7.6 megapixels per second".
 fn describe(choice: &tuning::Choice) -> String {
-    let Some(settings) = choice.settings else {
+    let Some(way) = choice.way else {
         return match choice.why {
             tuning::Why::Slow => "on the processor, which is faster here",
             tuning::Why::Wrong => "on the processor, as the card gave wrong results",
         }
         .into();
     };
-    let how = match settings {
-        ncnn::Settings::MATRIX => "matrix cores",
-        ncnn::Settings::HALF => "16-bit",
-        _ => "32-bit",
-    };
+    let how = way_in_words(Some(way));
     let mut line = format!("on the graphics card, {how}");
     if choice.nanoseconds > 0.0 {
         let megapixels = 1000.0 / choice.nanoseconds;
@@ -573,7 +587,7 @@ fn describe(choice: &tuning::Choice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ncnn::Driver;
+    use crate::gpu::Driver;
     use std::fs;
     use std::path::PathBuf;
 
@@ -1127,35 +1141,38 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_are_described_in_words() {
-        use crate::ncnn::Settings;
-        let choice = |settings, nanoseconds| tuning::Choice {
-            settings,
+    fn the_ways_are_described_in_words() {
+        let choice = |way, nanoseconds| tuning::Choice {
+            way,
             nanoseconds,
             why: tuning::Why::Wrong,
         };
         assert_eq!(
-            describe(&choice(Some(Settings::MATRIX), 131.2)),
+            describe(&choice(Some(Way::Ncnn(Settings::MATRIX)), 131.2)),
             "on the graphics card, matrix cores, 7.6 megapixels per second"
         );
         assert_eq!(
-            describe(&choice(Some(Settings::HALF), 0.0)),
+            describe(&choice(Some(Way::Ncnn(Settings::HALF)), 0.0)),
             "on the graphics card, 16-bit"
         );
         assert_eq!(
-            describe(&choice(Some(Settings::SAFE), 250.0)),
+            describe(&choice(Some(Way::Ncnn(Settings::SAFE)), 250.0)),
             "on the graphics card, 32-bit, 4.0 megapixels per second"
         );
         assert_eq!(
-            describe(&choice(Some(Settings::SAFE), 67966.6)),
+            describe(&choice(Some(Way::Ncnn(Settings::SAFE)), 67966.6)),
             "on the graphics card, 32-bit, 0.01 megapixels per second"
+        );
+        assert_eq!(
+            describe(&choice(Some(Way::Engine), 27.0)),
+            "on the graphics card, own engine, 37.0 megapixels per second"
         );
         assert_eq!(
             describe(&choice(None, 0.0)),
             "on the processor, as the card gave wrong results"
         );
         let slow = tuning::Choice {
-            settings: None,
+            way: None,
             nanoseconds: 0.0,
             why: tuning::Why::Slow,
         };
