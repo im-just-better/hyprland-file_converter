@@ -13,6 +13,11 @@
 set -euo pipefail
 
 WRAPPER="$HOME/.local/bin/hyprland-converter"
+# The wrapper as one word for a shell, which reads most of the lines below.
+RUN="$WRAPPER"
+if [[ "$RUN" == *[!A-Za-z0-9/._+@-]* ]]; then
+    RUN="'$RUN'"
+fi
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 AUTOSTART="$CONFIG_DIR/autostart/hyprland-converter.desktop"
 LAUNCHER="$HOME/.local/share/applications/hyprland-converter.desktop"
@@ -217,7 +222,7 @@ cat > "$SNIPPET" <<EOF
 -- Hold Alt while a file is selected in any graphical file manager to
 -- open the radial format wheel around the mouse cursor. Double-tap Alt to open
 -- the YouTube downloader wheel instead.
-local converter = "$WRAPPER"
+local converter = "$RUN"
 
 -- Keep the wheel floating so it stays centered on the cursor instead of tiling.
 hl.window_rule({
@@ -386,21 +391,21 @@ case "$DESKTOP" in
         else
             rm -f "$SNIPPET"
             if [ -f "$HYPR_CONF" ]; then
-                add_block "$HYPR_CONF" "$HASH_START" "$HASH_END" "exec-once = $WRAPPER --daemon"
+                add_block "$HYPR_CONF" "$HASH_START" "$HASH_END" "exec-once = $RUN --daemon"
                 CONFIG="$HYPR_CONF"
             else
-                NOTES+=("No Hyprland config found; start \"$WRAPPER --daemon\" from yours.")
+                NOTES+=("No Hyprland config found; start \"$RUN --daemon\" from yours.")
             fi
         fi
         reload_hyprland
         ;;
     sway)
         if [ -f "$SWAY_CONF" ]; then
-            add_block "$SWAY_CONF" "$HASH_START" "$HASH_END" "exec $WRAPPER --daemon"
+            add_block "$SWAY_CONF" "$HASH_START" "$HASH_END" "exec $RUN --daemon"
             CONFIG="$SWAY_CONF"
         else
             # A new file would replace the system-wide config.
-            NOTES+=("Add this line to your Sway config: exec $WRAPPER --daemon")
+            NOTES+=("Add this line to your Sway config: exec $RUN --daemon")
         fi
         ;;
     labwc)
@@ -409,14 +414,14 @@ case "$DESKTOP" in
         if [ ! -e "$LABWC_AUTOSTART" ] && [ -f /etc/xdg/labwc/autostart ]; then
             cp /etc/xdg/labwc/autostart "$LABWC_AUTOSTART"
         fi
-        add_block "$LABWC_AUTOSTART" "$HASH_START" "$HASH_END" "$WRAPPER --daemon >/dev/null 2>&1 &"
+        add_block "$LABWC_AUTOSTART" "$HASH_START" "$HASH_END" "$RUN --daemon >/dev/null 2>&1 &"
         CONFIG="$LABWC_AUTOSTART"
         ;;
     river)
-        NOTES+=("Add this line to $CONFIG_DIR/river/init: $WRAPPER --daemon &")
+        NOTES+=("Add this line to $CONFIG_DIR/river/init: $RUN --daemon &")
         ;;
     wayfire)
-        NOTES+=("Add this line to [autostart] in $CONFIG_DIR/wayfire.ini: converter = $WRAPPER --daemon")
+        NOTES+=("Add this line to [autostart] in $CONFIG_DIR/wayfire.ini: converter = $RUN --daemon")
         ;;
     niri)
         if [ -f "$NIRI_CONF" ]; then
@@ -438,7 +443,7 @@ if [ "$GESTURES" = daemon ] && [ "$(id -u)" != 0 ] && ! id -nG | tr ' ' '\n' | g
     NOTES+=("The Alt gestures need read access to the keyboard. Run this, then log in again:
       sudo usermod -aG input $(id -un)
     Any program you run can then read the keyboard. To avoid that, bind keys to
-    \"$WRAPPER --trigger\" and \"$WRAPPER --links\" in your desktop's settings.")
+    \"$RUN --trigger\" and \"$RUN --links\" in your desktop's settings.")
 fi
 if [ "$DESKTOP" = kde ] && [ ! -w /dev/uinput ]; then
     NOTES+=("To read the selection, Plasma needs access to /dev/uinput. Run this, then restart:

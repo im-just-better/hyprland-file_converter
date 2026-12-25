@@ -19,7 +19,7 @@ local function read_snippet()
     f:close()
     assert(#lines > 0, "snippet not found in install-integration.sh")
     local text = table.concat(lines, "\n") .. "\n"
-    text = text:gsub("%$WRAPPER", "converter")
+    text = text:gsub("%$RUN", "converter")
     -- A literal "$" is fine (the window rule regex ends in "$)"); a shell
     -- expansion is not.
     assert(not text:find("%$[%w_{(]"), "snippet still has a shell expansion")
