@@ -22,6 +22,8 @@ const MAX_SIDE: u64 = 8192;
 const QUEUE: usize = 3;
 /// Above this long side the picture is encoded as HEVC, which H.264 cannot do.
 const MAX_H264_SIDE: usize = 4096;
+/// NVIDIA's encoders refuse smaller results (H.264 below 145 x 49 on an RTX 3060).
+const SMALLEST_FOR_CARD: (usize, usize) = (160, 64);
 /// Rates that cameras and screens use, for when the file does not say.
 const COMMON_RATES: [u32; 6] = [24, 25, 30, 50, 60, 120];
 
@@ -745,6 +747,9 @@ fn choose_encoder(
     let Some(nanoseconds) = nanoseconds.filter(|_| nvidia && info.hdr.is_empty()) else {
         return Encoder::Processor;
     };
+    if size.0 < SMALLEST_FOR_CARD.0 || size.1 < SMALLEST_FOR_CARD.1 {
+        return Encoder::Processor;
+    }
     let hevc = uses_hevc(info, size);
     let source_pixels = (size.0 * size.1) as f64 / (factor * factor) as f64;
     if holds_up(source_pixels, factor, hevc, nanoseconds, threads) {
@@ -1532,6 +1537,12 @@ mod tests {
         // HDR10 numbers only x265 writes, and an unknown speed is no reason.
         assert_eq!(choose((1920, 1080), 4, Some(40.0), true, true), Processor);
         assert_eq!(choose((1920, 1080), 4, None, false, true), Processor);
+        // The card's encoders refuse very small results: 32x32, 68x52, 140x100.
+        assert_eq!(choose((16, 16), 2, Some(1.0), false, true), Processor);
+        assert_eq!(choose((70, 50), 2, Some(1.0), false, true), Processor);
+        assert_eq!(choose((159, 100), 1, Some(1.0), false, true), Processor);
+        assert_eq!(choose((160, 63), 1, Some(1.0), false, true), Processor);
+        assert_eq!(choose((160, 64), 1, Some(1.0), false, true), Nvidia);
         // Without NVIDIA's driver there is no encoder to ask.
         assert_eq!(choose((1280, 720), 4, Some(40.0), false, false), Processor);
     }
