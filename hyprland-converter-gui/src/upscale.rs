@@ -257,7 +257,6 @@ pub struct Upscaler<'a> {
     tile: Mutex<(usize, usize)>,
     /// What the test of the card measured, in nanoseconds for a pixel of the
     /// source. 0 on the processor. Kept when the card fails for good.
-    #[allow(dead_code)] // The video reads it.
     nanoseconds: f64,
     /// How many tiles are worked on at once. While one is on the card, the other
     /// is made ready or put together, which keeps the card busy.
@@ -576,7 +575,6 @@ impl<'a> Upscaler<'a> {
 
     /// Nanoseconds for a pixel of the source that the test of the card measured.
     /// `None` on the processor or when it is not known.
-    #[allow(dead_code)] // The video reads it.
     pub fn nanoseconds(&self) -> Option<f64> {
         (self.nanoseconds > 0.0).then_some(self.nanoseconds)
     }

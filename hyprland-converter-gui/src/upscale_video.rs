@@ -513,28 +513,176 @@ fn decoder_command(input: &Path, info: &VideoInfo) -> Command {
     command
 }
 
+/// Who encodes the result.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Encoder {
+    /// x264 or x265: works everywhere, and keeps HDR10 numbers.
+    Processor,
+    /// NVIDIA's encoder, for where the processor would hold up the card.
+    Nvidia,
+    /// For tests: arguments that make ffmpeg fail at once.
+    #[cfg(test)]
+    Broken,
+    /// For tests: fails at the thirteenth picture, which comes out at half the size.
+    #[cfg(test)]
+    BrokenLate,
+}
+
+impl Encoder {
+    /// Whether it lives on the graphics card, which can be lost.
+    fn on_card(self) -> bool {
+        match self {
+            Encoder::Processor => false,
+            Encoder::Nvidia => true,
+            #[cfg(test)]
+            Encoder::Broken | Encoder::BrokenLate => true,
+        }
+    }
+}
+
+/// Pixels of the result that one thread of the processor encodes in a second.
+/// Measured as 160 and 100 million on 16 threads, with the decoder running.
+const X264_PIXELS_PER_THREAD: f64 = 10e6;
+const X265_PIXELS_PER_THREAD: f64 = 6e6;
+
+/// Whether the encoder of the processor needs longer for a picture than the
+/// card needs for the network, so that the card would wait for it. The card
+/// needs `nanoseconds` for a pixel of the source.
+fn holds_up(
+    source_pixels: f64,
+    factor: usize,
+    hevc: bool,
+    nanoseconds: f64,
+    threads: usize,
+) -> bool {
+    let per_thread = if hevc {
+        X265_PIXELS_PER_THREAD
+    } else {
+        X264_PIXELS_PER_THREAD
+    };
+    // One thread is the decoder's.
+    let speed = per_thread * threads.saturating_sub(1).max(1) as f64;
+    let encoding = source_pixels * (factor * factor) as f64 / speed;
+    let network = source_pixels * nanoseconds / 1e9;
+    encoding > network
+}
+
+/// HEVC for what H.264 cannot do: pictures that are too large, or 10 bits.
+fn uses_hevc(info: &VideoInfo, (width, height): (usize, usize)) -> bool {
+    width.max(height) > MAX_H264_SIDE || info.bits > 8
+}
+
+fn pixel_format(encoder: Encoder, sixteen: bool) -> &'static str {
+    match (sixteen, encoder) {
+        (false, _) => "yuv420p",
+        (true, Encoder::Nvidia) => "p010le",
+        (true, _) => "yuv420p10le",
+    }
+}
+
+/// The encoder and what belongs to it.
+fn video_arguments(
+    encoder: Encoder,
+    hevc: bool,
+    sixteen: bool,
+    info: &VideoInfo,
+    container: Container,
+) -> Vec<String> {
+    let mut arguments: Vec<String> = match (encoder, hevc) {
+        // faster than medium: 1.8 times as fast, the same size and SSIM.
+        (Encoder::Processor, false) => ["-c:v", "libx264", "-preset", "faster", "-crf", "18"]
+            .map(String::from)
+            .into(),
+        // superfast at crf 18 against fast at 20: 1.4 to 2 times as fast, files
+        // 4 to 8% larger, VMAF +1.
+        (Encoder::Processor, true) => {
+            let mut parameters = vec!["log-level=error".to_string()];
+            parameters.extend(info.hdr.iter().cloned());
+            let mut arguments: Vec<String> =
+                ["-c:v", "libx265", "-preset", "superfast", "-crf", "18"]
+                    .map(String::from)
+                    .into();
+            arguments.extend(["-x265-params".into(), parameters.join(":")]);
+            arguments
+        }
+        // A constant QP: with `-cq` the encoder is held to a bit rate, and the
+        // quality came out below x265's. Look-ahead, temporal AQ and B-frames
+        // gave the same files at a constant QP.
+        (Encoder::Nvidia, hevc) => {
+            let (name, qp) = if hevc {
+                ("hevc_nvenc", "23")
+            } else {
+                ("h264_nvenc", "21")
+            };
+            let mut arguments: Vec<String> = [
+                "-c:v",
+                name,
+                "-preset",
+                "p4",
+                "-tune",
+                "hq",
+                "-rc",
+                "constqp",
+                "-qp",
+                qp,
+                "-spatial-aq",
+                "1",
+            ]
+            .map(String::from)
+            .into();
+            if hevc && sixteen {
+                arguments.extend(["-profile:v".into(), "main10".into()]);
+            }
+            arguments
+        }
+        #[cfg(test)]
+        (Encoder::Broken, _) => ["-c:v", "no_such_encoder"].map(String::from).into(),
+        // The last `-vf` is the one that counts.
+        #[cfg(test)]
+        (Encoder::BrokenLate, _) => [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-vf",
+            "scale=w=if(gt(n\\,11)\\,iw/2\\,iw):h=ih:eval=frame",
+        ]
+        .map(String::from)
+        .into(),
+    };
+    if hevc && container == Container::Mp4 {
+        arguments.extend(["-tag:v".into(), "hvc1".into()]);
+    }
+    arguments.extend(["-pix_fmt".into(), pixel_format(encoder, sixteen).into()]);
+    arguments
+}
+
 /// Reads RGB pictures from stdin and makes the result: the picture, then the
 /// sound and the rest of the source.
 fn encoder_command(
     input: &Path,
     output: &Path,
     info: &VideoInfo,
-    (width, height): (usize, usize),
+    size: (usize, usize),
     container: Container,
     level: Level,
+    encoder: Encoder,
 ) -> Command {
     let bt2020 = is_bt2020(info);
     let matrix = if bt2020 { "bt2020nc" } else { "bt709" };
     let sixteen = info.bits > 8;
-    let hevc = width.max(height) > MAX_H264_SIDE || sixteen;
-    let pixel_format = if sixteen { "yuv420p10le" } else { "yuv420p" };
+    let hevc = uses_hevc(info, size);
+    let pixel_format = pixel_format(encoder, sixteen);
 
     let mut filters = Vec::new();
     if let Some((top, bottom)) = info.sar {
         filters.push(format!("setsar={top}/{bottom}"));
     }
+    // The files say "chroma on the left", the default of H.264 and HEVC, but
+    // swscale puts it in the centre unless told, which shifts the colors by half
+    // a pixel of the result.
     filters.push(format!(
-        "scale=out_color_matrix={}:out_range=tv:flags=accurate_rnd+full_chroma_int",
+        "scale=out_color_matrix={}:out_range=tv:out_h_chr_pos=0:out_v_chr_pos=128:flags=accurate_rnd+full_chroma_int",
         if bt2020 { "bt2020" } else { "bt709" }
     ));
     filters.push(format!("format={pixel_format}"));
@@ -551,7 +699,12 @@ fn encoder_command(
         .args(["-y", "-hide_banner", "-loglevel", "error", "-nostats"])
         .args(["-f", "rawvideo", "-pix_fmt"])
         .arg(if sixteen { "rgb48le" } else { "rgb24" })
-        .args(["-s", &format!("{width}x{height}"), "-framerate", &info.rate])
+        .args([
+            "-s",
+            &format!("{}x{}", size.0, size.1),
+            "-framerate",
+            &info.rate,
+        ])
         // The sound is kept in step with the picture, which may start later.
         .args([
             "-itsoffset",
@@ -563,21 +716,8 @@ fn encoder_command(
         .args(extra_arguments(info, container, level, 1))
         .args(["-map_metadata", "1", "-map_chapters", "1"])
         .arg("-vf")
-        .arg(filters.join(","));
-    if hevc {
-        let mut parameters = vec!["log-level=error".to_string()];
-        parameters.extend(info.hdr.iter().cloned());
-        command
-            .args(["-c:v", "libx265", "-preset", "fast", "-crf", "20"])
-            .args(["-x265-params", &parameters.join(":")]);
-        if container == Container::Mp4 {
-            command.args(["-tag:v", "hvc1"]);
-        }
-    } else {
-        command.args(["-c:v", "libx264", "-preset", "medium", "-crf", "18"]);
-    }
-    command
-        .args(["-pix_fmt", pixel_format])
+        .arg(filters.join(","))
+        .args(video_arguments(encoder, hevc, sixteen, info, container))
         .args(["-colorspace", matrix])
         .args(["-color_primaries", &primaries])
         .args(["-color_trc", &transfer])
@@ -587,6 +727,31 @@ fn encoder_command(
     }
     command.arg(output);
     command
+}
+
+/// The encoder of the processor, unless the card's saves time. Where the card's
+/// cannot do it (no encoder, too large a picture, too many sessions), ffmpeg
+/// ends at the first picture and `encode` starts again with the processor.
+/// `nvidia` says whether NVIDIA's own driver is loaded.
+fn choose_encoder(
+    info: &VideoInfo,
+    size: (usize, usize),
+    factor: usize,
+    nanoseconds: Option<f64>,
+    threads: usize,
+    nvidia: bool,
+) -> Encoder {
+    // Only x265 is known to write the HDR10 numbers.
+    let Some(nanoseconds) = nanoseconds.filter(|_| nvidia && info.hdr.is_empty()) else {
+        return Encoder::Processor;
+    };
+    let hevc = uses_hevc(info, size);
+    let source_pixels = (size.0 * size.1) as f64 / (factor * factor) as f64;
+    if holds_up(source_pixels, factor, hevc, nanoseconds, threads) {
+        Encoder::Nvidia
+    } else {
+        Encoder::Processor
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -931,9 +1096,61 @@ fn write_pictures<T: PipeSample>(
 pub fn upscale_video(input: &Path, output: &Path, scale: Scale, job: &Job) -> Result<()> {
     let plan = prepare(input, output, scale)?;
     let up = Upscaler::for_job(scale, job)?;
-    run(&up, input, output, &plan, job)?;
+    let factor = scale.factor();
+    let size = (
+        plan.info.width as usize * factor,
+        plan.info.height as usize * factor,
+    );
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let nvidia = Path::new("/proc/driver/nvidia/version").exists();
+    let encoder = choose_encoder(&plan.info, size, factor, up.nanoseconds(), threads, nvidia);
+    encode(&up, input, output, &plan, job, encoder)?;
     up.finish();
     Ok(())
+}
+
+/// Runs the job. The card's encoder dies with the card, which the network
+/// survives: then the whole video is done again with the processor's.
+fn encode(
+    up: &Upscaler,
+    input: &Path,
+    output: &Path,
+    plan: &Plan,
+    job: &Job,
+    encoder: Encoder,
+) -> Result<()> {
+    let mut ended = run(up, input, output, plan, job, encoder)?;
+    let again = matches!(&ended, Ended::EncoderFailed(errors) if another_try_makes_sense(errors));
+    if again && encoder.on_card() {
+        // Said only when work is lost: where it cannot start, nothing is.
+        if job.fraction() > 0.01 {
+            job.note(Some("The card's encoder failed: starting again".into()));
+        }
+        // The progress never moves backwards on its own.
+        job.restart();
+        // `-y` overwrites what the first try left.
+        ended = run(up, input, output, plan, job, Encoder::Processor)?;
+    }
+    match ended {
+        Ended::Done => Ok(()),
+        Ended::EncoderFailed(errors) => bail!("{}", ffmpeg_error(&errors)),
+    }
+}
+
+/// Whether the processor's encoder could do better where the card's failed. A
+/// full disk or a limit on the size of files fails the same way after as long
+/// a time.
+fn another_try_makes_sense(errors: &str) -> bool {
+    !["No space left on device", "File too large"]
+        .iter()
+        .any(|message| errors.contains(message))
+}
+
+/// How `run` ended, when it was not cancelled and nothing else went wrong.
+enum Ended {
+    Done,
+    /// The encoder exited with an error: what it wrote.
+    EncoderFailed(String),
 }
 
 /// Everything that is known before the network is loaded, so that what cannot
@@ -960,7 +1177,14 @@ fn prepare(input: &Path, output: &Path, scale: Scale) -> Result<Plan> {
     })
 }
 
-fn run(up: &Upscaler, input: &Path, output: &Path, plan: &Plan, job: &Job) -> Result<()> {
+fn run(
+    up: &Upscaler,
+    input: &Path,
+    output: &Path,
+    plan: &Plan,
+    job: &Job,
+    encoder: Encoder,
+) -> Result<Ended> {
     let Plan {
         info,
         container,
@@ -1001,7 +1225,7 @@ fn run(up: &Upscaler, input: &Path, output: &Path, plan: &Plan, job: &Job) -> Re
 
     let factor = up.scale().factor();
     let result_size = (size.0 * factor, size.1 * factor);
-    let mut command = encoder_command(input, output, info, result_size, container, level);
+    let mut command = encoder_command(input, output, info, result_size, container, level, encoder);
     let mut encoder = job
         .spawn(&mut command, Stdio::piped(), Stdio::null())
         .context("Could not run ffmpeg")?;
@@ -1030,13 +1254,13 @@ fn run(up: &Upscaler, input: &Path, output: &Path, plan: &Plan, job: &Job) -> Re
         bail!("{message}");
     }
     if let Err(errors) = encoded {
-        bail!("{}", ffmpeg_error(&errors));
+        return Ok(Ended::EncoderFailed(errors));
     }
     if let Err(errors) = decoded {
         bail!("{}", ffmpeg_error(&errors));
     }
     job.report(1.0);
-    Ok(())
+    Ok(Ended::Done)
 }
 
 /// Runs the pipeline for one kind of sample. Returns what went wrong, if it was
@@ -1183,8 +1407,307 @@ mod tests {
 
     /// Like `upscale_video`, with a network that several clips share.
     fn upscale(up: &Upscaler, input: &Path, output: &Path) -> Result<()> {
+        encode_with(up, input, output, Encoder::Processor)
+    }
+
+    fn encode_with(up: &Upscaler, input: &Path, output: &Path, encoder: Encoder) -> Result<()> {
         let plan = prepare(input, output, up.scale())?;
-        run(up, input, output, &plan, &Job::default())
+        encode(up, input, output, &plan, &Job::default(), encoder)
+    }
+
+    fn info(width: u32, height: u32, bits: u32) -> VideoInfo {
+        VideoInfo {
+            width,
+            height,
+            bits,
+            rate: "25".into(),
+            fps: 25.0,
+            ..Default::default()
+        }
+    }
+
+    /// The words that follow `key` in a command, up to the next option.
+    fn after(command: &Command, key: &str) -> String {
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        let at = arguments
+            .iter()
+            .position(|argument| argument == key)
+            .unwrap();
+        arguments[at + 1].clone()
+    }
+
+    fn joined(encoder: Encoder, hevc: bool, sixteen: bool, container: Container) -> String {
+        let mut found = info(64, 64, if sixteen { 10 } else { 8 });
+        found.hdr = vec!["max-cll=1000,400".into()];
+        video_arguments(encoder, hevc, sixteen, &found, container).join(" ")
+    }
+
+    #[test]
+    fn each_encoder_gets_its_own_arguments() {
+        use Container::{Matroska, Mp4};
+        use Encoder::{Nvidia, Processor};
+        assert_eq!(
+            joined(Processor, false, false, Mp4),
+            "-c:v libx264 -preset faster -crf 18 -pix_fmt yuv420p"
+        );
+        assert_eq!(
+            joined(Processor, true, true, Mp4),
+            "-c:v libx265 -preset superfast -crf 18 -x265-params log-level=error:max-cll=1000,400 -tag:v hvc1 -pix_fmt yuv420p10le"
+        );
+        assert_eq!(
+            joined(Nvidia, false, false, Mp4),
+            "-c:v h264_nvenc -preset p4 -tune hq -rc constqp -qp 21 -spatial-aq 1 -pix_fmt yuv420p"
+        );
+        let hevc = "-c:v hevc_nvenc -preset p4 -tune hq -rc constqp -qp 23 -spatial-aq 1";
+        assert_eq!(
+            joined(Nvidia, true, false, Mp4),
+            format!("{hevc} -tag:v hvc1 -pix_fmt yuv420p")
+        );
+        assert_eq!(
+            joined(Nvidia, true, false, Matroska),
+            format!("{hevc} -pix_fmt yuv420p")
+        );
+        assert_eq!(
+            joined(Nvidia, true, true, Matroska),
+            format!("{hevc} -profile:v main10 -pix_fmt p010le")
+        );
+    }
+
+    #[test]
+    fn the_filter_and_the_format_follow_the_encoder() {
+        let command = |encoder, bits| {
+            let found = info(64, 64, bits);
+            encoder_command(
+                Path::new("in.mp4"),
+                Path::new("out.mp4"),
+                &found,
+                (128, 128),
+                Container::Mp4,
+                Level::Copy,
+                encoder,
+            )
+        };
+        let filter = after(&command(Encoder::Nvidia, 10), "-vf");
+        assert!(filter.contains("format=p010le,"), "{filter}");
+        assert!(
+            filter.contains("out_h_chr_pos=0:out_v_chr_pos=128"),
+            "{filter}"
+        );
+        assert!(after(&command(Encoder::Processor, 8), "-vf").contains("format=yuv420p,"));
+    }
+
+    #[test]
+    fn the_processor_holds_up_the_card_only_when_it_is_slower() {
+        // 2x: x264 at 16 threads does 150 million pixels of the result a second.
+        assert!(!holds_up(2.07e6, 2, false, 40.0, 16));
+        assert!(holds_up(2.07e6, 2, false, 12.0, 16));
+        assert!(!holds_up(2.07e6, 2, false, 400.0, 16));
+        // x265 is slower, 4x makes more pixels.
+        assert!(holds_up(0.92e6, 4, true, 40.0, 16));
+        // A processor with fewer threads is slower.
+        assert!(holds_up(2.07e6, 2, false, 40.0, 4));
+        assert!(holds_up(1e6, 2, false, 1.0, 1));
+    }
+
+    #[test]
+    fn the_cards_encoder_is_chosen_only_where_it_saves_time() {
+        use Encoder::{Nvidia, Processor};
+        let choose = |(width, height): (u32, u32), factor, nanoseconds, hdr: bool, nvidia| {
+            let mut found = info(width, height, 8);
+            if hdr {
+                found.hdr = vec!["max-cll=1000,400".into()];
+            }
+            let size = (width as usize * factor, height as usize * factor);
+            choose_encoder(&found, size, factor, nanoseconds, 16, nvidia)
+        };
+        assert_eq!(choose((1920, 1080), 2, Some(40.0), false, true), Processor);
+        assert_eq!(choose((1280, 720), 4, Some(40.0), false, true), Nvidia);
+        assert_eq!(choose((1920, 1080), 4, Some(40.0), false, true), Nvidia);
+        assert_eq!(choose((640, 360), 4, Some(40.0), false, true), Nvidia);
+        assert_eq!(choose((1920, 1080), 2, Some(12.0), false, true), Nvidia);
+        assert_eq!(choose((1920, 1080), 2, Some(400.0), false, true), Processor);
+        // HDR10 numbers only x265 writes, and an unknown speed is no reason.
+        assert_eq!(choose((1920, 1080), 4, Some(40.0), true, true), Processor);
+        assert_eq!(choose((1920, 1080), 4, None, false, true), Processor);
+        // Without NVIDIA's driver there is no encoder to ask.
+        assert_eq!(choose((1280, 720), 4, Some(40.0), false, false), Processor);
+    }
+
+    #[test]
+    fn a_full_disk_is_no_reason_to_try_again() {
+        // What ffmpeg wrote for `-f mp4 /dev/full`, and for a limit on file size.
+        let full = "[out#0/mp4 @ 0x1] Could not write header (incorrect codec parameters ?): No space left on device\n[vf#0:0 @ 0x2] Task finished with error: No space left on device";
+        let limit = "[out#0/matroska @ 0x1] Error writing trailer: File too large";
+        assert!(!another_try_makes_sense(full));
+        assert!(!another_try_makes_sense(limit));
+        let session = "[h264_nvenc @ 0x1] OpenEncodeSessionEx failed: unsupported device (2)";
+        assert!(another_try_makes_sense(session));
+        assert!(another_try_makes_sense(""));
+    }
+
+    #[test]
+    fn a_full_disk_gives_its_own_message() {
+        let Some((_turn, up)) = engine(Scale::Two).filter(|_| have_ffmpeg()) else {
+            return;
+        };
+        let dir = temp_dir("full");
+        let input = dir.join("in.mp4");
+        make(
+            "-f lavfi -i testsrc2=s=128x72:r=10:d=1 -c:v libx264 -pix_fmt yuv420p",
+            &input,
+        );
+        // Writing to /dev/full fails like a disk without room.
+        let output = dir.join("out.mp4");
+        std::os::unix::fs::symlink("/dev/full", &output).unwrap();
+        let err = encode_with(&up, &input, &output, Encoder::Processor).unwrap_err();
+        assert!(err.to_string().contains("No space left"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cards_encoder_failing_is_tried_once_more_with_the_processor() {
+        let Some((_turn, up)) = engine(Scale::Two).filter(|_| have_ffmpeg()) else {
+            return;
+        };
+        let dir = temp_dir("fallback");
+        let input = dir.join("in.mp4");
+        make(
+            "-f lavfi -i testsrc2=s=128x72:r=50:d=8 -c:v libx264 -pix_fmt yuv420p",
+            &input,
+        );
+        let output = dir.join("out.mp4");
+        // The failed try leaves a file, which the second one writes over.
+        std::fs::write(&output, b"unfinished").unwrap();
+        let plan = prepare(&input, &output, Scale::Two).unwrap();
+        let job = Job::default();
+        encode(&up, &input, &output, &plan, &job, Encoder::Broken).unwrap();
+        assert_eq!(count_frames(&output), 400);
+        assert_eq!(field(&output, "v:0", "codec_name"), "h264");
+        assert_eq!(field(&output, "v:0", "width"), "256");
+        assert_eq!(job.fraction(), 1.0);
+        // A few pictures may get into the pipe of an encoder that dies at once, but
+        // under 1% of the video. It failed before any work was done: nothing is lost, nothing is said.
+        assert_eq!(job.noted(), None);
+        // Failing after some pictures loses work, which the note tells.
+        let late = Job::default();
+        encode(&up, &input, &output, &plan, &late, Encoder::BrokenLate).unwrap();
+        assert_eq!(count_frames(&output), 400);
+        assert_eq!(field(&output, "v:0", "width"), "256");
+        assert_eq!(late.fraction(), 1.0);
+        assert!(late.noted().unwrap().contains("encoder failed"));
+        // The processor's own failure is not tried again.
+        let err = encode(
+            &up,
+            &input,
+            &dir.join("no").join("out.mp4"),
+            &plan,
+            &job,
+            Encoder::Processor,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("No such file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_color_sits_where_the_file_says_not_half_a_pixel_off() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let command = encoder_command(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &info(16, 4, 8),
+            (16, 4),
+            Container::Mp4,
+            Level::Copy,
+            Encoder::Processor,
+        );
+        // Red up to column 6, blue from column 7: the edge is inside a pair of
+        // columns, and the sample at the left one of the pair must still be red.
+        let picture = "color=red:s=16x4:d=0.04,format=rgb24,drawbox=x=7:w=9:h=4:color=blue:t=fill";
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", picture, "-vf"])
+            .arg(after(&command, "-vf"))
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        // After the 16 x 4 luma samples: the first row of U, 8 samples.
+        let first_row = &made.stdout[64..72];
+        // Red has U 102 and blue 240: the mean is 171, the left siting 151.
+        assert!(first_row[3] < 160, "{first_row:?}");
+        assert!(first_row[2] < 110 && first_row[4] > 200, "{first_row:?}");
+    }
+
+    #[test]
+    fn the_cards_own_encoder_makes_a_right_video() {
+        let Some((_turn, up)) = engine(Scale::Four).filter(|_| have_ffmpeg()) else {
+            return;
+        };
+        let dir = temp_dir("nvenc");
+        for (name, bits, codec) in [("8", "yuv420p", "h264"), ("10", "yuv420p10le", "hevc")] {
+            let input = dir.join(format!("{name}.mkv"));
+            let (library, tag) = if name == "8" {
+                ("libx264", "")
+            } else {
+                ("libx265", "-x265-params log-level=error")
+            };
+            make(
+                &format!(
+                    "-f lavfi -i testsrc2=s=96x64:r=10:d=1 -c:v {library} -pix_fmt {bits} {tag}"
+                ),
+                &input,
+            );
+            let found = probe(&input).unwrap();
+            let size = (found.width as usize * 4, found.height as usize * 4);
+            // Where the card has no encoder `encode` would use the processor's.
+            let works = Command::new("ffmpeg")
+                .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+                .arg(format!("color=s={}x{}:r=10", size.0, size.1))
+                .args(["-frames:v", "1", "-vf"])
+                .arg(format!(
+                    "format={}",
+                    pixel_format(Encoder::Nvidia, bits != "yuv420p")
+                ))
+                .args(video_arguments(
+                    Encoder::Nvidia,
+                    uses_hevc(&found, size),
+                    bits != "yuv420p",
+                    &found,
+                    Container::Mp4,
+                ))
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            if !works {
+                continue; // No card with an encoder here.
+            }
+            let output = dir.join(format!("{name}-up.mp4"));
+            encode_with(&up, &input, &output, Encoder::Nvidia).unwrap();
+            assert_eq!(count_frames(&output), 10);
+            assert_eq!(field(&output, "v:0", "width"), "384");
+            assert_eq!(field(&output, "v:0", "height"), "256");
+            assert_eq!(field(&output, "v:0", "codec_name"), codec);
+            assert_eq!(field(&output, "v:0", "pix_fmt"), bits);
+            assert_eq!(field(&output, "v:0", "color_space"), "bt709");
+            assert_eq!(field(&output, "v:0", "color_range"), "tv");
+            assert_eq!(field(&output, "v:0", "chroma_location"), "left");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The mean of every channel of a frame, from ffmpeg's own decoding.
