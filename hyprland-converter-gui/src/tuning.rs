@@ -367,11 +367,28 @@ fn pick(results: &[(Way, Measured)]) -> Option<(Way, f64)> {
 /// (a driver crash). When it is `certain` that this way did it (it was
 /// being tested), it is skipped at once; else it takes two. A choice that has
 /// crashed too often is dropped, so that the next start tests again without it.
-pub fn crashed(key: &str, name: &str, certain: bool) {
-    crashed_in(&Store::standard(), key, name, certain);
+/// Says whether the way is given up on this card from now on. Where the file
+/// cannot be read or written it never is, or a job would never reach the
+/// processor.
+pub fn crashed(key: &str, name: &str, certain: bool) -> bool {
+    crashed_in(&Store::standard(), key, name, certain)
 }
 
-fn crashed_in(store: &Store, key: &str, name: &str, certain: bool) {
+/// Whether the file has a choice of our own engine, for any card and scale, made
+/// with this version of it.
+pub fn engine_in_use() -> bool {
+    engine_in_use_in(&Store::standard(), &vulkan::version())
+}
+
+fn engine_in_use_in(store: &Store, version: &str) -> bool {
+    let marked = format!("|engine {version}|");
+    store
+        .read()
+        .iter()
+        .any(|(key, value)| key.contains(&marked) && value["choice"] == "engine")
+}
+
+pub(crate) fn crashed_in(store: &Store, key: &str, name: &str, certain: bool) -> bool {
     // The same lock as for testing, so that two wheels do not overwrite each other.
     let _lock = store.lock(&|| false);
     let mut entry = store.entry(key);
@@ -385,6 +402,12 @@ fn crashed_in(store: &Store, key: &str, name: &str, certain: bool) {
         entry.choice = None;
     }
     store.save(key, &entry);
+    // What was written is what counts: with no file nothing is given up.
+    store
+        .entry(key)
+        .crashes
+        .get(name)
+        .is_some_and(|written| *written >= CRASHES_ALLOWED)
 }
 
 /// Takes back the mark of a test that was ended on purpose.
@@ -493,12 +516,30 @@ impl Entry {
 
 /// `graphics.json` in the cache folder, which holds an entry for every card
 /// and scale. Everything that goes wrong with it means that there is no cache.
-struct Store {
+pub(crate) struct Store {
     /// `None`: nothing is read or written.
     path: Option<PathBuf>,
 }
 
 impl Store {
+    /// A file of its own, for the tests of the worker.
+    #[cfg(test)]
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// Nothing is read or written.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self { path: None }
+    }
+
+    /// How often `name` crashed on `key`, as the file says.
+    #[cfg(test)]
+    pub(crate) fn crash_count(&self, key: &str, name: &str) -> u32 {
+        self.entry(key).crashes.get(name).copied().unwrap_or(0)
+    }
+
     fn standard() -> Self {
         // The tests must not touch the user's folders.
         let path = if cfg!(test) {
@@ -1796,5 +1837,57 @@ mod tests {
         // Not the same size, or nothing.
         assert!(!agrees_bytes(&want[1..], &want));
         assert!(!agrees_bytes(&[], &[]));
+    }
+
+    #[test]
+    fn a_way_is_given_up_when_the_file_says_so() {
+        let (dir, store) = temp_store("given-up");
+        assert!(!crashed_in(&store, "k", "engine", false));
+        assert!(crashed_in(&store, "k", "engine", false));
+        assert!(crashed_in(&store, "t", "engine", true));
+        // Another way of the same card is not.
+        assert!(!crashed_in(&store, "k", "matrix", false));
+        // Where nothing can be written, nothing is given up, however sure.
+        let nowhere = Store { path: None };
+        assert!(!crashed_in(&nowhere, "k", "engine", true));
+        assert!(!crashed("k", "engine", true));
+        let blocked = Store {
+            path: Some(dir.join("file").join("graphics.json")),
+        };
+        fs::write(dir.join("file"), b"not a folder").unwrap();
+        assert!(!crashed_in(&blocked, "k", "engine", true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_engine_is_in_use_when_the_file_has_a_choice_of_this_version() {
+        let (dir, store) = temp_store("in-use");
+        let key =
+            |version: &str| format!("10de:2487|card|NVIDIA|1|ncnn 2|engine {version}|2x|test 4");
+        let file =
+            |entries: Value| fs::write(dir.join("graphics.json"), entries.to_string()).unwrap();
+        // No file.
+        assert!(!engine_in_use_in(&store, "v1"));
+        file(json!({ key("v1"): {"choice": "engine", "nanoseconds": 27.0} }));
+        assert!(engine_in_use_in(&store, "v1"));
+        // Another version of the engine, or ncnn's or the processor's choices.
+        assert!(!engine_in_use_in(&store, "v2"));
+        file(json!({ key("v1"): {"choice": "matrix"} }));
+        assert!(!engine_in_use_in(&store, "v1"));
+        file(json!({ key("v1"): {"choice": "processor", "why": "slow"} }));
+        assert!(!engine_in_use_in(&store, "v1"));
+        // The engine in the name of another card only counts as a choice.
+        file(json!({ key("v1"): {"crashes": {"engine": 1}} }));
+        assert!(!engine_in_use_in(&store, "v1"));
+        // Any card and scale.
+        file(
+            json!({ key("v1"): {"choice": "matrix"}, "other|engine v1|4x": {"choice": "engine"} }),
+        );
+        assert!(engine_in_use_in(&store, "v1"));
+        // A damaged file.
+        fs::write(dir.join("graphics.json"), "{\"k\": ").unwrap();
+        assert!(!engine_in_use_in(&store, "v1"));
+        assert!(!engine_in_use());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,6 +20,7 @@
 //! parent what to blame, and it starts a new worker with a safer plan.
 
 use crate::job::{self, Job};
+use crate::tuning::Way;
 use crate::upscale::Scale;
 use anyhow::{Context, Result, bail};
 use std::ffi::{OsStr, OsString};
@@ -31,8 +32,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Workers that may be started for one file. The last one is on the processor.
-const MAX_STARTS: usize = 5;
+/// Workers that may be started for one file: two for the engine to crash in, one
+/// more for a crash in a test, two for ncnn, and the processor, which is the last.
+const MAX_STARTS: usize = 6;
 /// Tries of `--graphics` that a crash in a test may cost.
 const MAX_GRAPHICS_STARTS: usize = 6;
 
@@ -442,18 +444,38 @@ impl Program {
     }
 
     fn command(&self, args: &[&OsStr]) -> Command {
-        let user_set = std::env::var_os("VK_LOADER_LAYERS_DISABLE").is_some();
-        self.command_with(args, user_set)
+        let set = |name: &str| std::env::var_os(name).is_some();
+        let cache_set = set("__GL_SHADER_DISK_CACHE");
+        // The file is only read when it matters.
+        let engine = !cache_set && crate::tuning::engine_in_use();
+        self.command_with(args, set("VK_LOADER_LAYERS_DISABLE"), cache_set, engine)
     }
 
-    /// `user_set`: the user has said which Vulkan layers to load.
-    fn command_with(&self, args: &[&OsStr], user_set: bool) -> Command {
+    /// `layers_set`, `cache_set`: the user has said which Vulkan layers to load,
+    /// or what the driver's disk cache does. `engine`: our own engine is what
+    /// the card is used with.
+    fn command_with(
+        &self,
+        args: &[&OsStr],
+        layers_set: bool,
+        cache_set: bool,
+        engine: bool,
+    ) -> Command {
         let mut command = Command::new(&self.path);
         command.args(&self.args).args(args);
         // Overlays, recorders and Mesa's reordering of the cards have no place in
         // a worker, which chooses its card itself.
-        if !user_set {
+        if !layers_set {
             command.env("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+        }
+        // NVIDIA's driver analyses a shader that it has in its disk cache in the
+        // background, and for five runs our layers run with its counters in
+        // them, up to 29 times as slow: 4.5 s lost in the middle of a 1080p job
+        // (328 frames at 2x: 24.9 s, 20.4 s without). Our engine has a pipeline
+        // cache of its own, so its start costs the same. ncnn has no such stall and
+        // needs the driver's cache: it starts in 0.9 s with it, in 1.5 s without.
+        if engine && !cache_set {
+            command.env("__GL_SHADER_DISK_CACHE", "0");
         }
         command
     }
@@ -536,8 +558,19 @@ fn driver_name(key: Option<&str>) -> String {
 /// Makes `input` `scale` times larger in a worker, and again in a new one
 /// where the driver crashes, in the end on the processor.
 pub fn upscale(input: &Path, output: &Path, scale: Scale, job: &Job) -> Result<()> {
-    upscale_with(&Program::this(), input, output, scale, job)
+    upscale_with(
+        &Program::this(),
+        input,
+        output,
+        scale,
+        job,
+        &crate::tuning::crashed,
+    )
 }
+
+/// What records a crash of a way on a card (key, way, whether it is certain) and
+/// says whether the way is given up from now on.
+type Record<'a> = &'a dyn Fn(&str, &str, bool) -> bool;
 
 fn upscale_with(
     program: &Program,
@@ -545,6 +578,7 @@ fn upscale_with(
     output: &Path,
     scale: Scale,
     job: &Job,
+    record: Record<'_>,
 ) -> Result<()> {
     let factor = scale.factor().to_string();
     let mut notes = Notes::default();
@@ -592,16 +626,21 @@ fn upscale_with(
         }
         let blame = match &ended.state {
             State::Testing { setting, key } => {
-                crate::tuning::crashed(key, setting, true);
+                record(key, setting, true);
                 Some(key)
             }
             State::Card { setting, key } => {
                 // SIGKILL comes from outside, mostly from a system without
                 // memory: that says nothing about the setting.
-                if ended.status.signal() != Some(nix::libc::SIGKILL) {
-                    crate::tuning::crashed(key, setting, false);
-                }
+                let given_up = ended.status.signal() != Some(nix::libc::SIGKILL)
+                    && record(key, setting, false);
                 card_crashes += 1;
+                // The engine is our own and the newest code, so it is the likelier
+                // culprit: when it is given up, ncnn gets its chances on the card
+                // in this job, not the processor, which is 20 times slower.
+                if given_up && setting == Way::Engine.name() {
+                    card_crashes = 0;
+                }
                 Some(key)
             }
             State::Start => None,
@@ -662,7 +701,9 @@ fn graphics_with(program: &Program, job: &Job) -> String {
             return text;
         }
         match ended.state {
-            State::Testing { setting, key } => crate::tuning::crashed(&key, &setting, true),
+            State::Testing { setting, key } => {
+                crate::tuning::crashed(&key, &setting, true);
+            }
             _ => break,
         }
     }
@@ -708,6 +749,8 @@ pub fn try_upscale(scale: Scale, file: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tuning::Store;
+    use serde_json::json;
     use std::fs;
 
     #[test]
@@ -794,6 +837,10 @@ mod tests {
 
         /// Runs the parent side with a job, and returns what the job showed.
         fn upscale(&self, job: &Job) -> Result<()> {
+            self.upscale_recording(job, &crate::tuning::crashed)
+        }
+
+        fn upscale_recording(&self, job: &Job, record: Record<'_>) -> Result<()> {
             let output = self.dir.join("out.png");
             fs::write(&output, b"").unwrap();
             upscale_with(
@@ -802,6 +849,7 @@ mod tests {
                 &output,
                 Scale::Two,
                 job,
+                record,
             )
         }
     }
@@ -907,7 +955,7 @@ exit 0"#,
     }
 
     #[test]
-    fn at_most_five_workers_are_started_and_the_last_is_on_the_processor() {
+    fn at_most_six_workers_are_started_and_the_last_is_on_the_processor() {
         // Always tested, so that the next try is on the card again.
         let fake = Fake::new(
             "limit",
@@ -916,7 +964,10 @@ echo 'testing safe 10de:2504|x'; kill -KILL $$"#,
         );
         let err = fake.upscale(&Job::default()).unwrap_err();
         assert_eq!(err.to_string(), "The upscaler stopped unexpectedly.");
-        assert_eq!(fake.modes(), ["auto", "auto", "auto", "auto", "processor"]);
+        assert_eq!(
+            fake.modes(),
+            ["auto", "auto", "auto", "auto", "auto", "processor"]
+        );
     }
 
     #[test]
@@ -944,7 +995,16 @@ echo 'testing safe 10de:2504|x'; kill -KILL $$"#,
             &fake.dir.join("in.png"),
             &output,
             &job,
-            |input, output| upscale_with(&fake.program, input, output, Scale::Two, &job),
+            |input, output| {
+                upscale_with(
+                    &fake.program,
+                    input,
+                    output,
+                    Scale::Two,
+                    &job,
+                    &crate::tuning::crashed,
+                )
+            },
         );
         handle.join().unwrap();
         assert_eq!(result.unwrap_err().to_string(), "Cancelled");
@@ -976,7 +1036,15 @@ echo 'testing safe 10de:2504|x'; kill -KILL $$"#,
         fs::write(&input, b"x").unwrap();
         let output = fake.dir.join(OsString::from_vec(b"out-\xff.png".to_vec()));
         fs::write(&output, b"").unwrap();
-        upscale_with(&fake.program, &input, &output, Scale::Four, &Job::default()).unwrap();
+        upscale_with(
+            &fake.program,
+            &input,
+            &output,
+            Scale::Four,
+            &Job::default(),
+            &crate::tuning::crashed,
+        )
+        .unwrap();
         assert_eq!(fake.modes(), ["auto"]);
     }
 
@@ -992,6 +1060,7 @@ echo 'testing safe 10de:2504|x'; kill -KILL $$"#,
             Path::new("/x/out.png"),
             Scale::Two,
             &Job::default(),
+            &crate::tuning::crashed,
         )
         .unwrap_err();
         assert!(err.to_string().contains("Could not start"), "{err}");
@@ -1055,18 +1124,129 @@ echo 'text Graphics cards'; echo 'text  none found'"#,
         assert_eq!(result, 7);
     }
 
+    /// What a command sets in the environment of its child.
+    fn env_of(command: &Command, name: &str) -> Option<Option<OsString>> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.map(OsStr::to_owned))
+    }
+
     #[test]
     fn a_worker_loads_no_implicit_vulkan_layers_unless_the_user_says_so() {
-        let value = |command: &Command| {
-            command
-                .get_envs()
-                .find(|(name, _)| *name == "VK_LOADER_LAYERS_DISABLE")
-                .map(|(_, value)| value.map(OsStr::to_owned))
-        };
         let program = Program::this();
-        let command = program.command_with(&[], false);
-        assert_eq!(value(&command), Some(Some("~implicit~".into())));
+        let layers = |set, engine| {
+            let command = program.command_with(&[], set, false, engine);
+            env_of(&command, "VK_LOADER_LAYERS_DISABLE")
+        };
+        assert_eq!(layers(false, false), Some(Some("~implicit~".into())));
         // The user's own setting reaches it as it is, from the environment.
-        assert_eq!(value(&program.command_with(&[], true)), None);
+        assert_eq!(layers(true, false), None);
+        // Independent of the other variable.
+        assert_eq!(layers(false, true), Some(Some("~implicit~".into())));
+    }
+
+    #[test]
+    fn the_drivers_disk_cache_is_off_while_the_engine_works() {
+        let program = Program::this();
+        let cache = |layers_set, cache_set, engine| {
+            let command = program.command_with(&[], layers_set, cache_set, engine);
+            env_of(&command, "__GL_SHADER_DISK_CACHE")
+        };
+        // The engine is in use and the user has said nothing.
+        assert_eq!(cache(false, false, true), Some(Some("0".into())));
+        // The user has set it, to anything: not touched.
+        assert_eq!(cache(false, true, true), None);
+        // The engine is not in use (the first use, or ncnn's way): not touched.
+        assert_eq!(cache(false, false, false), None);
+        // Independent of the layers.
+        assert_eq!(cache(true, false, true), Some(Some("0".into())));
+        assert_eq!(cache(true, true, false), None);
+    }
+
+    /// The engine crashes twice at work: `crashes` says how often the file knows
+    /// of it already, and what the script does then.
+    fn engine_crashes(name: &str, after: &str, killed: bool) -> (Fake, Store, Result<()>, Job) {
+        // SIGTERM counts as a crash as well, and leaves no core dump.
+        let kill = if killed { "-KILL" } else { "-TERM" };
+        let fake = Fake::new(
+            name,
+            &format!(
+                r#"if [ "$2" = processor ]; then exit 0; fi
+if [ "$count" -le 2 ]; then echo 'card engine 10de:2504|NVIDIA'; kill {kill} $$; fi
+{after}"#
+            ),
+        );
+        let store = Store::at(fake.dir.join("graphics.json"));
+        let job = Job::default();
+        let result = fake.upscale_recording(&job, &|key, name, certain| {
+            crate::tuning::crashed_in(&store, key, name, certain)
+        });
+        (fake, store, result, job)
+    }
+
+    #[test]
+    fn when_the_engine_is_given_up_ncnn_gets_its_chances_in_the_same_job() {
+        // (a) Two crashes, then a way of ncnn that works.
+        let (fake, _, result, job) = engine_crashes(
+            "engine-a",
+            "echo 'card matrix 10de:2504|NVIDIA'; echo 'progress 1'; exit 0",
+            false,
+        );
+        result.unwrap();
+        assert_eq!(fake.modes(), ["auto", "auto", "auto"]);
+        assert!(!job.noted().unwrap_or_default().contains("slow"));
+        // (b) The way of ncnn crashes twice as well: then the processor.
+        let (fake, _, result, job) = engine_crashes(
+            "engine-b",
+            "echo 'card matrix 10de:2504|NVIDIA'; kill -TERM $$",
+            false,
+        );
+        result.unwrap();
+        assert_eq!(fake.modes(), ["auto", "auto", "auto", "auto", "processor"]);
+        assert!(job.noted().unwrap().contains("slow"));
+    }
+
+    #[test]
+    fn a_kill_from_outside_gives_nothing_up_and_neither_does_a_file_that_cannot_be_written() {
+        // (c) SIGKILL: the processor after two, as before.
+        let (fake, store, result, _) = engine_crashes("engine-c", "exit 0", true);
+        result.unwrap();
+        assert_eq!(fake.modes(), ["auto", "auto", "processor"]);
+        assert_eq!(store.crash_count("10de:2504|NVIDIA", "engine"), 0);
+        // (d) Nothing can be recorded: the same.
+        let fake = Fake::new(
+            "engine-d",
+            r#"if [ "$2" = processor ]; then exit 0; fi
+echo 'card engine 10de:2504|NVIDIA'; kill -TERM $$"#,
+        );
+        let nowhere = Store::none();
+        fake.upscale_recording(&Job::default(), &|key, name, certain| {
+            crate::tuning::crashed_in(&nowhere, key, name, certain)
+        })
+        .unwrap();
+        assert_eq!(fake.modes(), ["auto", "auto", "processor"]);
+    }
+
+    #[test]
+    fn a_crash_of_the_engine_in_an_earlier_job_counts_and_ncnn_comes_at_once() {
+        // (e) Once before (in the file), once now.
+        let fake = Fake::new(
+            "engine-e",
+            r#"if [ "$count" -le 1 ]; then echo 'card engine 10de:2504|NVIDIA'; kill -TERM $$; fi
+echo 'card matrix 10de:2504|NVIDIA'; exit 0"#,
+        );
+        let store = Store::at(fake.dir.join("graphics.json"));
+        fs::write(
+            fake.dir.join("graphics.json"),
+            json!({"10de:2504|NVIDIA": {"crashes": {"engine": 1}}}).to_string(),
+        )
+        .unwrap();
+        fake.upscale_recording(&Job::default(), &|key, name, certain| {
+            crate::tuning::crashed_in(&store, key, name, certain)
+        })
+        .unwrap();
+        assert_eq!(fake.modes(), ["auto", "auto"]);
+        assert_eq!(store.crash_count("10de:2504|NVIDIA", "engine"), 2);
     }
 }
