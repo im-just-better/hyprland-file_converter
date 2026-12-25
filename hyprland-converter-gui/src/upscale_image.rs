@@ -27,16 +27,38 @@ const SAMPLES_PER_FRAME: usize = 4096;
 pub fn upscale_picture(input: &Path, output: &Path, scale: Scale, job: &Job) -> Result<()> {
     // Everything that can be known without the network comes first, as loading
     // it takes a moment.
-    let lossy_webp = prepare(input, &extension_of(output), scale)?;
+    let target = extension_of(output);
+    let lossy_webp = prepare(input, &target, scale)?;
+    // Reading a big picture takes as long as loading the network, so both go at
+    // once. A GIF for a GIF is read by `upscale_gif`.
+    let (up, read) = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| read_ahead(input, &target));
+        let up = Upscaler::for_job(scale, job);
+        let read = reader
+            .join()
+            .unwrap_or_else(|_| Some(Err(read_error(input))));
+        (up, read)
+    });
     // A card that fails is no end for the picture: the upscaler goes on the
     // processor by itself.
-    upscale_with(
-        &Upscaler::for_job(scale, job)?,
-        input,
-        output,
-        lossy_webp,
-        job,
-    )
+    let up = up?;
+    upscale_with(&up, input, output, lossy_webp, read, job)?;
+    up.finish();
+    Ok(())
+}
+
+fn read_error(input: &Path) -> anyhow::Error {
+    anyhow!("Could not read image {}", input.display())
+}
+
+fn read_picture(input: &Path) -> Result<Source> {
+    read_image(input).with_context(|| read_error(input).to_string())
+}
+
+/// The picture, unless a GIF is made of a GIF.
+fn read_ahead(input: &Path, target: &str) -> Option<Result<Source>> {
+    let gif_for_gif = target == "gif" && is_gif(input).unwrap_or(false);
+    (!gif_for_gif).then(|| read_picture(input))
 }
 
 /// Refuses what cannot be upscaled. True for a lossy WebP.
@@ -54,6 +76,7 @@ fn upscale_with(
     input: &Path,
     output: &Path,
     lossy_webp: bool,
+    read: Option<Result<Source>>,
     job: &Job,
 ) -> Result<()> {
     let target = extension_of(output);
@@ -80,8 +103,7 @@ fn upscale_with(
     let (image, profile) = match single {
         Some(frame) => (DynamicImage::ImageRgba8(frame), None),
         None => {
-            let Source { image, profile, .. } = read_image(input)
-                .with_context(|| format!("Could not read image {}", input.display()))?;
+            let Source { image, profile, .. } = read.unwrap_or_else(|| read_picture(input))?;
             (image, profile)
         }
     };
@@ -156,9 +178,10 @@ pub fn picture_size(input: &Path) -> Option<(u32, u32)> {
     })
 }
 
-/// Looks into the file before the work starts: animated PNG and WebP files are
-/// refused, as only their first frame would be left. True for a WebP that is
-/// lossy, which should stay lossy.
+/// Looks into the file before the work starts: animated PNG and WebP files and
+/// TIFF files with several pages are refused, as only the first frame or page
+/// would be left. True for a picture that is lossy already, so that a WebP made
+/// of it is lossy too.
 fn inspect(input: &Path) -> Result<bool> {
     let mut file = BufReader::new(File::open(input)?);
     let mut head = [0; 12];
@@ -173,8 +196,71 @@ fn inspect(input: &Path) -> Result<bool> {
         }
     } else if head.starts_with(b"RIFF") && &head[8..] == b"WEBP" {
         return webp_is_lossy(&mut file);
+    } else if head.starts_with(b"\xff\xd8\xff") {
+        return Ok(true);
+    } else if (head.starts_with(b"II*\0") || head.starts_with(b"MM\0*"))
+        && tiff_has_pages(&mut file, head[0] == b'M')
+    {
+        bail!("TIFF files with several pages cannot be upscaled.");
     }
     Ok(false)
+}
+
+/// The most directories of a TIFF that are looked at: a damaged file can point
+/// back to itself.
+const MAX_TIFF_DIRECTORIES: usize = 64;
+
+/// Whether a TIFF has a second page. Thumbnails and masks do not count. What
+/// cannot be read is left to the decoder.
+fn tiff_has_pages(file: &mut (impl Read + Seek), big_endian: bool) -> bool {
+    let number = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        if !big_endian {
+            bytes.reverse();
+        }
+        bytes
+            .iter()
+            .fold(0_u64, |all, byte| all << 8 | u64::from(*byte))
+    };
+    let (mut next, mut seen, mut pages) = (4, Vec::new(), 0);
+    for _ in 0..MAX_TIFF_DIRECTORIES {
+        // The offset of the first directory, then the end of every directory.
+        let Some(offset) = read_at(file, next, 4).map(|bytes| number(&bytes)) else {
+            return false;
+        };
+        if offset == 0 || seen.contains(&offset) {
+            return false;
+        }
+        seen.push(offset);
+        let Some(count) = read_at(file, offset, 2).map(|bytes| number(&bytes)) else {
+            return false;
+        };
+        let Some(entries) = read_at(file, offset + 2, count as usize * 12) else {
+            return false;
+        };
+        let page = entries.as_chunks::<12>().0.iter().all(|entry| {
+            let value = match number(&entry[2..4]) {
+                3 => number(&entry[8..10]),
+                _ => number(&entry[8..12]),
+            };
+            // Reduced resolution or mask, or the old tag for a thumbnail.
+            !matches!((number(&entry[..2]), value), (254, value) if value & 5 != 0)
+                && !matches!((number(&entry[..2]), value), (255, 2))
+        });
+        pages += u32::from(page);
+        if pages == 2 {
+            return true;
+        }
+        next = offset + 2 + count * 12;
+    }
+    false
+}
+
+fn read_at(file: &mut (impl Read + Seek), at: u64, length: usize) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(at)).ok()?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Whether there is an animation control chunk before the picture.
@@ -327,45 +413,66 @@ fn merge<T: Sample>(color: &[T], alpha: Option<&[T]>, colors: usize) -> Vec<T> {
 /// next to them, a ring after the other. Their own color is hidden, often black,
 /// and would be mixed into the edges of the shape.
 fn bleed<T: Sample>(pixels: &mut [T], (width, height): (usize, usize), step: usize, colors: usize) {
-    let mut known: Vec<bool> = pixels
-        .chunks_exact(step)
-        .map(|pixel| pixel[colors] != T::default())
+    // 0 is hidden, 1 is known, 2 is hidden and already in the next ring.
+    let mut known: Vec<u8> = pixels
+        .par_chunks_exact(step)
+        .map(|pixel| u8::from(pixel[colors] != T::default()))
         .collect();
-    if known.iter().all(|known| *known) || !known.iter().any(|known| *known) {
+    if known.iter().all(|known| *known == 1) || !known.contains(&1) {
         return;
     }
-    for _ in 0..PAD {
-        let fills: Vec<(usize, [f32; 3])> = (0..height)
-            .into_par_iter()
-            .flat_map_iter(|y| {
-                let (pixels, known) = (&*pixels, &known);
-                (0..width).filter_map(move |x| {
-                    if known[y * width + x] {
-                        return None;
-                    }
-                    let mut sum = [0.0; 3];
-                    let mut count = 0.0;
-                    for neighbour in neighbours(x, y, width, height) {
-                        if known[neighbour] {
-                            count += 1.0;
-                            for (sum, value) in sum.iter_mut().zip(&pixels[neighbour * step..]) {
-                                *sum += value.to_unit();
-                            }
-                        }
-                    }
-                    (count > 0.0).then(|| (y * width + x, sum.map(|sum| sum / count)))
-                })
+    // Only the pixels at the edge of the known ones are looked at, not all.
+    let mut front: Vec<usize> = (0..height)
+        .into_par_iter()
+        .flat_map_iter(|y| {
+            let known = &known;
+            (0..width).filter_map(move |x| {
+                let touches = || neighbours(x, y, width, height).any(|next| known[next] == 1);
+                (known[y * width + x] == 0 && touches()).then_some(y * width + x)
             })
-            .collect();
-        if fills.is_empty() {
+        })
+        .collect();
+    for _ in 0..PAD {
+        if front.is_empty() {
             break;
         }
-        for (index, color) in fills {
+        // Every color comes from the rings before, so the order does not matter.
+        let fills: Vec<[f32; 3]> = front
+            .par_iter()
+            .with_min_len(1024)
+            .map(|&index| {
+                let mut sum = [0.0; 3];
+                let mut count = 0.0;
+                for neighbour in neighbours(index % width, index / width, width, height) {
+                    if known[neighbour] == 1 {
+                        count += 1.0;
+                        for (sum, value) in sum.iter_mut().zip(&pixels[neighbour * step..]) {
+                            *sum += value.to_unit();
+                        }
+                    }
+                }
+                sum.map(|sum| sum / count)
+            })
+            .collect();
+        for (&index, color) in front.iter().zip(fills) {
             for (value, color) in pixels[index * step..][..colors].iter_mut().zip(color) {
                 *value = T::from_unit(color);
             }
-            known[index] = true;
+            known[index] = 1;
         }
+        let mut next = Vec::new();
+        for &index in &front {
+            for neighbour in neighbours(index % width, index / width, width, height) {
+                if known[neighbour] == 0 {
+                    known[neighbour] = 2;
+                    next.push(neighbour);
+                }
+            }
+        }
+        for &index in &next {
+            known[index] = 0;
+        }
+        front = next;
     }
 }
 
@@ -620,8 +727,10 @@ mod tests {
 
     /// Like `upscale_picture`, with an upscaler that several pictures share.
     fn upscale(up: &Upscaler, input: &Path, output: &Path) -> Result<()> {
-        let lossy = prepare(input, &extension_of(output), up.scale())?;
-        upscale_with(up, input, output, lossy, &Job::default())
+        let target = extension_of(output);
+        let lossy = prepare(input, &target, up.scale())?;
+        let read = read_ahead(input, &target);
+        upscale_with(up, input, output, lossy, read, &Job::default())
     }
 
     /// A smooth picture with some noise, which leaves the network something to do.
@@ -1114,11 +1223,11 @@ mod tests {
         let (input, output) = (dir.join("in.png"), dir.join("out.png"));
         noisy(40, 30, 8).save(&input).unwrap();
         let steady = dir.join("steady.png");
-        upscale_with(&up, &input, &steady, false, &Job::default()).unwrap();
+        upscale_with(&up, &input, &steady, false, None, &Job::default()).unwrap();
 
         // Lost once: the network is loaded again and the picture is the same.
         up.broken.store(1, std::sync::atomic::Ordering::SeqCst);
-        upscale_with(&up, &input, &output, false, &Job::default()).unwrap();
+        upscale_with(&up, &input, &output, false, None, &Job::default()).unwrap();
         assert_eq!(up.reloads(), 1);
         assert!(up.on_gpu());
         let (steady, found) = (image::open(&steady).unwrap(), image::open(&output).unwrap());
@@ -1128,7 +1237,7 @@ mod tests {
         up.broken.store(2, std::sync::atomic::Ordering::SeqCst);
         let job = Job::default();
         let start = std::time::Instant::now();
-        upscale_with(&up, &input, &output, false, &job).unwrap();
+        upscale_with(&up, &input, &output, false, None, &job).unwrap();
         assert!(start.elapsed().as_secs() < 20);
         assert_eq!(image::open(&output).unwrap().dimensions(), (80, 60));
         assert!(!up.on_gpu());
@@ -1139,7 +1248,7 @@ mod tests {
         // A cancelled job is not tried again.
         let job = Job::default();
         job.cancel();
-        let err = upscale_with(&up, &input, &output, false, &job).unwrap_err();
+        let err = upscale_with(&up, &input, &output, false, None, &job).unwrap_err();
         assert_eq!(err.to_string(), "Cancelled");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1170,6 +1279,241 @@ mod tests {
         std::fs::write(&turned, bytes).unwrap();
         assert_eq!(picture_size(&turned), Some((20, 30)));
         assert_eq!(picture_size(&dir.join("missing.jpg")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first version of `bleed`: every ring looks at every pixel.
+    fn bleed_by_looking_at_all<T: Sample>(
+        pixels: &mut [T],
+        (width, height): (usize, usize),
+        step: usize,
+        colors: usize,
+    ) {
+        let mut known: Vec<bool> = pixels
+            .chunks_exact(step)
+            .map(|pixel| pixel[colors] != T::default())
+            .collect();
+        if known.iter().all(|known| *known) || !known.iter().any(|known| *known) {
+            return;
+        }
+        for _ in 0..PAD {
+            let mut fills = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    if known[y * width + x] {
+                        continue;
+                    }
+                    let mut sum = [0.0; 3];
+                    let mut count = 0.0;
+                    for neighbour in neighbours(x, y, width, height) {
+                        if known[neighbour] {
+                            count += 1.0;
+                            for (sum, value) in sum.iter_mut().zip(&pixels[neighbour * step..]) {
+                                *sum += value.to_unit();
+                            }
+                        }
+                    }
+                    if count > 0.0 {
+                        fills.push((y * width + x, sum.map(|sum| sum / count)));
+                    }
+                }
+            }
+            if fills.is_empty() {
+                break;
+            }
+            for (index, color) in fills {
+                for (value, color) in pixels[index * step..][..colors].iter_mut().zip(color) {
+                    *value = T::from_unit(color);
+                }
+                known[index] = true;
+            }
+        }
+    }
+
+    #[test]
+    fn bleeding_from_the_edge_gives_the_same_pixels_as_looking_at_everything() {
+        let mut state = 99_u32;
+        let mut random = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        // How many pixels in a thousand are visible.
+        for (width, height, visible) in [
+            (1, 1, 1000),
+            (1, 1, 0),
+            (1, 40, 30),
+            (1, 40, 0),
+            (37, 23, 20),
+            (37, 23, 2),
+            (37, 23, 500),
+            (37, 23, 1000),
+            (37, 23, 0),
+        ] {
+            for (step, colors) in [(4, 3), (2, 1)] {
+                let mut pixels: Vec<u16> = (0..width * height * step)
+                    .map(|index| {
+                        let value = random() as u16;
+                        if index % step == colors && random() % 1000 >= visible {
+                            0
+                        } else if index % step == colors {
+                            value | 1
+                        } else {
+                            value
+                        }
+                    })
+                    .collect();
+                let mut small: Vec<u8> = pixels.iter().map(|value| (*value >> 8) as u8).collect();
+                for index in (colors..small.len()).step_by(step) {
+                    small[index] = u8::from(pixels[index] != 0);
+                }
+                let size = (width, height);
+                let (mut once, mut twice) = (pixels.clone(), pixels.clone());
+                bleed(&mut once, size, step, colors);
+                bleed_by_looking_at_all(&mut twice, size, step, colors);
+                assert_eq!(once, twice, "{width}x{height} {visible} u16");
+                bleed(&mut pixels, size, step, colors);
+                let (mut once, mut twice) = (small.clone(), small);
+                bleed(&mut once, size, step, colors);
+                bleed_by_looking_at_all(&mut twice, size, step, colors);
+                assert_eq!(once, twice, "{width}x{height} {visible} u8");
+            }
+        }
+    }
+
+    /// A TIFF of directories one after the other. An entry is a tag, a type
+    /// and a value. The last directory leads to the directory with the index
+    /// `last_next`, or ends the chain.
+    fn tiff(big: bool, pages: &[&[(u16, u16, u32)]], last_next: Option<usize>) -> Vec<u8> {
+        let short = |value: u16| {
+            if big {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            }
+        };
+        let long = |value: u32| {
+            if big {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            }
+        };
+        let size = |entries: &[(u16, u16, u32)]| 2 + entries.len() * 12 + 4;
+        let at = |index: usize| 8 + pages[..index].iter().map(|page| size(page)).sum::<usize>();
+        let mut bytes = if big {
+            b"MM\0*".to_vec()
+        } else {
+            b"II*\0".to_vec()
+        };
+        bytes.extend_from_slice(&long(8));
+        for (index, entries) in pages.iter().enumerate() {
+            bytes.extend_from_slice(&short(entries.len() as u16));
+            for &(tag, kind, value) in *entries {
+                bytes.extend_from_slice(&short(tag));
+                bytes.extend_from_slice(&short(kind));
+                bytes.extend_from_slice(&long(1));
+                if kind == 3 {
+                    bytes.extend_from_slice(&short(value as u16));
+                    bytes.extend_from_slice(&[0, 0]);
+                } else {
+                    bytes.extend_from_slice(&long(value));
+                }
+            }
+            let next = match (index + 1 < pages.len(), last_next) {
+                (true, _) => at(index + 1),
+                (false, Some(target)) => at(target),
+                (false, None) => 0,
+            };
+            bytes.extend_from_slice(&long(next as u32));
+        }
+        bytes
+    }
+
+    #[test]
+    fn tiff_files_with_several_pages_are_refused_and_thumbnails_are_not_pages() {
+        let dir = temp_dir("tiff");
+        let path = dir.join("a.tiff");
+        let page: &[(u16, u16, u32)] = &[(256, 3, 8), (257, 3, 8)];
+        let marked = |tag, value| [(tag, 4, value), (256, 3, 8)];
+        let refused = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            inspect(&path).map_err(|err| err.to_string())
+        };
+        let message = "TIFF files with several pages cannot be upscaled.".to_string();
+        for big in [false, true] {
+            assert_eq!(refused(&tiff(big, &[page], None)), Ok(false));
+            assert_eq!(
+                refused(&tiff(big, &[page, page], None)),
+                Err(message.clone())
+            );
+            // A thumbnail (reduced resolution), a mask and the old kind.
+            for (tag, value) in [(254, 1), (254, 4), (254, 5), (255, 2)] {
+                let thumbnail = marked(tag, value);
+                assert_eq!(refused(&tiff(big, &[page, &thumbnail], None)), Ok(false));
+                assert_eq!(refused(&tiff(big, &[&thumbnail, page], None)), Ok(false));
+            }
+            // A page that is only marked as a page of a set is still a page.
+            let page_of_set = marked(254, 2);
+            assert_eq!(
+                refused(&tiff(big, &[page, &page_of_set], None)),
+                Err(message.clone())
+            );
+            // Chains that lead back: one page that names itself is one page.
+            assert_eq!(refused(&tiff(big, &[page], Some(0))), Ok(false));
+            assert_eq!(
+                refused(&tiff(big, &[page, page], Some(1))),
+                Err(message.clone())
+            );
+            let thumbnail = marked(254, 1);
+            assert_eq!(refused(&tiff(big, &[page, &thumbnail], Some(0))), Ok(false));
+            // Cut in the middle of a directory, or of the first one.
+            let two = tiff(big, &[page, page], None);
+            let second = 8 + 2 + 2 * 12 + 4;
+            assert_eq!(refused(&two[..second + 10]), Ok(false));
+            assert_eq!(refused(&two[..second + 2]), Ok(false));
+            assert_eq!(refused(&two[..20]), Ok(false));
+            assert_eq!(refused(&two[..6]), Ok(false));
+        }
+        // The long chain of thumbnails ends at 64 directories.
+        let thumbnail = marked(254, 1);
+        let many: Vec<&[(u16, u16, u32)]> = std::iter::repeat_n(&thumbnail[..], 70).collect();
+        assert_eq!(refused(&tiff(false, &many, Some(0))), Ok(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_jpeg_with_another_name_stays_lossy() {
+        let dir = temp_dir("jpeg-lossy");
+        let path = dir.join("photo.webp");
+        noisy(16, 16, 8)
+            .save_with_format(&path, image::ImageFormat::Jpeg)
+            .unwrap();
+        assert!(inspect(&path).unwrap());
+        assert!(prepare(&path, "webp", Scale::Two).unwrap());
+        noisy(16, 16, 8)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        assert!(!inspect(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_picture_is_read_ahead_unless_a_gif_is_made_of_a_gif() {
+        let dir = temp_dir("read-ahead");
+        let (png, gif) = (dir.join("a.png"), dir.join("a.gif"));
+        noisy(10, 6, 8).save(&png).unwrap();
+        write_gif(&gif, &[([1, 2, 3], 5)], false, ::gif::Repeat::Infinite);
+        let read = read_ahead(&png, "webp").unwrap().unwrap();
+        assert_eq!((read.image.width(), read.image.height()), (10, 6));
+        assert!(read_ahead(&gif, "gif").is_none());
+        assert!(read_ahead(&gif, "png").is_some());
+        let missing = read_ahead(&dir.join("none.png"), "png").unwrap();
+        let message = missing.err().unwrap().to_string();
+        assert!(message.starts_with("Could not read image "), "{message}");
+        assert_eq!(
+            read_error(&png).to_string(),
+            format!("Could not read image {}", png.display())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -931,7 +931,9 @@ fn write_pictures<T: PipeSample>(
 pub fn upscale_video(input: &Path, output: &Path, scale: Scale, job: &Job) -> Result<()> {
     let plan = prepare(input, output, scale)?;
     let up = Upscaler::for_job(scale, job)?;
-    run(&up, input, output, &plan, job)
+    run(&up, input, output, &plan, job)?;
+    up.finish();
+    Ok(())
 }
 
 /// Everything that is known before the network is loaded, so that what cannot

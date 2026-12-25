@@ -97,8 +97,9 @@ original is never touched.
 - **Pictures** keep their format (PNG, JPG, WebP, BMP, GIF, TIFF), color
   profile, transparency, gray and 16 bits per color. JPEG and lossy WebP
   files are written at quality 92. An animated GIF is made larger frame by
-  frame, with its timing and loops. Animated PNG and WebP are refused, because
-  only their first frame would be left.
+  frame, with its timing and loops. Animated PNG and WebP, and TIFF files with
+  several pages, are refused, because only the first frame or page would be
+  left.
 - **Videos** become MP4 (MKV and WebM become MKV), with the sound, the subtitles
   and the chapters of the original. They are encoded again (H.264, or HEVC
   above 4096 pixels and for 10-bit video, which stays 10-bit with its HDR

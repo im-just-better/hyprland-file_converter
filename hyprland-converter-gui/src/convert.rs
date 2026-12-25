@@ -11,6 +11,7 @@ use image::{
     RgbImage, Rgba,
 };
 use jpeg_encoder::SamplingFactor;
+use rayon::prelude::*;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufWriter, Cursor, ErrorKind, Read};
@@ -328,8 +329,9 @@ pub(crate) fn write_image(
     let alpha = image.color().has_alpha();
     let image = match format {
         ImageFormat::Jpeg => {
-            let profile = fitting_profile(profile, true);
             let image = flatten_on_white(image);
+            // A gray picture stays gray, and keeps only a gray profile.
+            let profile = fitting_profile(profile, image.color().has_color());
             return write_jpeg(&image, profile.as_deref(), encoding.jpeg_quality, output);
         }
         ImageFormat::Gif => return gif::write_still(&image.into_rgba8(), create(output)?),
@@ -409,36 +411,55 @@ fn write_lossy_webp(
     let mut config = webp::WebPConfig::new().map_err(|()| anyhow!("Could not start libwebp"))?;
     config.quality = quality;
     config.thread_level = 1;
-    // Method 1 is three times as fast as 4 for the same quality, and the file
-    // is about 10% larger.
-    config.method = 1;
-    let encoded = encoder
-        .encode_advanced(&config)
-        .map_err(|err| anyhow!("Could not encode the WebP: {err:?}"))?;
+    let encoded = encode_webp_with_fallback(|method| {
+        let config = webp::WebPConfig { method, ..config };
+        encoder.encode_advanced(&config)
+    })
+    .map_err(|err| anyhow!("Could not encode the WebP: {err:?}"))?;
     let bytes = profile
         .and_then(|profile| embed_webp_profile(&encoded, profile, (width, height)))
         .unwrap_or_else(|| encoded.to_vec());
     std::fs::write(output, bytes).with_context(|| format!("Could not write {}", output.display()))
 }
 
+/// Method 1 is three times as fast as 4 for the same quality, and the file is
+/// about 10% larger. On some pictures over about 20 megapixels it overflows the
+/// first partition; method 2 packs those numbers tighter. Other errors stay.
+fn encode_webp_with_fallback<T>(
+    encode: impl Fn(i32) -> Result<T, webp::WebPEncodingError>,
+) -> Result<T, webp::WebPEncodingError> {
+    match encode(1) {
+        Err(webp::WebPEncodingError::VP8_ENC_ERROR_PARTITION0_OVERFLOW) => encode(2),
+        other => other,
+    }
+}
+
 /// The most that a WebP can be wide or high.
 pub(crate) const MAX_WEBP_SIDE: u32 = 16383;
 
-/// libwebp's simple files cannot carry a profile. Wraps the picture in the
-/// extended format, which has a chunk for it. `None` when the file is not the
-/// plain kind.
+/// libwebp's files cannot carry a profile. Wraps the picture in the extended
+/// format, which has a chunk for it, or adds the chunk to a file that is
+/// extended already (a picture with alpha). `None` when the file is neither.
 fn embed_webp_profile(webp: &[u8], profile: &[u8], (width, height): (u32, u32)) -> Option<Vec<u8>> {
-    let picture = webp
-        .get(12..)
-        .filter(|picture| picture.starts_with(b"VP8 "))?;
     let length = u32::try_from(profile.len()).ok()?;
     let mut file = Vec::with_capacity(webp.len() + profile.len() + 40);
-    file.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8X");
-    file.extend_from_slice(&10_u32.to_le_bytes());
-    // Only the flag for the profile, then the size minus one as 24 bits.
-    file.extend_from_slice(&[0x20, 0, 0, 0]);
-    file.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
-    file.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+    file.extend_from_slice(b"RIFF\0\0\0\0WEBP");
+    let picture = if webp.get(12..16)? == b"VP8X" {
+        // Keep the flags (alpha) and add the one for the profile.
+        let header = webp.get(12..30)?;
+        file.extend_from_slice(header);
+        file[20] |= 0x20;
+        webp.get(30..)?
+    } else {
+        file.extend_from_slice(b"VP8X");
+        file.extend_from_slice(&10_u32.to_le_bytes());
+        // Only the flag for the profile, then the size minus one as 24 bits.
+        file.extend_from_slice(&[0x20, 0, 0, 0]);
+        file.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+        file.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+        webp.get(12..)
+            .filter(|picture| picture.starts_with(b"VP8 "))?
+    };
     file.extend_from_slice(b"ICCP");
     file.extend_from_slice(&length.to_le_bytes());
     file.extend_from_slice(profile);
@@ -490,37 +511,165 @@ pub(crate) fn read_image(input: &Path) -> Result<Source> {
 }
 
 /// JPEG has no transparency. Dropping it would reveal the hidden color of
-/// transparent pixels, which is usually black.
-fn flatten_on_white(image: DynamicImage) -> RgbImage {
-    if !image.color().has_alpha() {
-        return image.into_rgb8();
+/// transparent pixels, which is usually black. A picture without color comes
+/// out as `Luma8`, the rest as `Rgb8`.
+fn flatten_on_white(image: DynamicImage) -> DynamicImage {
+    let color = image.color().has_color();
+    let over_white = |channel: u8, alpha: u8| {
+        let (channel, alpha) = (u16::from(channel), u16::from(alpha));
+        ((channel * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+    };
+    match (color, image.color().has_alpha()) {
+        (true, false) => DynamicImage::ImageRgb8(image.into_rgb8()),
+        (false, false) => DynamicImage::ImageLuma8(image.into_luma8()),
+        (true, true) => {
+            let image = image.into_rgba8();
+            DynamicImage::ImageRgb8(RgbImage::from_par_fn(
+                image.width(),
+                image.height(),
+                |x, y| {
+                    let Rgba([r, g, b, alpha]) = *image.get_pixel(x, y);
+                    Rgb([r, g, b].map(|channel| over_white(channel, alpha)))
+                },
+            ))
+        }
+        (false, true) => {
+            let image = image.into_luma_alpha8();
+            DynamicImage::ImageLuma8(image::GrayImage::from_par_fn(
+                image.width(),
+                image.height(),
+                |x, y| {
+                    let [gray, alpha] = image.get_pixel(x, y).0;
+                    image::Luma([over_white(gray, alpha)])
+                },
+            ))
+        }
     }
-    let image = image.into_rgba8();
-    RgbImage::from_par_fn(image.width(), image.height(), |x, y| {
-        let Rgba([r, g, b, alpha]) = *image.get_pixel(x, y);
-        let blend = |channel: u8| {
-            let (channel, alpha) = (u16::from(channel), u16::from(alpha));
-            ((channel * alpha + 255 * (255 - alpha) + 127) / 255) as u8
-        };
-        Rgb([r, g, b].map(blend))
-    })
 }
 
-fn write_jpeg(image: &RgbImage, profile: Option<&[u8]>, quality: u8, output: &Path) -> Result<()> {
+fn write_jpeg(
+    image: &DynamicImage,
+    profile: Option<&[u8]>,
+    quality: u8,
+    output: &Path,
+) -> Result<()> {
     let side = |value| u16::try_from(value).context("The picture is too large for a JPEG.");
     let (width, height) = (side(image.width())?, side(image.height())?);
-    let mut bytes = Vec::new();
-    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, quality);
-    // Keep the full color resolution.
-    encoder.set_sampling_factor(SamplingFactor::F_1_1);
-    if let Some(profile) = profile {
-        let _ = encoder.add_icc_profile(profile);
+    let kind = match image {
+        DynamicImage::ImageLuma8(_) => jpeg_encoder::ColorType::Luma,
+        DynamicImage::ImageRgb8(_) => jpeg_encoder::ColorType::Rgb,
+        _ => bail!("Could not write the JPEG: unexpected pixels."),
+    };
+    // About three strips per thread, so that a slow one does not hold the rest.
+    let block_rows = usize::from(height).div_ceil(8);
+    let threads = rayon::current_num_threads();
+    let strip = block_rows
+        .div_ceil(threads * 3)
+        .max(MIN_STRIP_BLOCK_ROWS)
+        // The restart interval has 16 bits.
+        .min(MAX_RESTART_INTERVAL / usize::from(width).div_ceil(8).max(1));
+    encode_jpeg(
+        image.as_bytes(),
+        (width, height),
+        kind,
+        profile,
+        quality,
+        strip,
+    )
+    .and_then(|bytes| Ok(std::fs::write(output, bytes)?))
+    .with_context(|| format!("Could not write {}", output.display()))
+}
+
+/// No strip is thinner than 256 pixels, or the markers cost more than they save.
+const MIN_STRIP_BLOCK_ROWS: usize = 32;
+const MAX_RESTART_INTERVAL: usize = 65535;
+
+/// Encodes a JPEG in strips of `strip` rows of 8x8 blocks at once, and joins
+/// them with restart markers: seven times as fast on a big picture, the same
+/// pixels and size, and every decoder knows restart markers. Each strip has its
+/// own coder state, so it can start from a marker. A picture that fits in one
+/// strip is encoded as it is.
+fn encode_jpeg(
+    pixels: &[u8],
+    (width, height): (u16, u16),
+    kind: jpeg_encoder::ColorType,
+    profile: Option<&[u8]>,
+    quality: u8,
+    strip: usize,
+) -> Result<Vec<u8>> {
+    let channels = if matches!(kind, jpeg_encoder::ColorType::Luma) {
+        1
+    } else {
+        3
+    };
+    let row_bytes = usize::from(width) * channels;
+    let strip_rows = strip.max(1) * 8;
+    let encode = |chunk: &[u8], first: bool, interval: u16| -> Result<Vec<u8>> {
+        let rows = u16::try_from(chunk.len() / row_bytes.max(1))?;
+        let mut bytes = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, quality);
+        // Keep the full color resolution.
+        encoder.set_sampling_factor(SamplingFactor::F_1_1);
+        encoder.set_restart_interval(interval);
+        if let Some(profile) = profile.filter(|_| first) {
+            let _ = encoder.add_icc_profile(profile);
+        }
+        encoder.encode(chunk, width, rows, kind)?;
+        Ok(bytes)
+    };
+    if usize::from(height) <= strip_rows || row_bytes == 0 {
+        return encode(pixels, true, 0);
     }
-    encoder
-        .encode(image, width, height, jpeg_encoder::ColorType::Rgb)
-        .map_err(anyhow::Error::from)
-        .and_then(|()| Ok(std::fs::write(output, &bytes)?))
-        .with_context(|| format!("Could not write {}", output.display()))
+    // A strip has exactly this many blocks, so the encoder writes no marker
+    // inside it or at its end, only the DRI segment into the header.
+    let interval = u16::try_from(strip.max(1) * usize::from(width).div_ceil(8))?;
+    let parts = pixels
+        .par_chunks(strip_rows * row_bytes)
+        .enumerate()
+        .map(|(index, chunk)| encode(chunk, index == 0, interval))
+        .collect::<Result<Vec<_>>>()?;
+    join_strips(&parts, height)
+}
+
+/// The header of the first strip with the height of the whole picture, then the
+/// data of every strip with a restart marker between two.
+fn join_strips(parts: &[Vec<u8>], height: u16) -> Result<Vec<u8>> {
+    let broken = || anyhow!("Could not join the JPEG strips.");
+    // Where the height is in the frame header, and where the scan data starts.
+    let locate = |part: &[u8]| -> Option<(Option<usize>, usize)> {
+        let (mut at, mut frame) = (2, None);
+        loop {
+            let marker = *part.get(at + 1)?;
+            let length = usize::from(u16::from_be_bytes([*part.get(at + 2)?, *part.get(at + 3)?]));
+            if matches!(marker, 0xC0 | 0xC1) {
+                frame = Some(at + 5);
+            }
+            at += 2 + length;
+            if marker == 0xDA {
+                return Some((frame, at));
+            }
+        }
+    };
+    let first = parts.first().ok_or_else(broken)?;
+    let (frame, start) = locate(first).ok_or_else(broken)?;
+    let frame = frame.ok_or_else(broken)?;
+    let mut out = first.get(..start).ok_or_else(broken)?.to_vec();
+    out.get_mut(frame..frame + 2)
+        .ok_or_else(broken)?
+        .copy_from_slice(&height.to_be_bytes());
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            out.extend_from_slice(&[0xFF, 0xD0 + ((index - 1) % 8) as u8]);
+        }
+        let (_, start) = locate(part).ok_or_else(broken)?;
+        // Up to the end marker.
+        let data = part
+            .get(start..part.len().saturating_sub(2))
+            .ok_or_else(broken)?;
+        out.extend_from_slice(data);
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    Ok(out)
 }
 
 fn convert_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
@@ -1815,5 +1964,154 @@ mod tests {
         );
         assert_eq!(limit("a.mp4", (2048, 100), Scale::Four), Ok(()));
         assert_eq!(limit("a.txt", (1, 1), Scale::Four), Ok(()));
+    }
+
+    fn encoding(lossy_webp: bool) -> Encoding {
+        Encoding {
+            jpeg_quality: 90,
+            webp_quality: 80.0,
+            lossy_webp,
+        }
+    }
+
+    #[test]
+    fn gray_pictures_become_gray_jpegs_with_a_gray_profile() {
+        let dir = temp_dir("gray-jpeg");
+        let mut gray = fake_profile();
+        gray[16..20].copy_from_slice(b"GRAY");
+        let output = dir.join("gray.jpg");
+        let picture = image::GrayImage::from_fn(20, 12, |x, y| image::Luma([(x * 9 + y) as u8]));
+        let write = |image: DynamicImage, profile: &[u8]| {
+            write_image(
+                image,
+                Some(profile.to_vec()),
+                ImageFormat::Jpeg,
+                encoding(false),
+                &output,
+            )
+            .unwrap();
+        };
+        write(DynamicImage::ImageLuma8(picture.clone()), &gray);
+        assert_eq!(image::open(&output).unwrap().color(), ColorType::L8);
+        assert_eq!(profile_of(&output), Some(gray.clone()));
+        // Transparent gray is flattened on white, and stays gray.
+        let transparent = image::GrayAlphaImage::from_pixel(8, 8, image::LumaA([10, 0]));
+        write(DynamicImage::ImageLumaA8(transparent), &gray);
+        let flat = image::open(&output).unwrap();
+        assert_eq!(flat.color(), ColorType::L8);
+        assert!(flat.to_luma8().pixels().all(|pixel| pixel.0[0] > 250));
+        // A color picture does not get a gray profile.
+        write(DynamicImage::ImageRgb8(noise(8, 8)), &gray);
+        assert_eq!(image::open(&output).unwrap().color(), ColorType::Rgb8);
+        assert_eq!(profile_of(&output), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_joined_with_restart_markers_decode_like_one_piece() {
+        let profile = fake_profile();
+        let decode = |bytes: &[u8]| image::load_from_memory(bytes).unwrap();
+        let count =
+            |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).filter(|w| *w == part).count();
+        let rgb = DynamicImage::ImageRgb8(noise(203, 181));
+        let gray = DynamicImage::ImageLuma8(rgb.to_luma8());
+        for (picture, kind) in [
+            (rgb, jpeg_encoder::ColorType::Rgb),
+            (gray, jpeg_encoder::ColorType::Luma),
+        ] {
+            let encode = |strip| {
+                encode_jpeg(
+                    picture.as_bytes(),
+                    (203, 181),
+                    kind,
+                    Some(&profile),
+                    85,
+                    strip,
+                )
+                .unwrap()
+            };
+            let whole = encode(100);
+            // No restart interval: encoded as it is.
+            assert!(!whole.windows(2).any(|pair| pair == [0xFF, 0xDD]));
+            for strip in [1, 2] {
+                let joined = encode(strip);
+                let (one, other) = (decode(&whole), decode(&joined));
+                assert_eq!((other.width(), other.height()), (203, 181));
+                assert_eq!(one.as_bytes(), other.as_bytes(), "strip {strip}");
+                assert_eq!(count(&joined, b"ICC_PROFILE"), 1);
+                assert_eq!(count(&joined, &profile), 1);
+                // One marker between two strips, 23 or 12 strips in all.
+                let markers = (0..8_u8)
+                    .map(|n| count(&joined, &[0xFF, 0xD0 + n]))
+                    .sum::<usize>();
+                assert_eq!(markers, 181_usize.div_ceil(8).div_ceil(strip) - 1);
+                assert!(joined.ends_with(&[0xFF, 0xD9]));
+            }
+        }
+    }
+
+    #[test]
+    fn broken_strips_are_an_error_and_not_a_panic() {
+        assert!(join_strips(&[], 10).is_err());
+        assert!(join_strips(&[vec![0xFF, 0xD8, 0xFF]], 10).is_err());
+        // A scan that is never reached.
+        assert!(join_strips(&[vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 2]], 10).is_err());
+    }
+
+    #[test]
+    fn lossy_webp_goes_to_method_2_only_when_the_first_partition_overflows() {
+        use std::cell::RefCell;
+        use webp::WebPEncodingError::{
+            VP8_ENC_ERROR_OUT_OF_MEMORY, VP8_ENC_ERROR_PARTITION0_OVERFLOW,
+        };
+        let calls = RefCell::new(Vec::new());
+        let run = |results: [Result<&'static str, webp::WebPEncodingError>; 2]| {
+            calls.borrow_mut().clear();
+            let result = encode_webp_with_fallback(|method| {
+                calls.borrow_mut().push(method);
+                results[calls.borrow().len() - 1]
+            });
+            (result, calls.borrow().clone())
+        };
+        let (result, methods) = run([Err(VP8_ENC_ERROR_PARTITION0_OVERFLOW), Ok("two")]);
+        assert_eq!((result, methods), (Ok("two"), vec![1, 2]));
+        let (result, methods) = run([Ok("one"), Ok("two")]);
+        assert_eq!((result, methods), (Ok("one"), vec![1]));
+        let (result, methods) = run([Err(VP8_ENC_ERROR_OUT_OF_MEMORY), Ok("two")]);
+        assert_eq!(
+            (result, methods),
+            (Err(VP8_ENC_ERROR_OUT_OF_MEMORY), vec![1])
+        );
+        let (result, methods) = run([
+            Err(VP8_ENC_ERROR_PARTITION0_OVERFLOW),
+            Err(VP8_ENC_ERROR_PARTITION0_OVERFLOW),
+        ]);
+        assert_eq!(
+            (result, methods),
+            (Err(VP8_ENC_ERROR_PARTITION0_OVERFLOW), vec![1, 2])
+        );
+    }
+
+    #[test]
+    fn a_transparent_lossy_webp_keeps_its_profile_and_alpha() {
+        let dir = temp_dir("alpha-webp");
+        let profile = fake_profile();
+        let picture = image::RgbaImage::from_fn(40, 30, |x, y| {
+            let Rgb([r, g, b]) = *noise(40, 30).get_pixel(x, y);
+            Rgba([r, g, b, if x < 20 { 255 } else { (y * 8) as u8 }])
+        });
+        let (with, without) = (dir.join("with.webp"), dir.join("without.webp"));
+        let write = |profile: Option<Vec<u8>>, output: &Path| {
+            let image = DynamicImage::ImageRgba8(picture.clone());
+            write_image(image, profile, ImageFormat::WebP, encoding(true), output).unwrap();
+        };
+        write(Some(profile.clone()), &with);
+        write(None, &without);
+        assert_eq!(profile_of(&with), Some(profile));
+        assert_eq!(profile_of(&without), None);
+        let alpha = |path: &Path| image::open(path).unwrap().to_rgba8();
+        assert_eq!(alpha(&with), alpha(&without));
+        assert!(alpha(&with).pixels().any(|pixel| pixel.0[3] < 255));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

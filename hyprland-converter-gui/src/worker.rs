@@ -319,6 +319,11 @@ fn one_line(text: &str) -> String {
 /// Runs `work`, and tells the parent about progress and notes meanwhile, at
 /// most ten times a second.
 fn with_progress<T>(job: &Arc<Job>, work: impl FnOnce() -> T) -> T {
+    pump_progress(job, Duration::from_millis(100), work)
+}
+
+/// `with_progress` with the time between two looks as an argument.
+fn pump_progress<T>(job: &Arc<Job>, tick: Duration, work: impl FnOnce() -> T) -> T {
     let done = Arc::new(AtomicBool::new(false));
     let pump = {
         let (job, done) = (job.clone(), done.clone());
@@ -342,12 +347,14 @@ fn with_progress<T>(job: &Arc<Job>, work: impl FnOnce() -> T) -> T {
                 if finished {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                // Woken when the work is done, so the end does not wait for a tick.
+                std::thread::park_timeout(tick);
             }
         })
     };
     let result = work();
     done.store(true, Ordering::SeqCst);
+    pump.thread().unpark();
     let _ = pump.join();
     result
 }
@@ -1027,5 +1034,13 @@ echo 'text Graphics cards'; echo 'text  none found'"#,
         assert_eq!(TESTING.with(|depth| depth.get()), 1);
         drop(scope);
         assert_eq!(TESTING.with(|depth| depth.get()), 0);
+    }
+
+    #[test]
+    fn the_end_of_the_work_does_not_wait_for_the_next_tick() {
+        // With an hour between two looks, only the wake-up can end this.
+        let job = Arc::new(Job::default());
+        let result = pump_progress(&job, Duration::from_secs(3600), || 7);
+        assert_eq!(result, 7);
     }
 }

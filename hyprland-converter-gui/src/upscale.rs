@@ -378,6 +378,15 @@ impl<'a> Upscaler<'a> {
         Self::open(scale, Start::Auto(Some(job)))
     }
 
+    /// Ends the use of the network. A worker leaves right after this, and the
+    /// system takes a card back faster than the driver gives it back piece by
+    /// piece.
+    pub fn finish(self) {
+        if crate::worker::is_worker() {
+            std::mem::forget(self);
+        }
+    }
+
     /// The processor only. It is slow: about 8 s for a 1080p picture. No
     /// graphics driver is loaded for it.
     #[cfg(test)]
