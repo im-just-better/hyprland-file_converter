@@ -148,7 +148,7 @@ fn others_run_from(exe: &Path) -> bool {
 fn start_exclusive(socket: &Path) -> Option<Option<Flock<File>>> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let lock = try_lock(&runtime_dir());
+        let lock = try_lock(&runtime_dir(), "hyprland-converter.lock");
         if UnixStream::connect(socket).is_ok() {
             eprintln!("hyprland-converter is already running in the tray");
             return None;
@@ -165,15 +165,36 @@ fn start_exclusive(socket: &Path) -> Option<Option<Flock<File>>> {
     }
 }
 
-/// Takes the lock for the life of the daemon. `None` when the lock file cannot
+/// The right to show a wheel, until it is dropped or the process ends in any way.
+pub struct OnlyWheel {
+    /// `None` when the lock file cannot be made, which is no reason to open nothing.
+    _lock: Option<Flock<File>>,
+}
+
+/// `None` while another process shows a wheel: every gesture starts a process, and
+/// without this each of them would put one more wheel on the screen.
+pub fn only_wheel() -> Option<OnlyWheel> {
+    only_wheel_in(&runtime_dir())
+}
+
+fn only_wheel_in(dir: &Path) -> Option<OnlyWheel> {
+    match try_lock(dir, "hyprland-converter.wheel") {
+        Some(Err(Errno::EWOULDBLOCK)) => None,
+        lock => Some(OnlyWheel {
+            _lock: lock.and_then(Result::ok),
+        }),
+    }
+}
+
+/// Takes a lock without waiting. `None` when the lock file cannot
 /// be made. The file stays: removing it would let two processes lock two files.
-fn try_lock(dir: &Path) -> Option<Result<Flock<File>, Errno>> {
+fn try_lock(dir: &Path, name: &str) -> Option<Result<Flock<File>, Errno>> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(dir.join("hyprland-converter.lock"))
+        .open(dir.join(name))
         .ok()?;
     Some(Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, err)| err))
 }
@@ -273,13 +294,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let first = try_lock(&dir).unwrap();
+        let lock = |dir: &Path| try_lock(dir, "test.lock");
+        let first = lock(&dir).unwrap();
         assert!(first.is_ok());
-        assert_eq!(try_lock(&dir).unwrap().err(), Some(Errno::EWOULDBLOCK));
+        assert_eq!(lock(&dir).unwrap().err(), Some(Errno::EWOULDBLOCK));
         drop(first);
-        assert!(try_lock(&dir).unwrap().is_ok());
+        assert!(lock(&dir).unwrap().is_ok());
         // No folder, no lock file: the daemon goes on without.
-        assert!(try_lock(&dir.join("missing")).is_none());
+        assert!(lock(&dir.join("missing")).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_one_wheel_is_open() {
+        let dir =
+            std::env::temp_dir().join(format!("hyprland-converter-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = only_wheel_in(&dir);
+        assert!(first.is_some());
+        assert!(only_wheel_in(&dir).is_none());
+        // The daemon has a lock of its own.
+        assert!(try_lock(&dir, "hyprland-converter.lock").unwrap().is_ok());
+        drop(first);
+        assert!(only_wheel_in(&dir).is_some());
+        // Without a lock file a wheel still opens.
+        assert!(only_wheel_in(&dir.join("missing")).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

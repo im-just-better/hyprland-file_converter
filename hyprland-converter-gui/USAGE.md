@@ -83,8 +83,12 @@ In any window that is not a file manager nothing is typed (Ctrl+C would interrup
 program in a terminal): the wheel opens for the file that you copied last, if the
 clipboard holds a supported file. The same goes for a file manager in which nothing is
 selected. If a folder or something else was copied, or the file is not supported,
-nothing happens. Holding Alt over a wheel does not open a second one. The wheel
-converts with sensible defaults (next to the input file, never overwriting it).
+nothing happens. The wheel converts with sensible defaults (next to the input file,
+never overwriting it).
+
+**Only one wheel is open at a time.** While there is one, also one that is still
+converting, holding or double-tapping Alt opens nothing. An upscale that you let go on
+in the background does not count.
 
 **A click outside the wheel closes it**, also on its transparent corners, as **Esc**
 does. It does not while a conversion, an upscale or a download runs: that takes **Esc**,

@@ -29,6 +29,11 @@ const GIF_LENGTHS: [u32; 6] = [3, 5, 10, 15, 30, 60];
 /// Opens the format wheel for a file, or for a copied one when none is given.
 /// Does nothing without a supported file.
 pub fn run_wheel(input: Option<PathBuf>) -> anyhow::Result<()> {
+    // Asked for by name, not by a gesture: say why nothing opens.
+    if input.is_some() && daemon::only_wheel().is_none() {
+        crate::report("A wheel is already open", "Close it first, then try again.");
+        return Ok(());
+    }
     open_window(|| format_wheel(input.or_else(capture::file_from_clipboard)?))
 }
 
@@ -51,12 +56,44 @@ fn format_wheel(input: PathBuf) -> Option<WheelApp> {
     }
 }
 
-/// Shows what `prepare` returns. It runs while the window is being set up.
+/// Shows what `prepare` returns. It runs while the window is being set up. Does
+/// nothing while another wheel is open.
 fn open_window<A: App>(prepare: impl FnOnce() -> Option<A> + Send) -> anyhow::Result<()> {
+    // Before anything is copied or connected. Not held while looking for a file,
+    // which may take a second and find none.
+    if daemon::only_wheel().is_none() {
+        return Ok(());
+    }
     window::run(
-        || Some((prepare()?, desktop::cursor())),
+        || {
+            let app = prepare()?;
+            let only = Some(daemon::only_wheel()?);
+            Some((Only { app, only }, desktop::cursor()))
+        },
         |cursor| desktop::place_wheel(WHEEL_SIZE, cursor),
     )
+}
+
+/// The one wheel that is open. The next may open once the window is gone, also
+/// while this one still works in the background.
+struct Only<A> {
+    app: A,
+    only: Option<daemon::OnlyWheel>,
+}
+
+impl<A: App> App for Only<A> {
+    fn update(&mut self, ctx: &egui::Context) {
+        self.app.update(ctx);
+    }
+
+    fn reaction(&self, now: Instant) -> Reaction {
+        self.app.reaction(now)
+    }
+
+    fn on_exit(&mut self) {
+        self.only = None;
+        self.app.on_exit();
+    }
 }
 
 fn close(ctx: &egui::Context) {

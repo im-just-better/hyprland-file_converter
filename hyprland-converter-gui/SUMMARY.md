@@ -389,6 +389,11 @@ the wheel uses a file the user has copied. Holding Alt over a wheel opens nothin
     keeps it open (asked again every second while the wheel has no focus), another window
     closes it, an unknown focus (GNOME) closes after 2 s, and a hovering file blocks all of
     it.
+15. **One wheel at a time.** Every gesture starts a process, so a wheel holds a lock on
+    `$XDG_RUNTIME_DIR/hyprland-converter.wheel` (`daemon::only_wheel`) from the moment its
+    file is known until its window is gone; the kernel frees it when the process dies. A
+    gesture that finds it taken does nothing, a file from the command line or the dialog
+    says so. Not held while looking for the file, nor by work in the background.
 
 ## Building and using
 
