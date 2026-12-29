@@ -4,10 +4,10 @@
 //! line ends. Negative indices count back from what was read so far, which a
 //! piece only knows after the ones before it, so they are resolved afterwards.
 
+use crate::dedupe::{first_use, hash1};
+use crate::number;
 use anyhow::{Result, bail};
 use rayon::prelude::*;
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
 /// The size that pieces are cut to.
@@ -35,6 +35,9 @@ struct Raw {
     before: [u32; 2],
     /// Position and normal indices as written. Zero is no normal.
     corners: [[i32; 2]; 3],
+    /// For the first triangle of a polygon with more than three corners: how
+    /// many triangles the polygon has. Zero for the others.
+    fan: u32,
 }
 
 #[derive(Default)]
@@ -69,10 +72,11 @@ fn parse_pieces(bytes: &[u8], size: usize) -> Result<Obj> {
         totals[0] += piece.positions.len();
         totals[1] += piece.normals.len();
     }
-    let resolved: Vec<Resolved> = pieces
+    let positions: Vec<[f32; 3]> = pieces.iter().flat_map(|p| &p.positions).copied().collect();
+    let mut resolved: Vec<Resolved> = pieces
         .par_iter()
         .zip(&before)
-        .map(|(piece, before)| resolve(piece, *before, totals))
+        .map(|(piece, before)| resolve(piece, *before, totals, &positions))
         .collect();
     for (piece, resolved) in pieces.iter().zip(&resolved) {
         if let Some(at) = resolved.error {
@@ -82,14 +86,35 @@ fn parse_pieces(bytes: &[u8], size: usize) -> Result<Obj> {
         }
     }
 
-    let positions: Vec<[f32; 3]> = pieces.iter().flat_map(|p| &p.positions).copied().collect();
     let normals: Vec<[f32; 3]> = pieces.iter().flat_map(|p| &p.normals).copied().collect();
-    let triangles: Vec<[u32; 3]> = resolved
+    let mut triangles: Vec<[u32; 3]> = resolved
         .iter()
         .flat_map(|r| &r.positions)
         .copied()
         .collect();
     let complete = resolved.iter().all(|resolved| resolved.complete);
+    // The polygons that are cut again, by the number of their first triangle.
+    let mut cuts = Vec::new();
+    let mut first = 0;
+    for resolved in resolved.iter_mut() {
+        let start = first;
+        cuts.extend(
+            std::mem::take(&mut resolved.cuts)
+                .into_iter()
+                .map(|cut| Cut {
+                    start: cut.start + start,
+                    ..cut
+                }),
+        );
+        first += resolved.positions.len();
+    }
+    // The normal corners are needed to unite vertices, and then also to cut polygons.
+    let same = resolved.iter().all(|resolved| resolved.same) && positions.len() == normals.len();
+    let mut normal_corners: Vec<[u32; 3]> = Vec::new();
+    if complete && !same {
+        normal_corners = resolved.iter().flat_map(|r| &r.normals).copied().collect();
+    }
+    apply_cuts(&mut triangles, &mut normal_corners, cuts);
     if !complete {
         // Mixed or missing: the normals are calculated later.
         return Ok(Obj {
@@ -98,7 +123,7 @@ fn parse_pieces(bytes: &[u8], size: usize) -> Result<Obj> {
             triangles,
         });
     }
-    if resolved.iter().all(|resolved| resolved.same) && positions.len() == normals.len() {
+    if same {
         // What we write ourselves: the normal belongs to the position.
         return Ok(Obj {
             positions,
@@ -106,65 +131,91 @@ fn parse_pieces(bytes: &[u8], size: usize) -> Result<Obj> {
             triangles,
         });
     }
-    let pairs = resolved
-        .iter()
-        .flat_map(|r| r.positions.iter().zip(&r.normals));
-    Ok(unite(&positions, &normals, triangles.len(), pairs))
+    Ok(unite(&positions, &normals, &triangles, &normal_corners))
 }
 
-/// Hashes the one `u64` that a vertex is known by. The standard hash is made
-/// to resist attacks and takes most of the time here.
-#[derive(Default)]
-struct KeyHasher(u64);
+/// A concave polygon that is cut again.
+struct Cut {
+    /// Its first triangle, and how many triangles it had.
+    start: usize,
+    count: usize,
+    /// Its corners (indices of positions), and the new triangles of corner numbers.
+    ids: Vec<u32>,
+    triangles: Vec<[u32; 3]>,
+}
 
-impl Hasher for KeyHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
+/// The corners of a fan: the shared one, then the others in order.
+fn fan_corners(fan: &[[u32; 3]]) -> impl Iterator<Item = u32> + '_ {
+    [fan[0][0], fan[0][1]]
+        .into_iter()
+        .chain(fan.iter().map(|triangle| triangle[2]))
+}
 
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.write_u64(u64::from(*byte));
+/// The new triangles of the polygon whose fan is `fan`, starting at triangle
+/// number `start`, if the fan is wrong. Most polygons are small and fine, and
+/// nothing is allocated for them.
+fn cut_polygon(positions: &[[f32; 3]], fan: &[[u32; 3]], start: usize) -> Option<Cut> {
+    let mut points = [[0.0; 3]; 12];
+    let cut = if fan.len() + 2 <= points.len() {
+        for (point, id) in points.iter_mut().zip(fan_corners(fan)) {
+            *point = positions[id as usize];
         }
-    }
+        crate::polygon::retriangulate(&points[..fan.len() + 2])
+    } else {
+        let points: Vec<[f32; 3]> = fan_corners(fan).map(|id| positions[id as usize]).collect();
+        crate::polygon::retriangulate(&points)
+    }?;
+    Some(Cut {
+        start,
+        count: fan.len(),
+        ids: fan_corners(fan).collect(),
+        triangles: cut,
+    })
+}
 
-    fn write_u64(&mut self, key: u64) {
-        // The table takes the low bits for the slot and the high ones for its
-        // control bytes: spread the product over both.
-        let product = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.0 = product ^ (product >> 32);
+/// Puts the new triangles in the place of the fans. The normal corners may be
+/// empty, and then there are none to move.
+fn apply_cuts(triangles: &mut [[u32; 3]], normal_corners: &mut [[u32; 3]], cuts: Vec<Cut>) {
+    for cut in cuts {
+        let normal_ids: Vec<u32> = if normal_corners.is_empty() {
+            Vec::new()
+        } else {
+            fan_corners(&normal_corners[cut.start..cut.start + cut.count]).collect()
+        };
+        for (n, triangle) in cut.triangles.iter().enumerate() {
+            triangles[cut.start + n] = triangle.map(|local| cut.ids[local as usize]);
+            if !normal_ids.is_empty() {
+                normal_corners[cut.start + n] = triangle.map(|local| normal_ids[local as usize]);
+            }
+        }
     }
 }
 
 /// One vertex for each pair of position and normal, in the order of first use.
-/// `count` is the number of triangles.
-fn unite<'a>(
+fn unite(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
-    count: usize,
-    triangles: impl Iterator<Item = (&'a [u32; 3], &'a [u32; 3])>,
+    triangles: &[[u32; 3]],
+    normal_corners: &[[u32; 3]],
 ) -> Obj {
-    // Usually about one vertex for each position.
-    let mut known: HashMap<u64, u32, BuildHasherDefault<KeyHasher>> =
-        HashMap::with_capacity_and_hasher(positions.len(), BuildHasherDefault::default());
-    let mut obj = Obj {
-        positions: Vec::with_capacity(positions.len()),
-        normals: Vec::with_capacity(positions.len()),
-        triangles: Vec::with_capacity(count),
+    let key = |corner: usize| {
+        let (triangle, at) = (corner / 3, corner % 3);
+        u64::from(triangles[triangle][at]) << 32 | u64::from(normal_corners[triangle][at])
     };
-    for (corners, normal_corners) in triangles {
-        let mut triangle = [0; 3];
-        for ((out, &position), &normal) in triangle.iter_mut().zip(corners).zip(normal_corners) {
-            let key = u64::from(position) << 32 | u64::from(normal);
-            *out = *known.entry(key).or_insert_with(|| {
-                obj.positions.push(positions[position as usize]);
-                obj.normals.push(normals[normal as usize]);
-                obj.positions.len() as u32 - 1
-            });
-        }
-        obj.triangles.push(triangle);
+    let merged = first_use(triangles.len() * 3, key, |key| hash1(*key));
+    let pair = |first: &u32| {
+        let (triangle, at) = (*first as usize / 3, *first as usize % 3);
+        (
+            positions[triangles[triangle][at] as usize],
+            normals[normal_corners[triangle][at] as usize],
+        )
+    };
+    let (positions, normals) = merged.firsts.par_iter().map(pair).unzip();
+    Obj {
+        positions,
+        normals,
+        triangles: merged.ids.as_chunks::<3>().0.to_vec(),
     }
-    obj
 }
 
 /// The ranges of whole lines. A line that ends in a backslash goes on in the
@@ -220,15 +271,8 @@ fn read_piece(bytes: &[u8], start: usize) -> Piece {
 fn for_each_line(bytes: &[u8], mut each: impl FnMut(usize, &[u8]) -> bool) {
     let mut joined: Vec<u8> = Vec::new();
     let mut joined_at = None;
-    let mut position = 0;
-    while position < bytes.len() {
-        let end = bytes[position..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(bytes.len(), |found| position + found);
-        let line = bytes[position..end].trim_ascii_end();
-        let at = position;
-        position = end + 1;
+    for (at, line) in number::lines(bytes) {
+        let line = line.trim_ascii_end();
         if let Some(rest) = line.strip_suffix(b"\\") {
             joined_at.get_or_insert(at);
             joined.extend_from_slice(rest);
@@ -256,9 +300,7 @@ fn read_line(
     at: usize,
     line: &[u8],
 ) -> Result<(), &'static str> {
-    let mut words = line
-        .split(|byte| byte.is_ascii_whitespace())
-        .filter(|word| !word.is_empty());
+    let mut words = number::Words(line);
     match words.next() {
         Some(b"v") => piece.positions.push(vector(words).ok_or("Bad vertex")?),
         Some(b"vn") => piece.normals.push(vector(words).ok_or("Bad normal")?),
@@ -268,11 +310,13 @@ fn read_line(
                 corners.push(corner(word).ok_or("Bad face")?);
             }
             let before = [piece.positions.len() as u32, piece.normals.len() as u32];
-            for pair in corners.windows(2).skip(1) {
+            let fan = corners.len().saturating_sub(2);
+            for (n, pair) in corners.windows(2).skip(1).enumerate() {
                 piece.triangles.push(Raw {
                     at: at as u32,
                     before,
                     corners: [corners[0], pair[0], pair[1]],
+                    fan: if n == 0 && fan > 1 { fan as u32 } else { 0 },
                 });
             }
         }
@@ -282,15 +326,18 @@ fn read_line(
 }
 
 /// Three numbers. Further ones (the weight, the colors) are not needed.
-fn vector<'a>(mut words: impl Iterator<Item = &'a [u8]>) -> Option<[f32; 3]> {
-    let mut number = || std::str::from_utf8(words.next()?).ok()?.parse().ok();
-    Some([number()?, number()?, number()?])
+fn vector<'a>(mut words: number::Words<'a>) -> Option<[f32; 3]> {
+    let mut next = || number::float_lenient(words.next()?);
+    Some([next()?, next()?, next()?])
 }
 
 /// `v`, `v/`, `v/vt`, `v//vn` or `v/vt/vn`: the position and normal indices.
 fn corner(word: &[u8]) -> Option<[i32; 2]> {
     let mut parts = word.split(|byte| *byte == b'/');
-    let index = |part: &[u8]| std::str::from_utf8(part).ok()?.parse::<i32>().ok();
+    let index = |part: &[u8]| match number::integer(part) {
+        Some(value) => i32::try_from(value).ok(),
+        None => std::str::from_utf8(part).ok()?.parse::<i32>().ok(),
+    };
     let position = index(parts.next()?).filter(|index| *index != 0)?;
     let normal = match parts.nth(1) {
         Some(part) if !part.is_empty() => index(part).filter(|index| *index != 0)?,
@@ -310,10 +357,17 @@ struct Resolved {
     same: bool,
     /// Where the first bad triangle is, in the piece.
     error: Option<usize>,
+    /// The polygons whose fan is wrong, cut again.
+    cuts: Vec<Cut>,
 }
 
 /// Turns the written indices into indices of the whole file.
-fn resolve(piece: &Piece, before: [usize; 2], totals: [usize; 2]) -> Resolved {
+fn resolve(
+    piece: &Piece,
+    before: [usize; 2],
+    totals: [usize; 2],
+    all_positions: &[[f32; 3]],
+) -> Resolved {
     let mut resolved = Resolved {
         complete: true,
         same: true,
@@ -328,6 +382,8 @@ fn resolve(piece: &Piece, before: [usize; 2], totals: [usize; 2]) -> Resolved {
     };
     resolved.positions.reserve(piece.triangles.len());
     resolved.normals.reserve(piece.triangles.len());
+    // The first triangle and the number of triangles of the polygon being read.
+    let mut polygon: Option<(usize, usize)> = None;
     for triangle in &piece.triangles {
         let mut positions = [0; 3];
         let mut normals = [NONE; 3];
@@ -349,8 +405,18 @@ fn resolve(piece: &Piece, before: [usize; 2], totals: [usize; 2]) -> Resolved {
             normals[n] = found as u32;
         }
         resolved.same &= positions == normals;
+        if triangle.fan > 0 {
+            polygon = Some((resolved.positions.len(), triangle.fan as usize));
+        }
         resolved.positions.push(positions);
         resolved.normals.push(normals);
+        if let Some((start, count)) = polygon
+            && resolved.positions.len() == start + count
+        {
+            polygon = None;
+            let fan = &resolved.positions[start..];
+            resolved.cuts.extend(cut_polygon(all_positions, fan, start));
+        }
     }
     resolved
 }
@@ -432,6 +498,48 @@ mod tests {
         }
         // Negative indices that reach into earlier pieces.
         assert_eq!(whole.triangles[0], [0, 1, 2]);
+    }
+
+    #[test]
+    fn concave_polygons_are_cut_to_cover_their_area() {
+        // An arrow head, with and without normals, in pieces of any size.
+        let head = "v 0 0 0\nv 4 0 0\nv 4 4 0\nv 2 1 0\nv 0 4 0\nvn 0 0 1\nvn 0 0 1\n";
+        for (face, normals) in [
+            ("f 1 2 3 4 5\nf -5 -4 -3\n", 0),
+            ("f 1//1 2//1 3//2 4//1 5//2\nf -5//1 -4//1 -3//2\n", 5),
+        ] {
+            let text = format!("{head}{face}");
+            let whole = read(text.as_bytes());
+            let area: f32 = whole.triangles[..3]
+                .iter()
+                .map(|[a, b, c]| {
+                    let [a, b, c] = [a, b, c].map(|n| whole.positions[*n as usize]);
+                    ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2.0
+                })
+                .sum();
+            assert_eq!(area, 10.0);
+            assert_eq!(whole.triangles.len(), 4);
+            // With normals each pair of position and normal is a vertex.
+            assert_eq!(!whole.normals.is_empty(), normals > 0);
+            assert_eq!(
+                whole.normals.len(),
+                if normals > 0 {
+                    whole.positions.len()
+                } else {
+                    0
+                }
+            );
+            for size in [1, 9, 40] {
+                assert_eq!(
+                    parse_pieces(text.as_bytes(), size).unwrap(),
+                    whole,
+                    "{size}"
+                );
+            }
+        }
+        // Convex ones keep the fan they always had.
+        let square = read(b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n");
+        assert_eq!(square.triangles, [[0, 1, 2], [0, 2, 3]]);
     }
 
     #[test]

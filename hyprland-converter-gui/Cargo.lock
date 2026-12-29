@@ -1083,12 +1083,16 @@ dependencies = [
  "gif",
  "gltf",
  "image",
+ "itoa",
  "jpeg-encoder",
  "ksni",
  "libloading",
+ "libwebp-sys",
+ "memchr",
  "nix 0.29.0",
  "rayon",
  "serde_json",
+ "tiff",
  "wayland-client 0.29.5",
  "wayland-client 0.31.15",
  "wayland-protocols 0.32.13",
@@ -1098,6 +1102,7 @@ dependencies = [
  "winit",
  "x11rb",
  "zbus",
+ "zmij",
 ]
 
 [[package]]

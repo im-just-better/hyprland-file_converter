@@ -4,7 +4,9 @@
 //! several solids in a file, upper-case keywords, any bytes in names, and
 //! binary files whose header starts with "solid".
 
+use crate::dedupe::{first_use, hash3};
 use crate::mesh::{Mesh, cross, normalize, sub};
+use crate::number;
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 
@@ -33,69 +35,180 @@ pub fn parse(bytes: &[u8]) -> Result<Soup> {
 
 /// The triangle count when the size fits it. That is the one sure sign of a
 /// binary file: text files may start with "solid" too, and so may binary ones.
+/// Some programs write a count that is wrong (zero, or the one of a longer
+/// file); the size then says how many triangles there are, if it is exactly
+/// that of whole triangles and the bytes are not text.
 fn binary_count(bytes: &[u8]) -> Option<usize> {
     let count = u32::from_le_bytes(bytes.get(80..HEADER)?.try_into().ok()?);
     let size = HEADER as u64 + RECORD as u64 * u64::from(count);
-    (count > 0 && size <= bytes.len() as u64).then_some(count as usize)
+    if count > 0 && size <= bytes.len() as u64 {
+        return Some(count as usize);
+    }
+    let data = &bytes[HEADER..];
+    let by_size = data.len() / RECORD;
+    let binary = data[..data.len().min(600)]
+        .iter()
+        .any(|byte| !matches!(byte, 9 | 10 | 13 | 32..=126));
+    (by_size > 0 && data.len().is_multiple_of(RECORD) && binary).then_some(by_size)
 }
 
 fn read_binary(bytes: &[u8], count: usize) -> Soup {
-    let mut welder = Welder::new(count * 3);
-    let mut triangles = Vec::with_capacity(count);
-    for record in bytes[HEADER..].as_chunks::<RECORD>().0.iter().take(count) {
-        // Twelve bytes of normal come first.
-        let corner = |at: usize| {
-            let float = |axis: usize| {
-                let from = 12 + at * 12 + axis * 4;
-                f32::from_le_bytes([
-                    record[from],
-                    record[from + 1],
-                    record[from + 2],
-                    record[from + 3],
-                ])
-            };
-            welder_key([float(0), float(1), float(2)])
+    let records = &bytes[HEADER..][..count * RECORD];
+    // Twelve bytes of normal come first; then three corners of three floats.
+    let corner = |item: usize| -> [u32; 3] {
+        let at = item / 3 * RECORD + 12 + item % 3 * 12;
+        let float = |axis: usize| {
+            let from = at + axis * 4;
+            let bits = u32::from_le_bytes([
+                records[from],
+                records[from + 1],
+                records[from + 2],
+                records[from + 3],
+            ]);
+            welder_bits(bits)
         };
-        let corners = [corner(0), corner(1), corner(2)];
-        triangles.push(corners.map(|position| welder.add(position)));
-    }
-    (welder.positions, triangles)
+        [float(0), float(1), float(2)]
+    };
+    let merged = first_use(count * 3, corner, |bits| hash3(*bits));
+    let positions = merged
+        .firsts
+        .par_iter()
+        .map(|item| corner(*item as usize).map(f32::from_bits))
+        .collect();
+    (positions, triangles_of(&merged.ids))
+}
+
+/// The ids of the corners, three for each triangle.
+fn triangles_of(ids: &[u32]) -> Vec<[u32; 3]> {
+    ids.as_chunks::<3>().0.to_vec()
+}
+
+/// The size that the pieces of a text file are cut to.
+const PIECE: usize = 4 << 20;
+
+/// What one piece of a text file holds.
+#[derive(Default)]
+struct Piece {
+    /// Every `vertex` line, in order; a position that is used again appears again.
+    corners: Vec<[f32; 3]>,
+    /// Triangles of the corners above, by their numbers in the piece.
+    triangles: Vec<[u32; 3]>,
+    /// Where the first bad line starts.
+    error: Option<usize>,
 }
 
 fn read_text(bytes: &[u8]) -> Result<Soup> {
-    // Every triangle takes at least 50 bytes of text, so this is no lie.
-    let mut welder = Welder::new(bytes.len() / 8);
-    let mut triangles = Vec::new();
+    read_text_pieces(bytes, PIECE)
+}
+
+fn read_text_pieces(bytes: &[u8], size: usize) -> Result<Soup> {
+    let ranges = split(bytes, size.max(1));
+    let pieces: Vec<Piece> = ranges
+        .par_iter()
+        .map(|range| read_piece(&bytes[range.clone()], range.start))
+        .collect();
+    if let Some(at) = pieces.iter().find_map(|piece| piece.error) {
+        let line = bytes[..at].iter().filter(|byte| **byte == b'\n').count() + 1;
+        bail!("Bad number in line {line} of the STL file.");
+    }
+
+    let mut before = Vec::with_capacity(pieces.len());
+    let mut total = 0;
+    for piece in &pieces {
+        before.push(total);
+        total += piece.corners.len();
+    }
+    let corners: Vec<[f32; 3]> = pieces.iter().flat_map(|p| &p.corners).copied().collect();
+    let numbers: Vec<[u32; 3]> = pieces
+        .par_iter()
+        .zip(&before)
+        .flat_map_iter(|(piece, before)| {
+            piece
+                .triangles
+                .iter()
+                .map(move |triangle| triangle.map(|corner| corner + *before as u32))
+        })
+        .collect();
+    drop(pieces);
+    let key = |item: usize| corners[item].map(f32::to_bits);
+    let merged = first_use(corners.len(), key, |bits| hash3(*bits));
+    let positions = merged
+        .firsts
+        .par_iter()
+        .map(|item| corners[*item as usize])
+        .collect();
+    let triangles = numbers
+        .par_iter()
+        .map(|triangle| triangle.map(|corner| merged.ids[corner as usize]))
+        .collect();
+    Ok((positions, triangles))
+}
+
+/// Cuts the text into pieces of about `size` bytes at the lines that start a
+/// facet or a loop, where the corners of a polygon begin anew: the pieces
+/// do not depend on each other.
+fn split(bytes: &[u8], size: usize) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let mut end = (start + size).min(bytes.len());
+        while end < bytes.len() {
+            let Some(found) = bytes[end..].iter().position(|byte| *byte == b'\n') else {
+                end = bytes.len();
+                break;
+            };
+            end += found + 1;
+            let first = bytes[end..]
+                .trim_ascii_start()
+                .split(|byte| byte.is_ascii_whitespace())
+                .next()
+                .unwrap_or_default();
+            if first.eq_ignore_ascii_case(b"facet") || first.eq_ignore_ascii_case(b"outer") {
+                break;
+            }
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+fn read_piece(bytes: &[u8], start: usize) -> Piece {
+    let mut piece = Piece::default();
     // The corners of the current loop; a loop with more than three is a fan.
     let mut corners: Vec<u32> = Vec::new();
-    for (number, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
-        let mut words = line
-            .split(|byte| byte.is_ascii_whitespace())
-            .filter(|word| !word.is_empty());
+    for (at, line) in number::lines(bytes) {
+        let mut words = number::Words(line);
         let Some(first) = words.next() else {
             continue;
         };
-        if first.eq_ignore_ascii_case(b"vertex") {
-            let mut axis = || {
-                let text = std::str::from_utf8(words.next()?).ok()?;
-                text.parse::<f32>().ok()
-            };
-            let (Some(x), Some(y), Some(z)) = (axis(), axis(), axis()) else {
-                bail!("Bad number in line {} of the STL file.", number + 1);
-            };
-            corners.push(welder.add(welder_key([x, y, z])));
-            if corners.len() >= 3 {
-                triangles.push([
-                    corners[0],
-                    corners[corners.len() - 2],
-                    corners[corners.len() - 1],
-                ]);
+        // Only the first letter tells most lines apart.
+        match first[0] | 0x20 {
+            b'v' if first.eq_ignore_ascii_case(b"vertex") => {
+                let mut axis = || number::float_lenient(words.next()?);
+                let (Some(x), Some(y), Some(z)) = (axis(), axis(), axis()) else {
+                    piece.error = Some(start + at);
+                    return piece;
+                };
+                piece.corners.push(welder_key([x, y, z]));
+                corners.push(piece.corners.len() as u32 - 1);
+                if corners.len() >= 3 {
+                    piece.triangles.push([
+                        corners[0],
+                        corners[corners.len() - 2],
+                        corners[corners.len() - 1],
+                    ]);
+                }
             }
-        } else if first.eq_ignore_ascii_case(b"outer") || first.eq_ignore_ascii_case(b"facet") {
-            corners.clear();
+            b'o' | b'f'
+                if first.eq_ignore_ascii_case(b"outer") || first.eq_ignore_ascii_case(b"facet") =>
+            {
+                corners.clear();
+            }
+            _ => {}
         }
     }
-    Ok((welder.positions, triangles))
+    piece
 }
 
 /// -0.0 is 0.0.
@@ -103,49 +216,9 @@ fn welder_key(position: [f32; 3]) -> [f32; 3] {
     position.map(|value| value + 0.0)
 }
 
-/// Merges equal corners. Vertices keep the order in which they first appear.
-/// An open table of indices, which beats a hash map by a wide margin here.
-struct Welder {
-    positions: Vec<[f32; 3]>,
-    /// Index plus one; zero is free. Never more than half full.
-    table: Vec<u32>,
-    shift: u32,
-}
-
-impl Welder {
-    fn new(corners: usize) -> Self {
-        let size = (corners * 2).next_power_of_two().max(16);
-        Self {
-            positions: Vec::new(),
-            table: vec![0; size],
-            shift: 64 - size.trailing_zeros(),
-        }
-    }
-
-    /// The index of a position that went through [`welder_key`].
-    fn add(&mut self, position: [f32; 3]) -> u32 {
-        let [x, y, z] = position.map(f32::to_bits);
-        let mixed = (u64::from(x) | u64::from(y) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ u64::from(z).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-        let mask = self.table.len() - 1;
-        let mut slot = (mixed.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> self.shift) as usize;
-        loop {
-            match self.table[slot] {
-                0 => {
-                    self.positions.push(position);
-                    self.table[slot] = self.positions.len() as u32;
-                    return self.positions.len() as u32 - 1;
-                }
-                found => {
-                    let known = self.positions[found as usize - 1];
-                    if known.map(f32::to_bits) == [x, y, z] {
-                        return found - 1;
-                    }
-                }
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
+/// The same for the bits of a float.
+fn welder_bits(bits: u32) -> u32 {
+    (f32::from_bits(bits) + 0.0).to_bits()
 }
 
 /// A binary file. The header does not start with "solid", which some readers
@@ -257,6 +330,9 @@ mod tests {
         }
         let mut lying = good.clone();
         lying[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+        // The size of one whole triangle says what is in the file.
+        assert_eq!(parse(&lying).unwrap().1.len(), 1);
+        lying.push(0);
         assert!(parse(&lying).is_err());
         assert!(
             parse(b"solid x\nvertex 1 two 3\n")
@@ -269,6 +345,94 @@ mod tests {
         let text = format!("solid a\nfacet normal 0 0 1\n{SQUARE}endfacet\n");
         for end in 0..text.len() {
             let _ = parse(&text.as_bytes()[..end]);
+        }
+    }
+
+    #[test]
+    fn pieces_give_the_same_result_as_one() {
+        let mut text = String::from("solid many\n");
+        for n in 0..300 {
+            let (x, y) = (n % 17, n % 5);
+            text += &format!("facet normal 0 0 1\n outer loop\n vertex {x} {y} 0\n");
+            text += &format!(" vertex {} {y} 0\n vertex {x} {} -0\n", x + 1, y + 1);
+            if n % 7 == 0 {
+                text += " vertex 5 5 5\n";
+            }
+            text += " endloop\nendfacet\n";
+        }
+        text += "endsolid many\n";
+        let whole = parse(text.as_bytes()).unwrap();
+        for size in [1, 7, 64, 500, 100_000] {
+            assert_eq!(
+                read_text_pieces(text.as_bytes(), size).unwrap(),
+                whole,
+                "{size}"
+            );
+        }
+        let broken = text.replace("vertex 5 5 5", "vertex 5 five 5");
+        for size in [1, 500] {
+            let error = read_text_pieces(broken.as_bytes(), size).unwrap_err();
+            assert!(error.to_string().contains("line 7"), "{error}");
+        }
+    }
+
+    #[test]
+    fn commas_may_be_decimal_points() {
+        let text =
+            "solid\nouter loop\nvertex 0,5 0 0\nvertex 1 0,25 0\nvertex 1 1 -2,5e0\nendloop\n";
+        let (positions, _) = parse(text.as_bytes()).unwrap();
+        assert_eq!(
+            positions,
+            [[0.5, 0.0, 0.0], [1.0, 0.25, 0.0], [1.0, 1.0, -2.5]]
+        );
+    }
+
+    #[test]
+    fn big_files_weld_like_small_ones() {
+        // Enough corners for the parallel merge: a strip of squares.
+        let triangles: Vec<[[f32; 3]; 3]> = (0..40_000)
+            .map(|n| {
+                let x = (n / 2) as f32;
+                if n % 2 == 0 {
+                    [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x + 1.0, 1.0, -0.0]]
+                } else {
+                    [[x - 1.0, 0.0, 0.0], [x, 1.0, 0.0], [x - 1.0, 1.0, 0.0]]
+                }
+            })
+            .collect();
+        let (positions, indices) = parse(&binary(&triangles, b"big")).unwrap();
+        // Every triangle that is not the first has corners seen before.
+        assert_eq!(indices.len(), 40_000);
+        let mut seen = std::collections::HashMap::new();
+        for (triangle, welded) in triangles.iter().zip(&indices) {
+            for (corner, id) in triangle.iter().zip(welded) {
+                let key = corner.map(|v| (v + 0.0).to_bits());
+                let next = seen.len() as u32;
+                assert_eq!(*seen.entry(key).or_insert(next), *id);
+            }
+        }
+        assert_eq!(positions.len(), seen.len());
+    }
+
+    #[test]
+    fn a_wrong_count_gives_way_to_the_size_of_whole_triangles() {
+        let triangle = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]];
+        let other = [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
+        for header in [&b"header"[..], b"solid but binary"] {
+            let mut file = binary(&[triangle, other], header);
+            for lie in [0_u32, 7] {
+                file[80..84].copy_from_slice(&lie.to_le_bytes());
+                assert_eq!(parse(&file).unwrap().1.len(), 2, "{lie}");
+            }
+            // Cut in the middle of a triangle: still damaged.
+            file.truncate(file.len() - 20);
+            assert!(parse(&file).map_or(true, |(positions, _)| positions.is_empty()));
+        }
+        // Text is not taken for it, whatever its size.
+        let text = "solid\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 1 1 0\nendloop\n";
+        for pad in 0..60 {
+            let text = format!("{text}{}", " ".repeat(pad));
+            assert_eq!(parse(text.as_bytes()).unwrap().1.len(), 1, "{pad}");
         }
     }
 

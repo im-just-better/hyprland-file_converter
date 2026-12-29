@@ -3,7 +3,7 @@
 
 use crate::job::Job;
 use crate::upscale::Scale;
-use crate::{gif, mesh, upscale_image, upscale_video};
+use crate::{gif, mesh, upscale_image, upscale_video, webp_decode};
 use anyhow::{Context, Result, anyhow, bail};
 use image::codecs::{png::PngEncoder, tiff::TiffEncoder, webp::WebPEncoder};
 use image::{
@@ -325,6 +325,11 @@ pub(crate) fn write_image(
     encoding: Encoding,
     output: &Path,
 ) -> Result<()> {
+    // The lossless format has one more pixel to give.
+    let limit = MAX_WEBP_SIDE + u32::from(!encoding.lossy_webp);
+    if format == ImageFormat::WebP && (image.width() > limit || image.height() > limit) {
+        bail!("The picture is too large for a WebP.");
+    }
     // Give every encoder pixels it accepts.
     let alpha = image.color().has_alpha();
     let image = match format {
@@ -342,6 +347,17 @@ pub(crate) fn write_image(
         _ => image,
     };
     let profile = fitting_profile(profile, image.color().has_color());
+    if format == ImageFormat::Tiff
+        && matches!(
+            image,
+            DynamicImage::ImageRgba8(_) | DynamicImage::ImageRgba16(_)
+        )
+    {
+        let mut bytes = Cursor::new(Vec::new());
+        return write_tiff_with_alpha(&image, profile.as_deref(), &mut bytes)
+            .and_then(|()| Ok(std::fs::write(output, bytes.into_inner())?))
+            .with_context(|| format!("Could not write {}", output.display()));
+    }
     if format == ImageFormat::WebP && encoding.lossy_webp {
         return write_lossy_webp(&image, profile.as_deref(), encoding.webp_quality, output);
     }
@@ -351,6 +367,39 @@ pub(crate) fn write_image(
     write_with_profile(&image, format, profile, &mut bytes)
         .and_then(|()| Ok(std::fs::write(output, bytes.into_inner())?))
         .with_context(|| format!("Could not write {}", output.display()))
+}
+
+/// `image` leaves out the tag that says that the fourth sample is alpha, and then
+/// ImageMagick, GIMP and others show the picture opaque (with the colors that
+/// transparent pixels hide). Everything else is as `image` writes it.
+fn write_tiff_with_alpha(
+    image: &DynamicImage,
+    profile: Option<&[u8]>,
+    out: &mut Cursor<Vec<u8>>,
+) -> Result<()> {
+    use tiff::encoder::{
+        TiffEncoder as Tiff,
+        colortype::{RGB8, RGB16},
+    };
+    use tiff::tags::{ExtraSamples, Tag};
+    let (width, height) = (image.width(), image.height());
+    let mut tiff = Tiff::new(out)?;
+    macro_rules! write {
+        ($color:ty, $buffer:expr) => {{
+            let mut picture = tiff.new_image::<$color>(width, height)?;
+            picture.extra_samples(&[ExtraSamples::UnassociatedAlpha])?;
+            if let Some(profile) = profile {
+                picture.encoder().write_tag(Tag::IccProfile, profile)?;
+            }
+            picture.write_data($buffer.as_raw())?;
+        }};
+    }
+    match image {
+        DynamicImage::ImageRgba8(buffer) => write!(RGB8, buffer),
+        DynamicImage::ImageRgba16(buffer) => write!(RGB16, buffer),
+        _ => bail!("Could not write the TIFF: unexpected pixels."),
+    }
+    Ok(())
 }
 
 /// The profile only if it describes the pixels that are written: a CMYK one
@@ -488,6 +537,31 @@ pub(crate) struct Source {
 /// Detects the format from the contents, because downloaded images often have
 /// the wrong extension, and applies the rotation that cameras store as metadata.
 pub(crate) fn read_image(input: &Path) -> Result<Source> {
+    read_picture(input).map_err(|err| {
+        // Decoders say "failed to fill whole buffer" and the like.
+        let io = |err: &(dyn std::error::Error + 'static)| match err
+            .downcast_ref::<image::ImageError>()
+        {
+            Some(image::ImageError::IoError(io)) => Some(io.kind()),
+            _ => err
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+        };
+        if err
+            .chain()
+            .any(|cause| io(cause) == Some(ErrorKind::UnexpectedEof))
+        {
+            anyhow!("The file is empty or cut off.")
+        } else {
+            err
+        }
+    })
+}
+
+fn read_picture(input: &Path) -> Result<Source> {
+    if std::fs::metadata(input).is_ok_and(|meta| meta.len() == 0) {
+        bail!("The file is empty.");
+    }
     let mut reader = ImageReader::open(input)?.with_guessed_format()?;
     // The default of 512 MB is too little for big pictures with 16 bits.
     let mut limits = Limits::default();
@@ -501,13 +575,29 @@ pub(crate) fn read_image(input: &Path) -> Result<Source> {
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     // Without the profile the colors are off, but the picture is still there.
     let profile = decoder.icc_profile().ok().flatten();
-    let mut image = DynamicImage::from_decoder(decoder)?;
+    let decoded = (format == Some(ImageFormat::WebP))
+        .then(|| decode_webp(input, &decoder))
+        .flatten();
+    let mut image = match decoded {
+        Some(image) => image,
+        None => DynamicImage::from_decoder(decoder)?,
+    };
     image.apply_orientation(orientation);
     Ok(Source {
         image,
         profile,
         format,
     })
+}
+
+/// The pixels of a still WebP, by libwebp, which is faster than the `image` crate and
+/// makes the same. `None` for anything that needs `decoder` to say what is wrong
+/// with it, or to read it: animations, damaged files, a different idea of the size.
+fn decode_webp(input: &Path, decoder: &impl ImageDecoder) -> Option<DynamicImage> {
+    let image = webp_decode::decode(&std::fs::read(input).ok()?)?;
+    ((image.width(), image.height()) == decoder.dimensions()
+        && image.color() == decoder.color_type())
+    .then_some(image)
 }
 
 /// JPEG has no transparency. Dropping it would reveal the hidden color of
@@ -690,16 +780,21 @@ fn convert_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result
             command.arg("-vn");
         }
         add_audio_codec(&mut command, target, copy);
-        add_wav_depth(&mut command, target, streams.bits);
+        add_wav_depth(&mut command, target, &streams);
         run_ffmpeg(command, input, output, job)
     })
 }
 
 /// ffmpeg writes WAV with 16 bits unless it is told to keep more.
-fn add_wav_depth(command: &mut Command, target: &str, bits: u32) {
-    match bits {
-        17..=24 if target == "wav" => command.args(["-c:a", "pcm_s24le"]),
-        25.. if target == "wav" => command.args(["-c:a", "pcm_s32le"]),
+fn add_wav_depth(command: &mut Command, target: &str, streams: &Streams) {
+    if target != "wav" {
+        return;
+    }
+    match streams.bits {
+        // ffprobe tells no bits for these.
+        _ if streams.audio.starts_with("pcm_f") => command.args(["-c:a", "pcm_f32le"]),
+        17..=24 => command.args(["-c:a", "pcm_s24le"]),
+        25.. => command.args(["-c:a", "pcm_s32le"]),
         _ => command,
     };
 }
@@ -712,7 +807,7 @@ fn extract_audio(input: &Path, output: &Path, target: &str, job: &Job) -> Result
         let mut command = ffmpeg(&[], input);
         command.args(["-vn", "-map", "0:a:0"]);
         add_audio_codec(&mut command, target, copy);
-        add_wav_depth(&mut command, target, streams.bits);
+        add_wav_depth(&mut command, target, &streams);
         run_ffmpeg(command, input, output, job)
     })
 }
@@ -742,14 +837,62 @@ fn with_encoding_fallback(copy: bool, job: &Job, run: impl Fn(bool) -> Result<()
     result
 }
 
+/// These old containers lack timestamps that others need.
+fn streams_complete(input: &Path) -> bool {
+    !matches!(extension_of(input).as_str(), "avi" | "mpg" | "mpeg")
+}
+
 fn convert_video(input: &Path, output: &Path, target: &str, job: &Job) -> Result<()> {
     let streams = probe(input).unwrap_or_default();
     // These old containers lack timestamps that others need.
-    let complete = !matches!(extension_of(input).as_str(), "avi" | "mpg" | "mpeg");
+    let copy_video = streams_complete(input) && streams.video_fits(target);
+    // The card's encoder only when it is free, and kept for the whole job.
+    // Only where NVIDIA's own driver is loaded; elsewhere ffmpeg would fail at once.
+    let nvidia = Path::new("/proc/driver/nvidia/version").exists();
+    let turn = (nvidia && !copy_video && streams.card_pays_off(target))
+        .then(crate::gpu::try_lock_card)
+        .flatten();
+    let encoder = if turn.is_some() {
+        H264::Nvidia
+    } else {
+        H264::Processor
+    };
+    convert_video_on(input, output, target, job, &streams, encoder)
+}
+
+fn convert_video_on(
+    input: &Path,
+    output: &Path,
+    target: &str,
+    job: &Job,
+    streams: &Streams,
+    encoder: H264,
+) -> Result<()> {
+    let complete = streams_complete(input);
     let copy_video = complete && streams.video_fits(target);
     let copy_audio = complete && streams.audio_fits(target);
 
-    let result = encode_video(input, output, target, (copy_video, copy_audio), job);
+    let mut result = encode_video(
+        input,
+        output,
+        target,
+        (copy_video, copy_audio),
+        (streams, encoder),
+        job,
+    );
+    // The card can be lost, full, or too small for the picture: the processor
+    // always works. `-y` overwrites what the first try left.
+    if result.is_err() && encoder != H264::Processor && !job.is_cancelled() {
+        job.restart();
+        result = encode_video(
+            input,
+            output,
+            target,
+            (copy_video, copy_audio),
+            (streams, H264::Processor),
+            job,
+        );
+    }
     // Some streams cannot be moved as they are, or bring back parts that were cut
     // out. Encoding always works.
     let copied = copy_video || copy_audio;
@@ -757,7 +900,26 @@ fn convert_video(input: &Path, output: &Path, target: &str, job: &Job) -> Result
     if job.is_cancelled() || good() {
         return result;
     }
-    encode_video(input, output, target, (false, false), job)
+    encode_video(
+        input,
+        output,
+        target,
+        (false, false),
+        (streams, H264::Processor),
+        job,
+    )
+}
+
+/// Who encodes H.264.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum H264 {
+    /// x264: works everywhere.
+    Processor,
+    /// NVIDIA's encoder, for long or large videos where it is much faster.
+    Nvidia,
+    /// For tests: arguments that make ffmpeg fail at once.
+    #[cfg(test)]
+    Broken,
 }
 
 fn encode_video(
@@ -765,6 +927,7 @@ fn encode_video(
     output: &Path,
     target: &str,
     (copy_video, copy_audio): (bool, bool),
+    (streams, encoder): (&Streams, H264),
     job: &Job,
 ) -> Result<()> {
     let mut command = ffmpeg(&[], input);
@@ -772,33 +935,59 @@ fn encode_video(
         command.args(["-c:v", "copy"]);
     } else {
         // H.264 cannot store odd sizes, and players expect 4:2:0 color in MP4.
-        command.args(match target {
+        let crop = "crop=trunc(iw/2)*2:trunc(ih/2)*2";
+        match target {
             // Real-time mode looks the same and is ten times faster.
-            "webm" => [
-                ["-c:v", "libvpx-vp9"],
-                ["-deadline", "realtime"],
-                ["-cpu-used", "6"],
-                ["-row-mt", "1"],
-                ["-tile-columns", "6"],
-            ]
-            .as_flattened(),
-            // The lower CRF makes up for the quality that the preset costs.
-            "mp4" => [
-                ["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"],
-                ["-c:v", "libx264"],
-                ["-preset", "veryfast"],
-                ["-crf", "21"],
-            ]
-            .as_flattened(),
-            "mkv" => [
-                ["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2"],
-                ["-c:v", "libx264"],
-                ["-preset", "veryfast"],
-                ["-crf", "21"],
-            ]
-            .as_flattened(),
-            _ => &["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2"],
-        });
+            "webm" => {
+                // VP9 keeps 10-bit and 4:4:4 pictures as they are, in profiles that
+                // many players and all browsers' hardware lack, and takes half as
+                // long again for them. The 8-bit picture at a higher CRF is no
+                // larger and looks better; alpha stays, and so does HDR, which shows
+                // bands with 8 bits.
+                let deep = streams.is_deep() && !streams.hdr;
+                if !streams.pixels.is_empty()
+                    && !streams.hdr
+                    && !streams.pixels.starts_with("yuva420p")
+                    && streams.pixels != "yuv420p"
+                {
+                    command.args(["-vf", "format=yuv420p"]);
+                }
+                command.args(["-c:v", "libvpx-vp9", "-deadline", "realtime"]);
+                command.args(["-cpu-used", "6", "-row-mt", "1", "-tile-columns", "6"]);
+                // 32 is the default, but an old ffmpeg takes a very low bit rate instead.
+                command.args(["-crf", if deep { "36" } else { "32" }, "-b:v", "0"]);
+            }
+            "mp4" | "mkv" => {
+                let filters = match target {
+                    "mp4" => format!("{crop},format=yuv420p"),
+                    _ => crop.to_string(),
+                };
+                command.args(["-vf", &filters]);
+                match encoder {
+                    // One quality at about the size of x264's veryfast CRF 21: the
+                    // fastest preset, because the next ones were no better.
+                    H264::Nvidia => command.args([
+                        "-c:v",
+                        "h264_nvenc",
+                        "-preset",
+                        "p1",
+                        "-rc",
+                        "constqp",
+                        "-qp",
+                        "26",
+                    ]),
+                    // The lower CRF makes up for the quality that the preset costs.
+                    H264::Processor => {
+                        command.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"])
+                    }
+                    #[cfg(test)]
+                    H264::Broken => command.args(["-c:v", "no_such_encoder"]),
+                };
+            }
+            _ => {
+                command.args(["-vf", crop]);
+            }
+        }
     }
     add_audio_codec(&mut command, target, copy_audio);
     run_ffmpeg(command, input, output, job)
@@ -824,6 +1013,14 @@ struct Streams {
     audio: String,
     /// Bits of a sample of lossless sound, or 0.
     bits: u32,
+    /// A picture without a presentation time, as in WMV and AVI: with B-frames the
+    /// copy plays them in the order they are stored.
+    untimed: bool,
+    hdr: bool,
+    width: u32,
+    height: u32,
+    /// Of the whole file, or 0.
+    seconds: f64,
 }
 
 impl Streams {
@@ -833,12 +1030,42 @@ impl Streams {
         // Not every container stores the rotation that phones add.
         !self.rotated
             && !self.trimmed
+            && !self.untimed
             && match target {
                 "mp4" => self.video == "h264" && self.pixels == "yuv420p",
                 "mkv" => matches!(self.video.as_str(), "h264" | "hevc" | "vp8" | "vp9" | "av1"),
                 "webm" => matches!(self.video.as_str(), "vp8" | "vp9" | "av1"),
                 _ => false,
             }
+    }
+
+    /// Whether the picture has more than 8 bits per color.
+    fn is_deep(&self) -> bool {
+        const DEEP: [&str; 10] = [
+            "9le", "9be", "10le", "10be", "12le", "12be", "14le", "14be", "16le", "16be",
+        ];
+        DEEP.iter().any(|suffix| self.pixels.ends_with(suffix))
+            || ["p010", "p012", "p016"]
+                .iter()
+                .any(|suffix| self.pixels.ends_with(suffix))
+    }
+
+    /// Whether NVIDIA's encoder would save time: it takes about 0.15 s to start, which
+    /// a short clip never makes up, and it fails above 4096 pixels. Needs 8-bit
+    /// 4:2:0 for Matroska, which is not converted there. Measured on an RTX 3060:
+    /// 2 minutes of 1080p HEVC to MP4 25 s against 7.8 s, 10 s of 4K 5.6 s
+    /// against 2.1 s, 10 s of 1080p 1.6 s against 0.9 s.
+    fn card_pays_off(&self, target: &str) -> bool {
+        const MIN_PIXEL_SECONDS: f64 = 1920.0 * 1080.0 * 4.0;
+        let (width, height) = (f64::from(self.width), f64::from(self.height));
+        let fits = match target {
+            "mp4" => true,
+            "mkv" => matches!(self.pixels.as_str(), "yuv420p" | "yuvj420p"),
+            _ => false,
+        };
+        fits && (160.0..=4096.0).contains(&width)
+            && (160.0..=4096.0).contains(&height)
+            && width * height * self.seconds >= MIN_PIXEL_SECONDS
     }
 
     fn audio_fits(&self, target: &str) -> bool {
@@ -861,8 +1088,10 @@ fn probe(input: &Path) -> Option<Streams> {
         .args(["-v", "error", "-of", "json"])
         .args(["-read_intervals", "%+#20", "-show_entries"])
         .arg(
-            "stream=codec_type,codec_name,pix_fmt,bits_per_raw_sample:stream_side_data=rotation\
-             :stream_disposition=attached_pic:packet=codec_type,pts_time",
+            "stream=index,codec_type,codec_name,pix_fmt,width,height,color_transfer\
+             ,bits_per_raw_sample\
+             :stream_side_data=rotation:stream_disposition=attached_pic\
+             :packet=codec_type,stream_index,pts_time:format=duration",
         )
         .arg(input)
         .stderr(Stdio::null())
@@ -915,6 +1144,33 @@ fn parse_streams(json: &[u8]) -> Option<Streams> {
             }),
         audio: text(audio, "codec_name"),
         bits: text(audio, "bits_per_raw_sample").parse().unwrap_or(0),
+        untimed: json["packets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            // Not the cover art, which has no times.
+            .filter(|packet| {
+                packet["codec_type"] == "video"
+                    && video.is_none_or(|video| {
+                        video["index"].is_null() || video["index"] == packet["stream_index"]
+                    })
+            })
+            .any(|packet| {
+                packet["pts_time"]
+                    .as_str()
+                    .is_none_or(|time| time.parse::<f64>().is_err())
+            }),
+        hdr: is_hdr_transfer(video.and_then(|video| video["color_transfer"].as_str())),
+        width: video
+            .and_then(|video| video["width"].as_u64())
+            .map_or(0, |v| v as u32),
+        height: video
+            .and_then(|video| video["height"].as_u64())
+            .map_or(0, |v| v as u32),
+        seconds: json["format"]["duration"]
+            .as_str()
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or(0.0),
     })
 }
 
@@ -1018,6 +1274,10 @@ fn parse_hdr(json: &[u8]) -> bool {
         .flatten()
         .find(|stream| stream["disposition"]["attached_pic"] != 1);
     let transfer = main.and_then(|stream| stream["color_transfer"].as_str());
+    is_hdr_transfer(transfer)
+}
+
+fn is_hdr_transfer(transfer: Option<&str>) -> bool {
     matches!(transfer, Some("smpte2084" | "arib-std-b67"))
 }
 
@@ -1233,6 +1493,9 @@ mod tests {
         );
         let wav = convert(&flac, "b.wav");
         assert_eq!(value(&wav, "stream=codec_name"), "pcm_s24le");
+        let film = make(&["-c:a", "pcm_f32le"], "c.mov");
+        let wav = convert(&film, "c.wav");
+        assert_eq!(value(&wav, "stream=codec_name"), "pcm_f32le");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1629,6 +1892,188 @@ mod tests {
         assert_eq!(parse_streams(two).unwrap(), Streams::default());
     }
 
+    /// The pixel format and the first video of a file, as ffprobe reports them.
+    fn pixels_and_codec(path: &Path) -> (String, String) {
+        let output = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0"])
+            .args([
+                "-show_entries",
+                "stream=codec_name,pix_fmt",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (codec, pixels) = text.trim().split_once(',').unwrap_or_default();
+        (codec.to_string(), pixels.to_string())
+    }
+
+    #[test]
+    fn a_picture_without_times_is_not_copied() {
+        let json = br#"{"packets": [{"codec_type": "video", "pts_time": "N/A"}],
+            "streams": [{"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p"}]}"#;
+        let streams = parse_streams(json).unwrap();
+        assert!(streams.untimed && !streams.video_fits("mkv") && !streams.video_fits("mp4"));
+        let timed = br#"{"packets": [{"codec_type": "video", "pts_time": "0.000000"},
+            {"codec_type": "audio", "pts_time": "N/A"}],
+            "streams": [{"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p"}]}"#;
+        assert!(parse_streams(timed).unwrap().video_fits("mp4"));
+
+        // H.264 with B-frames in WMV: the copy came out with the pictures in the
+        // order of the file (VMAF 49 against 92 when encoded).
+        let dir = temp_dir("untimed");
+        let video = dir.join("bframes.wmv");
+        if !ffmpeg_makes(
+            "-f lavfi -i testsrc2=d=2:s=320x240:r=25 -c:v libx264 -bf 3 -pix_fmt yuv420p",
+            &video,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let streams = probe(&video).unwrap();
+        assert!(streams.untimed && !streams.video_fits("mp4"), "{streams:?}");
+        convert(&video, &dir.join("bframes.mp4")).unwrap();
+        let output = dir.join("bframes.mp4");
+        let order = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v", "-show_entries"])
+            .args(["packet=pts_time,dts_time", "-of", "csv=p=0"])
+            .arg(&output)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&order.stdout);
+        // Encoded again, so the pictures are reordered: some picture shows later
+        // than it is decoded.
+        assert!(
+            text.lines().any(|line| {
+                let (pts, dts) = line.split_once(',').unwrap_or_default();
+                pts.parse::<f64>().unwrap_or(0.0) > dts.parse::<f64>().unwrap_or(0.0) + 0.001
+            }),
+            "{text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_card_is_for_long_or_large_videos() {
+        let video = |pixels: &str, (width, height): (u32, u32), seconds| Streams {
+            pixels: pixels.into(),
+            width,
+            height,
+            seconds,
+            ..Streams::default()
+        };
+        assert!(video("yuv420p", (1920, 1080), 10.0).card_pays_off("mp4"));
+        assert!(video("yuv420p", (3840, 2160), 3.0).card_pays_off("mkv"));
+        // Start-up costs more than it saves.
+        assert!(!video("yuv420p", (1920, 1080), 2.0).card_pays_off("mp4"));
+        assert!(!video("yuv420p", (1280, 720), 3.0).card_pays_off("mp4"));
+        // Unknown length, too large for the encoder, not 8-bit 4:2:0 in Matroska,
+        // WebM.
+        assert!(!video("yuv420p", (1920, 1080), 0.0).card_pays_off("mp4"));
+        assert!(!video("yuv420p", (7680, 4320), 60.0).card_pays_off("mp4"));
+        assert!(!video("yuv420p10le", (1920, 1080), 60.0).card_pays_off("mkv"));
+        assert!(video("yuv420p10le", (1920, 1080), 60.0).card_pays_off("mp4"));
+        assert!(!video("yuv420p", (1920, 1080), 60.0).card_pays_off("webm"));
+    }
+
+    #[test]
+    fn a_failing_card_falls_back_to_the_processor() {
+        let dir = temp_dir("card-fallback");
+        let video = dir.join("in.mkv");
+        if !ffmpeg_makes(
+            "-f lavfi -i testsrc2=d=1:s=320x240:r=25 -c:v mpeg4 -q:v 3",
+            &video,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let streams = probe(&video).unwrap();
+        for target in ["mp4", "mkv"] {
+            let output = dir.join(format!("out.{target}"));
+            convert_video_on(
+                &video,
+                &output,
+                target,
+                &Job::default(),
+                &streams,
+                H264::Broken,
+            )
+            .unwrap();
+            assert_eq!(pixels_and_codec(&output).0, "h264");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Only where the card's encoder works; otherwise there is nothing to test.
+    #[test]
+    fn the_cards_encoder_makes_h264() {
+        let dir = temp_dir("card-encoder");
+        let video = dir.join("in.mkv");
+        if !Path::new("/proc/driver/nvidia/version").exists()
+            || !ffmpeg_makes(
+                "-f lavfi -i testsrc2=d=1:s=640x360:r=25 -c:v h264_nvenc -pix_fmt yuv420p",
+                &dir.join("probe.mp4"),
+            )
+            || !ffmpeg_makes(
+                "-f lavfi -i testsrc2=d=1:s=640x360:r=25 -c:v mpeg4 -q:v 3",
+                &video,
+            )
+        {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let streams = probe(&video).unwrap();
+        for target in ["mp4", "mkv"] {
+            let output = dir.join(format!("out.{target}"));
+            convert_video_on(
+                &video,
+                &output,
+                target,
+                &Job::default(),
+                &streams,
+                H264::Nvidia,
+            )
+            .unwrap();
+            assert_eq!(
+                pixels_and_codec(&output),
+                ("h264".to_string(), "yuv420p".to_string())
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webm_is_8_bit_where_the_source_is_not() {
+        let dir = temp_dir("webm-bits");
+        let video = dir.join("deep.mkv");
+        if !ffmpeg_makes(
+            "-f lavfi -i testsrc2=d=1:s=160x120:r=25 -c:v libx265 -pix_fmt yuv420p10le",
+            &video,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(probe(&video).unwrap().is_deep());
+        convert(&video, &dir.join("deep.webm")).unwrap();
+        assert_eq!(
+            pixels_and_codec(&dir.join("deep.webm")),
+            ("vp9".to_string(), "yuv420p".to_string())
+        );
+        // HDR keeps its 10 bits.
+        let hdr = dir.join("hdr.mkv");
+        if ffmpeg_makes(
+            "-f lavfi -i testsrc2=d=1:s=160x120:r=25 -vf setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc -c:v libx265 -pix_fmt yuv420p10le",
+            &hdr,
+        ) && probe(&hdr).unwrap().hdr
+        {
+            convert(&hdr, &dir.join("hdr.webm")).unwrap();
+            assert_eq!(pixels_and_codec(&dir.join("hdr.webm")).1, "yuv420p10le");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn videos_with_a_thumbnail_are_copied() {
         let dir = temp_dir("thumbnail");
@@ -1771,6 +2216,95 @@ mod tests {
             image::open(dir.join("plain.webp")).unwrap().dimensions(),
             (16, 16)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lossless_webps_are_refused_one_pixel_later() {
+        let dir = temp_dir("huge-lossless-webp");
+        let (input, output) = (dir.join("wide.png"), dir.join("wide.webp"));
+        DynamicImage::new_rgb8(16384, 1).save(&input).unwrap();
+        convert(&input, &output).unwrap();
+        // The `image` crate cannot read 16384 pixels of its own, libwebp can.
+        let decoded = crate::webp_decode::decode(&fs::read(&output).unwrap()).unwrap();
+        assert_eq!(decoded.dimensions(), (16384, 1));
+        DynamicImage::new_rgb8(16385, 1).save(&input).unwrap();
+        let err = convert(&input, &output).unwrap_err();
+        assert_eq!(err.to_string(), "The picture is too large for a WebP.");
+        assert!(!output.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transparent_tiffs_say_that_the_fourth_sample_is_alpha() {
+        use tiff::decoder::Decoder;
+        use tiff::tags::Tag;
+        let dir = temp_dir("tiff-alpha");
+        let profile = fake_profile();
+        for (name, bits16) in [("a8.png", false), ("a16.png", true)] {
+            let input = dir.join(name);
+            if bits16 {
+                let image = image::ImageBuffer::from_fn(9, 7, |x, y| {
+                    Rgba([x as u16 * 7000, y as u16 * 9000, 500, 20_000])
+                });
+                DynamicImage::ImageRgba16(image).save(&input).unwrap();
+            } else {
+                let image = image::RgbaImage::from_fn(9, 7, |x, y| {
+                    Rgba([x as u8 * 20, y as u8 * 30, 5, 99])
+                });
+                DynamicImage::ImageRgba8(image).save(&input).unwrap();
+            }
+            let output = dir.join(format!("{name}.tiff"));
+            convert(&input, &output).unwrap();
+            let mut decoder = Decoder::new(File::open(&output).unwrap()).unwrap();
+            // 2: unassociated alpha. Without the tag, other programs show the picture opaque.
+            assert_eq!(
+                decoder.get_tag_u16_vec(Tag::ExtraSamples).unwrap(),
+                [2],
+                "{name}"
+            );
+            let (before, after) = (image::open(&input).unwrap(), image::open(&output).unwrap());
+            assert_eq!(before.color(), after.color(), "{name}");
+            assert_eq!(before.as_bytes(), after.as_bytes(), "{name}");
+        }
+        // And the color profile still goes in.
+        let input = dir.join("profile.png");
+        let image = image::RgbaImage::from_fn(8, 8, |x, y| Rgba([x as u8, y as u8, 1, 128]));
+        let mut encoder = PngEncoder::new(File::create(&input).unwrap());
+        encoder.set_icc_profile(profile.clone()).unwrap();
+        image.write_with_encoder(encoder).unwrap();
+        let output = dir.join("profile.tiff");
+        convert(&input, &output).unwrap();
+        let bytes = fs::read(&output).unwrap();
+        assert!(bytes.windows(profile.len()).any(|part| part == profile));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_and_cut_off_pictures_say_so_and_leave_nothing() {
+        let dir = temp_dir("cut-off");
+        for target in ["png", "jpg", "webp", "bmp", "gif", "tiff"] {
+            noise(64, 48)
+                .save(dir.join(format!("whole.{target}")))
+                .unwrap();
+            let bytes = fs::read(dir.join(format!("whole.{target}"))).unwrap();
+            for (label, content) in [("empty", &bytes[..0]), ("half", &bytes[..bytes.len() / 2])] {
+                let input = dir.join(format!("{label}.{target}"));
+                fs::write(&input, content).unwrap();
+                let output = dir.join(format!("{label}-{target}.out.png"));
+                // JPEG and TIFF show what there is of a cut-off picture, so only say that
+                // nothing is left behind when it is an error.
+                match convert(&input, &output) {
+                    Ok(()) => assert!(label == "half", "{target}"),
+                    Err(err) => {
+                        assert!(!output.exists(), "{label} {target}");
+                        if label == "empty" {
+                            assert!(err.to_string().contains("empty"), "{target}: {err:#}");
+                        }
+                    }
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

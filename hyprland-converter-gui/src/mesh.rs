@@ -7,6 +7,7 @@
 //! Geometry only: materials and textures are intentionally not carried over.
 
 use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -118,8 +119,28 @@ pub fn load(path: &Path) -> Result<Mesh> {
     Ok(mesh)
 }
 
+/// The whole file. A big one is read in pieces by several threads, which is
+/// faster when it is in the cache of the system (a file that was just saved or
+/// downloaded) and keeps a fast disk busy.
+pub(crate) fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    const PARALLEL_FROM: u64 = 32 << 20;
+    const PIECE: usize = 8 << 20;
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size < PARALLEL_FROM {
+        return std::fs::read(path);
+    }
+    let mut bytes = vec![0; size as usize];
+    bytes
+        .par_chunks_mut(PIECE)
+        .enumerate()
+        .try_for_each(|(n, piece)| file.read_exact_at(piece, (n * PIECE) as u64))?;
+    Ok(bytes)
+}
+
 fn load_obj(path: &Path) -> Result<Mesh> {
-    let read = || obj::parse(&std::fs::read(path)?);
+    let read = || obj::parse(&read_file(path)?);
     let obj = read().with_context(|| format!("Could not read OBJ {}", path.display()))?;
     Ok(Mesh {
         positions: obj.positions,
@@ -129,7 +150,7 @@ fn load_obj(path: &Path) -> Result<Mesh> {
 }
 
 fn load_stl(path: &Path) -> Result<Mesh> {
-    let read = || stl::parse(&std::fs::read(path)?);
+    let read = || stl::parse(&read_file(path)?);
     let (positions, indices) =
         read().with_context(|| format!("Could not read STL {}", path.display()))?;
     Ok(Mesh {
@@ -140,7 +161,7 @@ fn load_stl(path: &Path) -> Result<Mesh> {
 }
 
 fn load_ply(path: &Path) -> Result<Mesh> {
-    let read = || ply::parse(&std::fs::read(path)?);
+    let read = || ply::parse(&read_file(path)?);
     let ply = read().with_context(|| format!("Could not read PLY {}", path.display()))?;
     Ok(Mesh {
         positions: ply.positions,
@@ -192,9 +213,11 @@ fn normal_matrix(matrix: &Mat4) -> ([[f32; 3]; 3], bool) {
 fn load_gltf(path: &Path) -> Result<Mesh> {
     // Skips the textures, which are not converted and may be missing.
     let read = || {
-        let gltf::Gltf { document, blob } = gltf::Gltf::open(path)?;
+        let file = std::io::BufReader::new(File::open(path)?);
+        let gltf::Gltf { document, blob } = gltf::Gltf::from_reader_without_validation(file)?;
+        check(&document)?;
         let buffers = gltf::import_buffers(&document, path.parent(), blob)?;
-        gltf::Result::Ok((document, buffers))
+        anyhow::Ok((document, buffers))
     };
     let (document, buffers) =
         read().with_context(|| format!("Could not read glTF {}", path.display()))?;
@@ -223,13 +246,72 @@ fn load_gltf(path: &Path) -> Result<Mesh> {
     Ok(mesh)
 }
 
+/// What the `gltf` crate checks when it opens a file, except the bounds of the
+/// positions (`min` and `max`): the format asks for them, many programs leave
+/// them out, and nothing here needs them.
+fn check(document: &gltf::Document) -> Result<()> {
+    use gltf::json::validation::{Error, Validate};
+    let root = document.as_json();
+    let mut errors = Vec::new();
+    root.validate(root, gltf::json::Path::new, &mut |path, error| {
+        let path = path().to_string();
+        if !(matches!(error, Error::Missing) && (path.ends_with(".min") || path.ends_with(".max")))
+        {
+            errors.push(format!("{path}: {error}"));
+        }
+    });
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("invalid glTF: {}", errors.join("; "))
+    }
+}
+
+/// The numbers of an attribute of three components, which `KHR_mesh_quantization`
+/// lets be 8 or 16 bits wide, as the reader of the crate gives only floats.
+fn read_vec3(
+    primitive: &gltf::Primitive<'_>,
+    semantic: &gltf::Semantic,
+    buffers: &[gltf::buffer::Data],
+) -> Option<Vec<[f32; 3]>> {
+    use gltf::accessor::{DataType, Dimensions, Iter};
+    let accessor = primitive.get(semantic)?;
+    if accessor.dimensions() != Dimensions::Vec3 {
+        return None;
+    }
+    let get = |buffer: gltf::Buffer<'_>| Some(buffers[buffer.index()].0.as_slice());
+    let normalized = accessor.normalized();
+    // Signed numbers reach -1 at their lowest value minus one, as the format says.
+    let scale = |value: f32, top: f32, low: bool| match (normalized, low) {
+        (false, _) => value,
+        (true, true) => (value / top).max(-1.0),
+        (true, false) => value / top,
+    };
+    Some(match accessor.data_type() {
+        DataType::F32 => Iter::<[f32; 3]>::new(accessor, get)?.collect(),
+        DataType::I8 => Iter::<[i8; 3]>::new(accessor, get)?
+            .map(|v| v.map(|c| scale(f32::from(c), 127.0, true)))
+            .collect(),
+        DataType::U8 => Iter::<[u8; 3]>::new(accessor, get)?
+            .map(|v| v.map(|c| scale(f32::from(c), 255.0, false)))
+            .collect(),
+        DataType::I16 => Iter::<[i16; 3]>::new(accessor, get)?
+            .map(|v| v.map(|c| scale(f32::from(c), 32767.0, true)))
+            .collect(),
+        DataType::U16 => Iter::<[u16; 3]>::new(accessor, get)?
+            .map(|v| v.map(|c| scale(f32::from(c), 65535.0, false)))
+            .collect(),
+        DataType::U32 => return None,
+    })
+}
+
 /// The triangles of a primitive. Points, lines and anything else give none.
 /// Strips and fans lose the degenerate triangles that only join their parts.
-fn triangles(mode: gltf::mesh::Mode, indices: &[u32]) -> Vec<[u32; 3]> {
+fn triangles(mode: gltf::mesh::Mode, indices: &[u32]) -> Cow<'_, [[u32; 3]]> {
     use gltf::mesh::Mode;
     let proper = |&[a, b, c]: &[u32; 3]| a != b && b != c && a != c;
     match mode {
-        Mode::Triangles => indices.as_chunks::<3>().0.to_vec(),
+        Mode::Triangles => Cow::Borrowed(indices.as_chunks::<3>().0),
         Mode::TriangleStrip => indices
             .windows(3)
             .enumerate()
@@ -242,14 +324,16 @@ fn triangles(mode: gltf::mesh::Mode, indices: &[u32]) -> Vec<[u32; 3]> {
                 }
             })
             .filter(proper)
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
         Mode::TriangleFan => indices
             .windows(2)
             .skip(1)
             .map(|w| [indices[0], w[0], w[1]])
             .filter(proper)
-            .collect(),
-        _ => Vec::new(),
+            .collect::<Vec<_>>()
+            .into(),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
@@ -270,15 +354,14 @@ fn collect_node(
     if let Some(gltf_mesh) = node.mesh() {
         for primitive in gltf_mesh.primitives() {
             let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
-            let Some(positions) = reader.read_positions() else {
-                continue;
-            };
-            let positions: Vec<[f32; 3]> = positions.collect();
+            // The reader of the crate panics on numbers that are not floats.
+            let positions: Vec<[f32; 3]> =
+                read_vec3(&primitive, &gltf::Semantic::Positions, buffers).unwrap_or_default();
             if positions.is_empty() {
                 continue;
             }
 
-            let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(|n| n.collect());
+            let normals = read_vec3(&primitive, &gltf::Semantic::Normals, buffers);
             let indices: Vec<u32> = match reader.read_indices() {
                 Some(indices) => indices.into_u32().collect(),
                 None => (0..positions.len() as u32).collect(),
@@ -290,20 +373,21 @@ fn collect_node(
 
             let base = mesh.positions.len() as u32;
             mesh.positions
-                .extend(positions.into_iter().map(|p| transform_point(&world, p)));
+                .par_extend(positions.par_iter().map(|p| transform_point(&world, *p)));
             if let Some(normals) = normals
                 && normals.len() == mesh.positions.len() - base as usize
             {
                 let [x, y, z] = for_normals;
-                mesh.normals.extend(normals.into_iter().map(|n| {
+                mesh.normals.par_extend(normals.par_iter().map(|n| {
                     normalize([0, 1, 2].map(|i| x[i] * n[0] + y[i] * n[1] + z[i] * n[2]))
                 }));
             }
             // Mirroring turns triangles inside out; swap two corners to undo it.
-            mesh.indices.extend(triangles.into_iter().map(|[a, b, c]| {
-                let [b, c] = if mirrored { [c, b] } else { [b, c] };
-                [base + a, base + b, base + c]
-            }));
+            mesh.indices
+                .par_extend(triangles.par_iter().map(|&[a, b, c]| {
+                    let [b, c] = if mirrored { [c, b] } else { [b, c] };
+                    [base + a, base + b, base + c]
+                }));
         }
     }
 
@@ -335,41 +419,127 @@ pub fn write(mesh: &mut Mesh, output: &Path, target: &str) -> Result<()> {
 fn write_obj(mesh: &Mesh, output: &Path) -> Result<()> {
     let file =
         File::create(output).with_context(|| format!("Could not create {}", output.display()))?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(1 << 20, file);
 
     writeln!(writer, "# Converted by Hyprland Converter")?;
-    write_lines(&mut writer, &mesh.positions, |out, [x, y, z]| {
-        writeln!(out, "v {x} {y} {z}")
+    write_lines(&mut writer, &mesh.positions, |text, position| {
+        text.vector(b"v ", position)
     })?;
-    write_lines(&mut writer, &mesh.normals, |out, [x, y, z]| {
-        writeln!(out, "vn {x} {y} {z}")
+    write_lines(&mut writer, &mesh.normals, |text, normal| {
+        text.vector(b"vn ", normal)
     })?;
-    write_lines(&mut writer, &mesh.indices, |out, corners| {
-        let [a, b, c] = corners.map(|index| index + 1);
-        writeln!(out, "f {a}//{a} {b}//{b} {c}//{c}")
+    write_lines(&mut writer, &mesh.indices, |text, corners| {
+        text.out.push(b'f');
+        for index in corners {
+            text.out.push(b' ');
+            let digits = text.int.format(index + 1).as_bytes();
+            text.out.extend_from_slice(digits);
+            text.out.extend_from_slice(b"//");
+            text.out.extend_from_slice(digits);
+        }
+        text.out.push(b'\n');
     })?;
     writer.flush()?;
     Ok(())
 }
 
-/// Formats on all cores, because turning numbers into text is slow.
-fn write_lines<T: Sync>(
-    writer: &mut impl Write,
-    items: &[T],
-    line: impl Fn(&mut Vec<u8>, &T) -> std::io::Result<()> + Sync,
-) -> Result<()> {
-    let parts: Vec<Vec<u8>> = items
-        .par_chunks(1 << 14)
-        .map(|items| {
-            let mut text = Vec::with_capacity(items.len() * 40);
-            items.iter().try_for_each(|item| line(&mut text, item))?;
-            Ok(text)
-        })
-        .collect::<std::io::Result<_>>()?;
-    for part in parts {
-        writer.write_all(&part)?;
+/// A piece of a text file that is being written, with the buffers that turn
+/// numbers into digits much faster than `write!` does.
+struct Text {
+    out: Vec<u8>,
+    float: zmij::Buffer,
+    int: itoa::Buffer,
+}
+
+impl Text {
+    /// The shortest text that reads back as the same number, as `{}` writes it.
+    fn float(&mut self, value: f32) {
+        if value.is_finite() {
+            let digits = self.float.format_finite(value).as_bytes();
+            // Large and small numbers are written with an exponent, and whole
+            // ones with `.0`; plain decimals everywhere are what is wanted.
+            if !digits.contains(&b'e') {
+                self.out
+                    .extend_from_slice(digits.strip_suffix(b".0").unwrap_or(digits));
+                return;
+            }
+        }
+        let _ = write!(self.out, "{value}");
     }
-    Ok(())
+
+    /// A line: the keyword (with its space) and three numbers.
+    fn vector(&mut self, keyword: &[u8], [x, y, z]: &[f32; 3]) {
+        self.out.extend_from_slice(keyword);
+        self.float(*x);
+        self.out.push(b' ');
+        self.float(*y);
+        self.out.push(b' ');
+        self.float(*z);
+        self.out.push(b'\n');
+    }
+}
+
+/// Formats on all cores, because turning numbers into text is slow. The
+/// pieces are written in order while the next ones are being made, so the file
+/// takes about as long as the longer of the two, and its text is never all in
+/// memory at once.
+fn write_lines<T: Sync>(
+    writer: &mut (impl Write + Send),
+    items: &[T],
+    line: impl Fn(&mut Text, &T) + Sync,
+) -> Result<()> {
+    const PIECE: usize = 1 << 14;
+    // Pieces that are made together.
+    let window = rayon::current_num_threads().max(1) * 4 * PIECE;
+    let format = |items: &[T]| -> Vec<Vec<u8>> {
+        items
+            .par_chunks(PIECE)
+            .map(|items| {
+                let mut text = Text {
+                    out: Vec::with_capacity(items.len() * 40),
+                    float: zmij::Buffer::new(),
+                    int: itoa::Buffer::new(),
+                };
+                items.iter().for_each(|item| line(&mut text, item));
+                text.out
+            })
+            .collect()
+    };
+    if items.len() <= window {
+        for part in format(items) {
+            writer.write_all(&part)?;
+        }
+        return Ok(());
+    }
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(2);
+    let mut result = Ok(());
+    // A thread of its own: one of the pool would wait for the others, for ever when
+    // the computer has only one.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for items in items.chunks(window) {
+                // Ends when the writing has failed and nobody listens.
+                if sender.send(format(items)).is_err() {
+                    break;
+                }
+            }
+            drop(sender);
+        });
+        for parts in receiver.iter() {
+            for part in parts {
+                if let Err(err) = writer.write_all(&part) {
+                    result = Err(err);
+                    break;
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+        // Lets the maker stop if it is waiting.
+        drop(receiver);
+    });
+    Ok(result?)
 }
 
 fn write_stl(mesh: &Mesh, output: &Path) -> Result<()> {
@@ -781,5 +951,202 @@ mod tests {
                 assert_eq!(loaded.normals, mesh.normals);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gltf_and_text_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hc-mesh-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A GLB file: the JSON and the binary part.
+    fn glb(json: &serde_json::Value, binary: &[u8]) -> Vec<u8> {
+        let mut json = serde_json::to_vec(json).unwrap();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut binary = binary.to_vec();
+        binary.resize(binary.len().next_multiple_of(4), 0);
+        let total = 12 + 8 + json.len() + 8 + binary.len();
+        let mut file = Vec::new();
+        file.extend(0x4654_6C67_u32.to_le_bytes());
+        file.extend(2_u32.to_le_bytes());
+        file.extend((total as u32).to_le_bytes());
+        file.extend((json.len() as u32).to_le_bytes());
+        file.extend(0x4E4F_534A_u32.to_le_bytes());
+        file.extend(json);
+        file.extend((binary.len() as u32).to_le_bytes());
+        file.extend(0x004E_4942_u32.to_le_bytes());
+        file.extend(binary);
+        file
+    }
+
+    fn two_triangles(accessor: serde_json::Value, node: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [node],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+            "accessors": [accessor, {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 24},
+                            {"buffer": 0, "byteOffset": 24, "byteLength": 12}],
+            "buffers": [{"byteLength": 36}]
+        })
+    }
+
+    fn indices() -> Vec<u8> {
+        [0_u16, 1, 2, 2, 1, 3]
+            .iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn quantized_positions_are_read_and_the_node_scales_them() {
+        let dir = temp_dir("quantized");
+        // 16-bit numbers that stand for 0 to 1, as `KHR_mesh_quantization` has them.
+        let corners: [[i16; 3]; 4] = [[0, 0, 0], [32767, 0, 0], [0, 32767, 0], [32767, 32767, 0]];
+        let mut binary: Vec<u8> = corners
+            .iter()
+            .flatten()
+            .flat_map(|n| n.to_le_bytes())
+            .collect();
+        binary.extend(indices());
+        let json = two_triangles(
+            serde_json::json!({"bufferView": 0, "componentType": 5122, "normalized": true,
+                "count": 4, "type": "VEC3"}),
+            serde_json::json!({"mesh": 0, "scale": [10.0, 10.0, 10.0], "translation": [1.0, 2.0, 3.0]}),
+        );
+        let path = dir.join("quantized.glb");
+        std::fs::write(&path, glb(&json, &binary)).unwrap();
+        let mesh = load(&path).unwrap();
+        assert_eq!(
+            mesh.positions,
+            [
+                [1.0, 2.0, 3.0],
+                [11.0, 2.0, 3.0],
+                [1.0, 12.0, 3.0],
+                [11.0, 12.0, 3.0]
+            ]
+        );
+        assert_eq!(mesh.indices, [[0, 1, 2], [2, 1, 3]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_positions_without_bounds_load() {
+        let dir = temp_dir("sparse");
+        // Nothing but zeros, with two corners moved by a sparse accessor; there
+        // are no `min` and `max`, which the format asks for and files omit.
+        let mut binary: Vec<u8> = [1_u16, 3, 0, 0]
+            .iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect();
+        binary.truncate(4);
+        binary.extend(
+            [[1.0_f32, 0.0, 0.0], [1.0, 1.0, 0.0]]
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes()),
+        );
+        binary.extend(indices());
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+            "accessors": [
+                {"componentType": 5126, "count": 4, "type": "VEC3",
+                 "sparse": {"count": 2, "indices": {"bufferView": 0, "componentType": 5123},
+                            "values": {"bufferView": 1}}},
+                {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 4},
+                            {"buffer": 0, "byteOffset": 4, "byteLength": 24},
+                            {"buffer": 0, "byteOffset": 28, "byteLength": 12}],
+            "buffers": [{"byteLength": 40}]
+        });
+        let path = dir.join("sparse.glb");
+        std::fs::write(&path, glb(&json, &binary)).unwrap();
+        let mesh = load(&path).unwrap();
+        assert_eq!(
+            mesh.positions,
+            [[0.0; 3], [1.0, 0.0, 0.0], [0.0; 3], [1.0, 1.0, 0.0]]
+        );
+
+        // A real mistake in the file is still an error.
+        let mut broken = json.clone();
+        broken["accessors"][1]["bufferView"] = serde_json::json!(9);
+        std::fs::write(&path, glb(&broken, &binary)).unwrap();
+        assert!(load(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn big_files_are_read_whole_in_pieces() {
+        let dir = temp_dir("bigread");
+        let bytes: Vec<u8> = (0..(33_u32 << 20)).map(|n| ((n * 7) >> 3) as u8).collect();
+        let path = dir.join("big.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_file(&path).unwrap() == bytes);
+        std::fs::write(&path, b"short").unwrap();
+        assert_eq!(read_file(&path).unwrap(), b"short");
+        assert!(read_file(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_texts_are_written_with_one_processor() {
+        // The maker of the text must not wait for the only thread there is.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let items: Vec<u32> = (0..300_000).collect();
+        let mut out = Vec::new();
+        pool.install(|| {
+            write_lines(&mut out, &items, |text, item| {
+                text.out
+                    .extend_from_slice(text.int.format(*item).as_bytes());
+                text.out.push(b'\n');
+            })
+        })
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.lines()
+                .map(|line| line.parse::<u32>().unwrap())
+                .eq(items)
+        );
+    }
+
+    #[test]
+    fn obj_text_has_the_shortest_numbers_and_reads_back() {
+        let positions = [
+            [0.0, -0.0, 5.0],
+            [1.5e-7, 123456789.0, 3.4e38],
+            [0.1, 16777216.0, -2.5],
+        ];
+        let mesh = Mesh {
+            positions: positions.to_vec(),
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![[0, 1, 2]],
+        };
+        let dir = temp_dir("objtext");
+        let path = dir.join("m.obj");
+        write_obj(&mesh, &path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        // The same text that `{}` gives, also for the large and small numbers.
+        for [x, y, z] in positions {
+            assert!(
+                text.contains(&format!("v {x} {y} {z}\n")),
+                "{x} {y} {z}: {text}"
+            );
+        }
+        assert!(text.contains("f 1//1 2//2 3//3\n"));
+        let back = load(&path).unwrap();
+        assert_eq!(back.indices, [[0, 1, 2]]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

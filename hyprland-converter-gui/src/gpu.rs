@@ -226,6 +226,34 @@ pub fn lock_card() -> Option<Flock<File>> {
     lock_in(&crate::daemon::runtime_dir())
 }
 
+/// The turn on the card, only if nobody has it and nobody waits for it: for work
+/// that is as good on the processor, like the card's video encoder, which must
+/// not hold up an upscaling or take its turn.
+pub fn try_lock_card() -> Option<Flock<File>> {
+    if cfg!(test) {
+        return None;
+    }
+    try_lock_in(&crate::daemon::runtime_dir())
+}
+
+fn try_lock_in(folder: &Path) -> Option<Flock<File>> {
+    // Whoever waits holds the turnstile: do not go before them.
+    let turnstile = try_lock_file(&folder.join("hyprland-converter.next"))?;
+    let card = try_lock_file(&folder.join("hyprland-converter.card"));
+    drop(turnstile);
+    card
+}
+
+fn try_lock_file(path: &Path) -> Option<Flock<File>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).ok()
+}
+
 /// `flock` wakes the one that waits, but the program that let go asks again
 /// before the other is awake: a long video would starve a picture that the user
 /// wants meanwhile. So there is a turnstile: whoever waits for the card holds the

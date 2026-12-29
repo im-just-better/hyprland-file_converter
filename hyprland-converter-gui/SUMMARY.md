@@ -108,6 +108,8 @@ It ships as a self-contained AppImage.
 | `window.rs`, `raster.rs` | the window, and drawing it on the CPU |
 | `picker.rs` | the *Convert a file…* dialog |
 | `convert.rs`, `gif.rs`, `mesh.rs`, `obj.rs`, `ply.rs`, `stl.rs`, `youtube.rs` | conversions and downloads |
+| `webp_decode.rs`, `lzw.rs`, `bits.rs` | WebP pictures by libwebp, the compression of still GIFs |
+| `dedupe.rs`, `number.rs`, `polygon.rs` | 3D models: merging equal vertices, reading numbers, cutting polygons |
 | `job.rs` | running ffmpeg and yt-dlp: progress, errors, cancelling, several programs at once |
 | `gpu.rs` | what is known of a graphics card, which one to use, and the turn on it |
 | `vulkan.rs`, `assets/shaders/` | our own upscaling engine for cards with matrix cores |
@@ -365,7 +367,14 @@ the wheel uses a file the user has copied. Holding Alt over a wheel opens nothin
     streams that fit the new container. Rotated, trimmed and very old files are
     encoded, and so is a copy whose length is off. WebM uses VP9's real-time mode
     and H.264 the `veryfast` preset with a lower CRF: measured quality stays
-    about the same.
+    about the same. A picture without times (H.264 in WMV or AVI) is never copied:
+    the copy plays B-frames in stored order. WebM from 10-bit or 4:4:4 sources
+    becomes 8-bit 4:2:0 at CRF 36 (profile 0 plays everywhere, and is faster), except
+    HDR, which would show bands. Where
+    NVIDIA's driver is loaded and the card is free (`gpu::try_lock_card`, without
+    waiting), MP4 and Matroska of 4 seconds of 1080p or more are encoded with
+    `h264_nvenc` (`p1`, constant QP 26): 2.5 to 3 times as fast on long videos,
+    the size within 20% either way; if ffmpeg fails, x264 does it again.
 12. **GIF colors.** `gif.rs` picks 255 colors from a sample of the pixels and looks
     up the closest one in a 64×64×64 table. ffmpeg only decodes and shrinks the
     clip.
@@ -394,6 +403,20 @@ the wheel uses a file the user has copied. Holding Alt over a wheel opens nothin
     file is known until its window is gone; the kernel frees it when the process dies. A
     gesture that finds it taken does nothing, a file from the command line or the dialog
     says so. Not held while looking for the file, nor by work in the background.
+16. **Pictures.** WebP is read by libwebp, which is linked for writing anyway and gives the
+    same pixels as `image` up to three times as fast; `image` still reads animations and
+    says what is wrong with damaged files. A still GIF is compressed in strips of a million
+    pixels at once, joined by clear codes. TIFF with transparency is written with the tag
+    that says so, or other programs show it opaque. Tried and left out: our own parallel PNG
+    writer (30 ms less for 12 megapixels, 500 lines), libwebp for lossless files (4 to 15
+    times slower), fewer samples for the GIF colors (worse).
+17. **3D models.** Text is cut into pieces that all cores read, and equal vertices are merged
+    in shards by hash (`dedupe.rs`), numbered as a single table would. Plain PLY files have
+    quick readers; anything unusual goes the slow way, which also finds the errors.
+    A polygon that is not convex is cut by ears, because a fan would cover the wrong area.
+18. **Sound is not cut into pieces.** Encoding a long track in pieces at once was 5 to 7 times
+    as fast, but MP3 then needs a hand-made LAME header and both formats lose about 0.1 to
+    0.2 dB, and nobody tried it with another ffmpeg or other players.
 
 ## Building and using
 

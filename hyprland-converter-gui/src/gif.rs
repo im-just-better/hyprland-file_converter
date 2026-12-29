@@ -4,6 +4,7 @@
 //! takes encoders so long; here it is looked up in a table that is calculated
 //! once per file.
 
+use crate::lzw;
 use ::gif::{Encoder, Frame, Repeat};
 use anyhow::{Context, Result, bail};
 use image::RgbaImage;
@@ -120,10 +121,10 @@ pub fn write_still(image: &RgbaImage, output: impl Write) -> Result<()> {
     };
 
     let mut encoder = Encoder::new(output, width, height, &palette)?;
-    encoder.write_frame(&Frame {
+    encoder.write_lzw_pre_encoded_frame(&Frame {
         width,
         height,
-        buffer: Cow::Owned(buffer),
+        buffer: Cow::Owned(lzw::encode(&buffer, lzw::STRIP)),
         transparent: transparent.then_some(TRANSPARENT),
         ..Default::default()
     })?;

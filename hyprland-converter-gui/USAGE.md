@@ -346,12 +346,16 @@ hyprland-converter --daemon            # background tray daemon (autostart)
 ### Video
 - MP4, MOV, AVI, MKV, WMV, WebM, FLV, MPG, MPEG
 - **To GIF**: choose a 3–60 second clip in the wheel
+- **To MP4 and MKV**: long or large videos are encoded by an NVIDIA graphics card when
+  there is one and it is free, two to three times as fast; otherwise by the processor
+- **To WebM**: 10-bit videos become 8-bit, which plays everywhere; HDR stays as it is
 - **To audio**: extracts the first audio track (MP3, WAV, FLAC, ...)
 
 ### 3D models
 - Read: OBJ, STL, PLY, glTF, GLB
 - Write: OBJ, STL, PLY, GLB
 - Geometry only (materials and textures are not carried over)
+- Faces with more than three corners become triangles, also when they are not convex
 
 ## Troubleshooting
 

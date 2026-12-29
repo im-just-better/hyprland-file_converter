@@ -20,6 +20,11 @@ anyhow = "1.0"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "rayon", "tiff", "webp"] }
 gltf = { version = "1.4.1", default-features = false, features = ["import", "names", "utils"] }
 rayon = "1"
+# Already in Cargo.lock (SIMD search for line ends).
+memchr = "2"
+# Both are already in Cargo.lock, through serde_json: quick digits for the OBJ writer.
+zmij = "1"
+itoa = "1"
 serde_json = "1.0.154"
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 wayland-client = "0.31"
@@ -33,6 +38,10 @@ nix = { version = "0.29", default-features = false, features = ["fs", "inotify",
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 webp = { version = "0.3", default-features = false }
+# The decoder that comes with it (`webp_decode`).
+libwebp-sys = "0.9"
+# The one that `image` uses, to write the alpha channel of a TIFF as such.
+tiff = "0.11"
 libloading = "0.8"
 # Our own Vulkan engine for the upscaling network (`vulkan`).
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
